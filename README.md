@@ -1,244 +1,292 @@
-# MetaTrader5 Docker Image
+# MetaTrader 5 Docker Image
 
-This project provides a Docker image for running MetaTrader5 with remote access via VNC, based on the [KasmVNC](https://github.com/kasmtech/KasmVNC) project and [KasmVNC Base Image from LinuxServer](https://github.com/linuxserver/docker-baseimage-kasmvnc).
+Runs MetaTrader 5 under Wine in an isolated container and exposes it in two ways:
 
-## Features
+- A desktop you control from the browser through [KasmVNC](https://github.com/kasmtech/KasmVNC).
+- A Python API over RPyC through [mt5linux](https://github.com/lucas-campagna/mt5linux).
 
-- Run MetaTrader5 in an isolated environment.
-- Remote access to MetaTrader5 interface via an integrated VNC client accessible through a web browser.
-- Built on the reliable and secure [KasmVNC](https://github.com/kasmtech/KasmVNC) project.
-- RPyC server for remote access to Python MetaTrader Library from Windows or Linux using <https://github.com/lucas-campagna/mt5linux>
+This is a fork of [gmag11/MetaTrader5-Docker-Image](https://github.com/gmag11/MetaTrader5-Docker-Image),
+maintained at [davindakhrisna/cloud-quant](https://github.com/davindakhrisna/cloud-quant).
+Compared to upstream, this fork pins the Python bridge, installs dependencies at build time,
+publishes the RPyC port on loopback only, and reports container health.
 
 ![MetaTrader5 running inside container and controlled through web browser](https://imgur.com/v6Hm9pa.png)
 
-----------
+## Features
 
-**NOTICE:**
-Due to some compatibility issued, version 2 has switched its base from Alpine to Debian Linux. This and adding Python environment makes that container size is considerably bigger from about 600 MB to 4 GB.
+- MetaTrader 5 runs in an isolated Wine prefix persisted under `/config`.
+- Remote access to the MT5 desktop from a browser (KasmVNC).
+- RPyC server for the Python MetaTrader library, usable from Windows, Linux or macOS.
+- Idempotent, fail-fast bootstrap with timeouts and pinned dependencies.
+- Healthcheck covering both exposed ports.
 
-If you just need to run Metatrader for running your MQL5 programs without any Python programming I recommend to go on using version 1.0. MetaTrader program is updated independently from image so you will always have latest MT5 version.
+## NOTICE
 
-----------
+Version 2 switched the base from Alpine to Debian and added a Python environment,
+which increased the image from about 600 MB to roughly 4 GB. If you only run MQL5
+programs and do not need Python, version `1.1` of the upstream image is much smaller.
+MetaTrader updates itself inside the prefix, so the image is not tied to a specific MT5 build.
 
 ## Requirements
 
-- Docker installed on your machine.
-- Only intelx86/amd64 host is supported
+- Docker with Compose v2.24 or newer (the compose files use an optional `env_file`).
+- An x86_64/amd64 host. Wine i386 packages are installed inside the image.
+- Several GB of free disk for the image and the persistent Wine prefix.
 
-## Usage from repository
-
-1. Clone this repository:
-
-```bash
-git clone https://github.com/gmag11/MetaTrader5-Docker-Image
-cd MetaTrader5-Docker-Image
-```
-
-2. Build the Docker image:
+## Quick start
 
 ```bash
-docker build -t mt5 .
+git clone https://github.com/davindakhrisna/cloud-quant
+cd cloud-quant
+cp .env.example .env
+# edit .env and set CUSTOM_USER and PASSWORD
+docker compose up -d --build
 ```
 
-3. Run the Docker image:
+The first start downloads and installs Mono, MetaTrader 5 and Python inside the Wine prefix.
+It usually takes 5 to 10 minutes. Follow progress with:
 
 ```bash
-docker run -d -p 3000:3000 -p 8001:8001 -v config:/config mt5
+docker compose logs -f mt5
 ```
 
-Now you can access MetaTrader5 via a web browser at localhost:3000.
+Then open <http://localhost:3000> and log in with the credentials from `.env`.
 
-On first run it may take a few minutes to get everything installed and running. Normally it takes less than 5 minutes. You don't need to do anything. All installation process is automatic and you should end up with MetaTrader5 running in your web session.
+`docker compose ps` reports the container as `healthy` once KasmVNC and the Python bridge
+are listening. A failing download or install is logged as `ERROR:` and stops the bootstrap
+instead of leaving a container that looks healthy but is not.
 
-## Usage with docker compose with image form Docker Registry (preferred way)
-
-1. Create a folder in a path where you have permission. For instance in your home.
+On Windows, use the named-volume compose file instead of a bind mount:
 
 ```bash
-mkdir MT5
-cd MT5
+docker compose -f docker-compose-windows.yaml up -d --build
 ```
 
-2. Create `docker-compose.yaml` file.
+### Using a published image
 
-```bash
-nano docker-compose.yaml
-```
-
-Use this content filling user and password with your own data.
+Tag pushes publish `ghcr.io/davindakhrisna/cloud-quant` (see [Building and publishing](#building-and-publishing)).
+To use it, remove `build: .` from the compose service and set:
 
 ```yaml
-version: '3'
-
-services:
-  mt5:
-    image: gmag11/metatrader5_vnc
-    container_name: mt5
-    volumes:
-      - ./config:/config
-    ports:
-      - 3000:3000
-      - 8001:8001
-    environment:
-      - CUSTOM_USER=<Choose a user>
-      - PASSWORD=<Choose a secure password>
+image: ghcr.io/davindakhrisna/cloud-quant:latest
 ```
 
-**Notice**: If you do not need to do remote python programming you can get a much smaller installation changing this line:
-
-```yaml
-image: gmag11/metatrader5_vnc
-```
-
-by this one
-
-```yaml
-image: gmag11/metatrader5_vnc:1.1
-```
-
-----------
-
-**Notice**: Due to Windows permission management, if you are using windows use Docker managed volume instead of bind mount. Use this compose file instead:
-
-```yaml
-version: '3'
-services:
-  mt5:
-    image: gmag11/metatrader5_vnc
-    container_name: mt5
-    volumes:
-      - mt5_config:/config
-    ports:
-      - 3000:3000
-      - 8001:8001
-    environment:
-      - CUSTOM_USER=<Choose a user>
-      - PASSWORD=<Choose a secure password>
-
-volumes:
-  mt5_config:
-```
-
-----------
-
-1. Start the container
+Or run it directly:
 
 ```bash
-docker compose up -d
+docker run -d --name mt5 \
+  --env-file .env \
+  -p 3000:3000 \
+  -p 127.0.0.1:8001:8001 \
+  -v "$PWD/config:/config" \
+  ghcr.io/davindakhrisna/cloud-quant:latest
 ```
 
-In some systems `docker compose` command does not exists. Try to use `docker-compose up -d` instead.
+## Ports and network exposure
 
-4. Connect to web interface
+| Port | Service | Notes |
+| :--: | :-- | :-- |
+| 3000 | KasmVNC web desktop | HTTP basic auth from `CUSTOM_USER` / `PASSWORD`. |
+| 8001 | mt5linux RPyC bridge | **No authentication.** Exposes the MetaTrader API and arbitrary Python execution inside the container. |
 
-Start your browser pointing `http://<your ip address>:3000`
+The compose files publish port 8001 on `127.0.0.1` only, so it is not reachable from other
+machines by default. To use the Python API from your workstation, forward it over SSH:
 
-On first run it may take a few minutes to get everything installed and running. Normally it takes less than 5 minutes. You don't need to do anything. All installation process is automatic and you should end up with MetaTrader5 running in your web session.
+```bash
+ssh -L 8001:127.0.0.1:8001 user@your-server
+```
+
+Then point the client at `localhost:8001`.
+
+If you need direct LAN access, change the port mapping in the compose file to `8001:8001`
+**only on a trusted network**. Never expose port 8001 to the internet; on a remote server,
+put it behind a VPN, Tailscale, or an SSH bastion. KasmVNC basic auth is a convenience,
+not an internet-grade authentication layer.
+
+## Python API
+
+Install the client on the machine that will trade. Pin the same versions as the container:
+
+```bash
+pip install --no-deps 'mt5linux==0.1.9' 'rpyc==5.3.1' numpy
+```
+
+The pin matters: 0.1.10 fails to create its server directory on a fresh start, and 1.x replaced
+this bridge with a different architecture.
+
+```python
+from mt5linux import MetaTrader5
+
+mt5 = MetaTrader5(host='localhost', port=8001)
+if not mt5.initialize():
+    raise RuntimeError(f'initialize() failed: {mt5.last_error()}')
+
+print(mt5.version())
+mt5.shutdown()
+```
+
+The mt5linux default port is `18812`; this image uses `8001`.
+
+MetaTrader must be logged in to a broker account in the web desktop before most API calls
+succeed. Open a demo account on first use.
 
 ## Where to place MQ5 and EX5 files
 
-In the case you want to run your own MQL5 bots inside the container you can find MQL5 folder structure in
+The MQL5 directory lives in the persistent prefix:
 
 ```bash
 config/.wine/drive_c/Program Files/MetaTrader 5/MQL5
 ```
 
-All files that you place there can be accessed from your MetaTrader container without the need to restart anything.
-
-You can access MetaEditor program clicking in `IDE` button in MetaTrader5 interface.
-
-**Notice**: If you will run MQL5 only bots (without Python) you can run perfectly with gmag11/metatrader5_vnc:1.0 image as pointed before. Remember that **image version is not stuck to a specific MetaTrader 5 version**.
-
-**Metatrader will always be updated automatically to latest version as it does when it is nativelly installed in Windows.**
-
-## Python programming
-
-You need to install [mt5linux library](https://github.com/lucas-campagna/mt5linux) in your Python host. It may be in any OS, not only Linux.
-
-This is a simple snippet to run your Python script fron any host
-
-```python
-from mt5linux import MetaTrader5
-mt5 = MetaTrader5(host='host running docker container',port=8001)
-mt5.initialize()
-print(mt5.version())
-```
-
-Output should be something like this:
-
-```python
-(mt5linux) linux:~/$ python3
-Python 3.10.13 (main, Dec 26 2023, 20:21:41) [GCC 13.2.0] on linux
-Type "help", "copyright", "credits" or "license" for more information.
->>> from mt5linux import MetaTrader5
->>> mt5 = MetaTrader5(host='192.168.1.10',port=8001)
->>> mt5.initialize()
-True
->>> print(mt5.version())
-(500, 4120, '22 Dec 2023')
->>>
-```
+Files placed there are available inside the container without a restart. Open MetaEditor
+with the `IDE` button in the MetaTrader desktop.
 
 ## Configuration
 
-The port configuration can be adjusted as per the instructions in the KasmVNC repository.
+Compose reads `.env` from the project directory. Copy `.env.example` and set the required
+values. If `CUSTOM_USER` or `PASSWORD` is missing, compose stops with an error that says so.
+Other variables in `.env` are passed to the container unchanged (for example `TZ`, `LC_ALL`,
+`CUSTOM_PORT` or `DRINODE`).
 
-### MetaTrader 5 Command Line Options
+| Variable | Default | Description |
+| :-- | :-- | :-- |
+| `CUSTOM_USER` | required | Web desktop username. |
+| `PASSWORD` | required | Web desktop password. |
+| `UID`, `GID` | `1000` | Ownership hints for `/config` on Linux bind mounts. |
+| `MT5_CMD_OPTIONS` | empty | Extra arguments for `terminal64.exe` (see below). |
+| `MT5_SERVER_PORT` | `8001` | RPyC port inside the container and on the host loopback. |
+| `MT5_SERVER_HOST` | `0.0.0.0` | RPyC bind address inside the container. Keep `0.0.0.0` when using published ports. |
 
-You can pass command line options to MetaTrader 5 using the `MT5_CMD_OPTIONS` environment variable. This is useful for custom configurations, tester modes, or other MetaTrader command line parameters.
+### MetaTrader 5 command line options
 
-Example using docker-compose:
+Use `MT5_CMD_OPTIONS` to pass arguments such as `/config:<path>`, `/login:<account>`, or tester
+modes. The value is split on whitespace, so avoid paths containing spaces.
 
 ```yaml
-version: '3'
 services:
   mt5:
-    image: gmag11/metatrader5_vnc
-    container_name: mt5
-    volumes:
-      - mt5_config:/config
-    ports:
-      - 3000:3000
-      - 8001:8001
     environment:
-      - CUSTOM_USER=<Choose a user>
-      - PASSWORD=<Choose a secure password>
-      - MT5_CMD_OPTIONS=/config:C:\\customized_for_tester_etc.ini
-
-volumes:
-  mt5_config:
+      MT5_CMD_OPTIONS: '/config:C:\customized_for_tester_etc.ini /login:12345678'
 ```
 
-Example using docker run:
+You can also put `MT5_CMD_OPTIONS` in `.env`.
+For the complete list of options, see the
+[MetaTrader 5 documentation](https://www.metatrader5.com/en/terminal/help/start_advanced/start).
+
+## Boot sequence
+
+`/defaults/autostart` runs `/Metatrader/start.sh` as the desktop user. Every step checks
+whether its result already exists, so restarts skip completed work:
+
+1. Mono in the Wine prefix.
+2. MetaTrader 5 installer, followed by a wait for `terminal64.exe`.
+3. MetaTrader 5 launch with `MT5_CMD_OPTIONS`.
+4. 64-bit Python 3.9 inside Wine.
+5. Pinned Python packages inside Wine: `MetaTrader5`, `rpyc`, `plumbum`, `numpy`, `python-dateutil`.
+6. Supervised `mt5linux` RPyC server, restarted if it exits.
+
+The prefix is configured as Windows 11, which current MetaTrader protection expects.
+Persistent state lives in `/config/.wine`. The Linux-side client (`mt5linux`, `rpyc`, `numpy`)
+is installed at image build time, because the desktop user cannot write to system site-packages.
+A Wine version change against an existing prefix is detected and logged; the prefix is never
+deleted automatically.
+
+## Troubleshooting
+
+**Compose reports `required variable CUSTOM_USER is missing a value`**
+Copy `.env.example` to `.env` and set the credentials.
+
+**The container stays `starting` or becomes `unhealthy`**
+Watch `docker compose logs -f mt5`. An `ERROR:` line identifies the failing step. Common
+causes are outbound network restrictions to python.org, winehq.org, download.mql5.com or PyPI.
+
+**`initialize()` returns `False`**
+Open the web desktop on port 3000 and log in to a broker account. The terminal must be
+running and logged in before the Python bridge can use it. An `IPC timeout` error means
+the terminal is up but no account is logged in yet.
+
+**Warning that the Wine prefix was created with a different Wine version**
+If MetaTrader stops launching, back up the MQL5 folder and reset the prefix:
 
 ```bash
-docker run -d -p 3000:3000 -p 8001:8001 \
-  -e MT5_CMD_OPTIONS="/config:C:\\customized_for_tester_etc.ini" \
-  -v mt5_config:/config \
-  gmag11/metatrader5_vnc
+docker compose down
+cp -a 'config/.wine/drive_c/Program Files/MetaTrader 5/MQL5' ./MQL5-backup
+mv config/.wine config/.wine.bak
+docker compose up -d
 ```
 
-Common MetaTrader 5 command line options:
+This re-downloads MetaTrader and the Python environment and loses broker logins in the prefix.
 
-- `/config:<path>` - Use a specific configuration file
-- `/login:<account>` - Automatically login to specified account
+**Port 8001 is refused from another machine**
+The bridge is published on host loopback. Use SSH forwarding, or change the compose mapping
+on a trusted network.
 
-For a complete list of available options, refer to the [MetaTrader 5 documentation](https://www.metatrader5.com/en/terminal/help/start_advanced/start).
+**The bridge is listening but calls hang**
+MetaTrader may be busy or showing a dialog. Check the desktop on port 3000.
+
+**Rebuild after changing the image**
+`docker compose up -d --build`.
+
+## Building and publishing
+
+```bash
+docker build -t cloud-quant-mt5 .
+```
+
+Build arguments make the build reproducible without editing files:
+
+| Argument | Default |
+| :-- | :-- |
+| `BASE_IMAGE` | `ghcr.io/linuxserver/baseimage-kasmvnc:debianbookworm` |
+| `WINE_VERSIONS` | `wine-staging=11.10~bookworm-1` + matching `-amd64` / `-i386` packages |
+| `MT5LINUX_VERSION` | `0.1.9` |
+| `RPYC_VERSION` | `5.3.1` |
+| `PLUMBUM_VERSION` | `1.7.0` |
+| `NUMPY_VERSION` | `1.26.4` |
+
+Wine is pinned to WineHQ staging 11.10 on purpose. Wine 11.0 stable and Wine 10.0
+make MetaTrader report "A debugger has been found running in your system" with
+current terminal builds (WineHQ bug 58043); the fix landed in Wine 11.6.
+Override `WINE_VERSIONS` with the three matching versioned packages to test a
+different branch, and verify that the terminal starts and the Python API connects.
+
+The GitHub Actions workflow (`.github/workflows/docker-publish.yml`) runs on tag pushes and
+manual dispatch, and publishes `ghcr.io/<owner>/<repo>` (lowercase) with:
+
+- the pushed tag and its semver version, plus `latest` for tags;
+- the branch name for manual runs.
+
+Docker Hub is optional: set the repository variable `DOCKERHUB_IMAGE` (for example
+`youruser/metatrader5_vnc`) and the `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets.
+
+## Security notes
+
+- Port 8001 (RPyC) has no authentication. It exposes trading operations and arbitrary Python
+  execution inside the Wine prefix. Keep it on loopback or a private network.
+- Port 3000 is protected by basic auth. Terminate TLS in front of it for anything beyond a
+  trusted network.
+- `.env` is gitignored. Do not commit credentials.
+- Treat `/config` as sensitive: it contains the Wine prefix, broker credentials and MQL5 code.
 
 ## Contributions
 
-Feel free to contribute to this project. All contributions are welcome. Open an issue or create a pull request.
+Feel free to contribute. Open an issue or create a pull request.
 
 ## License
 
 This project is licensed under the terms of the [MIT license](https://opensource.org/license/mit/).
 
-The [**KasmVNC**](https://github.com/kasmtech/KasmVNC) project is licensed under the [GNU General Public License v2.0 (GPLv2)](https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html). You can check the license details of KasmVNC [here](https://github.com/kasmtech/KasmVNC/blob/master/LICENSE.TXT).
+The [**KasmVNC**](https://github.com/kasmtech/KasmVNC) project is licensed under the
+[GNU General Public License v2.0 (GPLv2)](https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html).
+You can check the license details [here](https://github.com/kasmtech/KasmVNC/blob/master/LICENSE.TXT).
 
-[**KasmVNC Base Image from LinuxServer**](https://github.com/linuxserver/docker-baseimage-kasmvnc) is licensed unther the GNU General Public License v3.0 (GPLv3). License is available [here](https://github.com/linuxserver/docker-baseimage-kasmvnc/blob/master/LICENSE)
-
-Please ensure to comply with the terms and conditions of the licenses while using or modifying this project.
+[**KasmVNC Base Image from LinuxServer**](https://github.com/linuxserver/docker-baseimage-kasmvnc)
+is licensed under the GNU General Public License v3.0 (GPLv3). The license is available
+[here](https://github.com/linuxserver/docker-baseimage-kasmvnc/blob/master/LICENSE).
 
 ## Acknowledgments
 
-Acknowledgments to the [KasmVNC](https://github.com/kasmtech/KasmVNC) project, [KasmVNC Base Image from LinuxServer](https://github.com/linuxserver/docker-baseimage-kasmvnc/tree/master), [mt5linux library](https://github.com/lucas-campagna/mt5linux)  and any other project or individual that contributed to the realization of this project.
+Acknowledgments to the [KasmVNC](https://github.com/kasmtech/KasmVNC) project,
+[KasmVNC Base Image from LinuxServer](https://github.com/linuxserver/docker-baseimage-kasmvnc/tree/master),
+the [mt5linux library](https://github.com/lucas-campagna/mt5linux), and any other project or
+individual that contributed to this project.
