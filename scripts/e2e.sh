@@ -179,6 +179,19 @@ reviewed=$("${DC[@]}" exec -T runner python -c 'import postmortem, core_client; 
 [[ "$reviewed" == "0" ]] || fail 'postmortem pass is not idempotent'
 pass 'postmortem recorded once per trade'
 
+# Gate PASS path: seed 210 deterministic trades (2 wins per loss) and confirm
+# the verdict flips to pass, then remove them so later steps see the real ledger.
+psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
+  SELECT $id_a, 'sim-' || g, 'BTCUSDm', 'buy', 0.01, 100, 100,
+         CASE WHEN g % 3 = 0 THEN -1 ELSE 1.5 END,
+         CASE WHEN g % 3 = 0 THEN -1 ELSE 1.5 END,
+         'sl/tp'
+  FROM generate_series(1, 210) AS g" >/dev/null
+proven=$(req GET /api/gate)
+jq -e '.pass == true and .progress >= 210 and (.reasons | length) == 0' <<< "$proven" >/dev/null || fail "gate did not pass: $proven"
+pass 'gate passes a proven sample of 210 trades'
+psql_t "DELETE FROM trades WHERE ticket LIKE 'sim-%'" >/dev/null
+
 # Generator: the same deterministic search the runner runs every 6h. The
 # number of new quarantined rows must equal what it reports.
 before=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')

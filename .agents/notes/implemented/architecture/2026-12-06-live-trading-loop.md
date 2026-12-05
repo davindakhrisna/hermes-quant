@@ -65,7 +65,7 @@ and compose services rotate json-file logs at 10 MB × 3.
 
 Observed on 2026-12-06 against the demo account:
 
-- `scripts/e2e.sh`: 36 assertions green, including a real BTC order with a stored
+- `scripts/e2e.sh`: every assertion green, including a real BTC order with a stored
   stop, server sizing (caller asked 1.0 lot, ledger stored 0.03), close through the
   agent tool, monitor-recorded broker-side exit with `sl/tp`, gate refusal on an
   unproven sample, postmortem idempotence, generator count matching new rows,

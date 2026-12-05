@@ -80,6 +80,11 @@ def gate() -> dict:
     return _get("/api/gate")
 
 
+@router.get("/metrics")
+def metrics() -> dict:
+    return _get("/api/metrics")
+
+
 @router.get("/settings")
 def settings() -> dict:
     return _get("/api/settings")

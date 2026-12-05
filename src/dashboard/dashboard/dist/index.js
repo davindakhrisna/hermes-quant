@@ -114,6 +114,7 @@
     var trades = useJson("/api/plugins/pnl/trades");
     var proposals = useJson("/api/plugins/pnl/proposals");
     var workspaces = useJson("/api/plugins/pnl/workspace-list");
+    var metrics = useJson("/api/plugins/pnl/metrics");
 
     function activate(id) {
       SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
@@ -236,6 +237,14 @@
         h(Metric, { key: "trades", label: "Gate progress",
           value: data.trades + "/" + data.gate_target, hint: progress + "% of the sample window" }),
       ]),
+      metrics.data ? h("div", {
+        key: "metrics",
+        className: "text-text-secondary",
+        style: { marginTop: "12px", fontSize: "12px" },
+      }, "trades 24h " + metrics.data.trades_24h +
+         " · last bar " + (metrics.data.last_bar_at || "none") +
+         " · migrations " + metrics.data.migrations_applied +
+         " · postmortems " + metrics.data.postmortems) : null,
       gate.data ? h("div", {
         key: "gate",
         style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
