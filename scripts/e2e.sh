@@ -99,6 +99,11 @@ pass "workspace B created (id=$id_b)"
 [[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "200" ]] || fail 'activation failed'
 pass 'workspace A is the single live workspace'
 
+if psql_t "UPDATE workspace_configs SET target_wr = 60 WHERE workspace_id = $id_a" >/dev/null 2>&1; then
+  fail 'workspace config was updated in place'
+fi
+pass 'workspace config is immutable in the database'
+
 # Proposal lifecycle: quarantine -> human promote -> draft workspace. A live
 # workspace is never mutated and the new workspace is not activated here.
 prop_cfg=$(printf '{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout","params":{"lookback":30}}')
