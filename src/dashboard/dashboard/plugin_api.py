@@ -23,6 +23,9 @@ def _get(path: str) -> dict:
     try:
         with urllib.request.urlopen(url, timeout=4) as response:
             return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
 
@@ -35,6 +38,11 @@ def state() -> dict:
 @router.get("/summary")
 def summary() -> dict:
     return _get("/api/pnl")
+
+
+@router.post("/workspaces")
+def create_workspace(payload: dict) -> dict:
+    return _post("/api/workspaces", payload)
 
 
 @router.get("/proposals")
@@ -76,6 +84,9 @@ def _post(path: str, payload: dict) -> dict:
     try:
         with urllib.request.urlopen(request, timeout=8) as response:
             return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
 

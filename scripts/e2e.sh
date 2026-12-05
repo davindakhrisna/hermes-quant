@@ -146,7 +146,12 @@ pass 'position recorded'
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "409" ]] || fail 'activation with open positions must fail'
 pass 'activation blocked while positions are open'
 
-closed=$(req POST "/api/positions/$ticket/close" "")
+if "${DC[@]}" ps --status running --services 2>/dev/null | grep -qx hermes; then
+  closed=$("${DC[@]}" exec -T hermes python -c "import importlib.util as u; s=u.spec_from_file_location('q','/opt/data/plugins/mt5-tools/__init__.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.mt5_close('$ticket'))" | tail -1)
+  pass 'position closed through the agent tool'
+else
+  closed=$(req POST "/api/positions/$ticket/close" "")
+fi
 jq -e '.pnl != null and .r_multiple != null' <<< "$closed" >/dev/null || fail "close did not record a trade: $closed"
 pass "position closed and trade recorded (pnl=$(jq -r .pnl <<< "$closed"), R=$(jq -r .r_multiple <<< "$closed"))"
 [[ "$(psql_t "SELECT count(*) FROM positions WHERE workspace_id = $id_a")" == "0" ]] || fail 'closed position still open in the ledger'
@@ -175,7 +180,7 @@ after=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')
 [[ "$((after - before))" == "$generated" ]] || fail "generator reported $generated but added $((after - before))"
 pass "generator quarantined $generated candidate(s)"
 if [[ "$generated" != "0" ]]; then
-  req GET '/api/proposals?status=quarantined' | jq -e '.proposals[0].config.params.ema_period != null' >/dev/null || fail 'proposal is missing strategy params'
+  req GET '/api/proposals?status=quarantined' | jq -e '.proposals | any(.config.params | length > 0)' >/dev/null || fail 'proposal is missing strategy params'
   pass 'proposal carries strategy params'
 fi
 

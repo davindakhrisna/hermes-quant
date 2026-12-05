@@ -86,6 +86,26 @@
         hint ? h("div", { className: "text-text-secondary", style: { fontSize: "12px" } }, String(hint)) : null));
   }
 
+  function Field(props) {
+    return h("label", {
+      className: "text-text-secondary",
+      style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" },
+    }, String(props.label), h("input", {
+      className: "text-text-primary",
+      value: props.value,
+      onChange: function (event) { props.onChange(event.target.value); },
+      style: {
+        padding: "6px 8px", border: frame.border, borderRadius: "6px",
+        background: "transparent", fontSize: "13px",
+      },
+    }));
+  }
+
+  var emptyDraft = {
+    name: "", instrument: "BTCUSD", broker_symbol: "BTCUSDm", timeframe: "M15",
+    start: "00:00", end: "23:59", wr: "55", rr: "2",
+  };
+
   function PnlPage() {
     var state = useJson("/api/plugins/pnl/state");
     var pnl = useJson("/api/plugins/pnl/summary");
@@ -100,6 +120,38 @@
     }
     var bump = React.useState(0);
     var setBump = bump[1];
+    var draft = React.useState(emptyDraft);
+    var setDraft = draft[1];
+    var showDraft = React.useState(false);
+    var setShowDraft = showDraft[1];
+    var notice = React.useState("");
+    var setNotice = notice[1];
+
+    function edit(field) {
+      return function (value) {
+        var next = Object.assign({}, draft[0]);
+        next[field] = value;
+        setDraft(next);
+      };
+    }
+
+    function submitDraft() {
+      var f = draft[0];
+      var config = {
+        instrument: f.instrument, broker_symbol: f.broker_symbol, timeframe: f.timeframe,
+        session_start_utc: f.start, session_end_utc: f.end,
+        target_wr: Number(f.wr), target_rr: Number(f.rr),
+        strategy_family: "donchian-breakout",
+      };
+      SDK.fetchJSON("/api/plugins/pnl/workspaces", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: f.name || f.broker_symbol + " draft", created_by: "dashboard", config: config }),
+      }).then(function (created) {
+        setNotice("draft #" + created.id + " created; activate it when ready");
+        setBump(bump[0] + 1);
+      }).catch(function (err) { setNotice("failed: " + err); });
+    }
 
     function toggleLive() {
       var allow = !(settings.data && settings.data.allow_live);
@@ -126,6 +178,36 @@
 
     return shell([
       h(StatusBand, { key: "band", running: running, workspace: "workspace #" + data.live_workspace_id }),
+      h("button", {
+        key: "new-draft",
+        type: "button",
+        onClick: function () { setShowDraft(!showDraft[0]); },
+        className: "text-text-secondary",
+        style: { marginBottom: "16px", marginRight: "8px", padding: "8px 14px", cursor: "pointer",
+                 border: frame.border, borderRadius: "6px", background: "transparent", fontSize: "13px" },
+      }, showDraft[0] ? "Close new workspace" : "New workspace"),
+      showDraft[0] ? h("div", {
+        key: "draft-form",
+        style: { marginBottom: "16px", padding: "12px 16px", border: frame.border,
+                 borderRadius: frame.borderRadius, display: "grid",
+                 gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "10px" },
+      }, [
+        h(Field, { key: "name", label: "Name", value: draft[0].name, onChange: edit("name") }),
+        h(Field, { key: "inst", label: "Instrument", value: draft[0].instrument, onChange: edit("instrument") }),
+        h(Field, { key: "sym", label: "Broker symbol", value: draft[0].broker_symbol, onChange: edit("broker_symbol") }),
+        h(Field, { key: "tf", label: "Timeframe", value: draft[0].timeframe, onChange: edit("timeframe") }),
+        h(Field, { key: "start", label: "Session start UTC", value: draft[0].start, onChange: edit("start") }),
+        h(Field, { key: "end", label: "Session end UTC", value: draft[0].end, onChange: edit("end") }),
+        h(Field, { key: "wr", label: "Target win rate %", value: draft[0].wr, onChange: edit("wr") }),
+        h(Field, { key: "rr", label: "Target R:R", value: draft[0].rr, onChange: edit("rr") }),
+        h("button", {
+          key: "create", type: "button", onClick: submitDraft,
+          className: "text-text-primary",
+          style: { alignSelf: "end", padding: "8px 14px", cursor: "pointer", border: frame.border,
+                   borderRadius: "6px", background: "transparent", fontSize: "13px" },
+        }, "Create draft"),
+      ]) : null,
+      notice[0] ? h("div", { key: "notice", className: "text-text-secondary", style: { marginBottom: "12px" } }, notice[0]) : null,
       h("button", {
         key: "live",
         type: "button",

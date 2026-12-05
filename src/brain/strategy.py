@@ -71,9 +71,62 @@ class DonchianBreakout:
         return 0
 
 
-def make_strategy(params: dict | None) -> DonchianBreakout:
-    """Build the strategy from immutable workspace parameters."""
+class MeanReversion:
+    """Fade a close stretched z standard deviations away from its mean."""
+
+    def __init__(self, period: int = 20, z_entry: float = 2.0, atr_period: int = 14,
+                 stop_atr: float = 1.5, reward_ratio: float = 1.0) -> None:
+        if period < 5:
+            raise ValueError("strategy: mean-reversion period must be >= 5")
+        if z_entry <= 0:
+            raise ValueError("strategy: z_entry must be > 0")
+        self.period = period
+        self.z_entry = z_entry
+        self.atr_period = atr_period
+        self.stop_atr = stop_atr
+        self.reward_ratio = reward_ratio
+
+    def _atr(self, bars: Sequence[Bar]) -> float:
+        window = bars[-self.atr_period - 1:]
+        if len(window) < 2:
+            return 0.0
+        ranges = []
+        for previous, current in zip(window, window[1:]):
+            ranges.append(max(current.high - current.low,
+                              abs(current.high - previous.close),
+                              abs(current.low - previous.close)))
+        return sum(ranges) / len(ranges) if ranges else 0.0
+
+    def stop_distance(self, bars: Sequence[Bar]) -> float:
+        return self._atr(bars) * self.stop_atr
+
+    def signal(self, bars: Sequence[Bar]) -> int:
+        if len(bars) < self.period + 1:
+            return 0
+        window = bars[-self.period:]
+        closes = [bar.close for bar in window]
+        mean = sum(closes) / len(closes)
+        variance = sum((close - mean) ** 2 for close in closes) / len(closes)
+        if variance <= 0:
+            return 0
+        z_score = (bars[-1].close - mean) / variance ** 0.5
+        if z_score <= -self.z_entry:
+            return 1
+        if z_score >= self.z_entry:
+            return -1
+        return 0
+
+
+def make_strategy(params: dict | None, family: str = "donchian-breakout"):
+    """Build the strategy family from immutable workspace parameters."""
     params = params or {}
+    if family == "mean-reversion":
+        return MeanReversion(
+            period=int(params.get("period", 20)),
+            z_entry=float(params.get("z_entry", 2.0)),
+            stop_atr=float(params.get("stop_atr", 1.5)),
+            reward_ratio=float(params.get("reward_ratio", 1.0)),
+        )
     return DonchianBreakout(
         lookback=int(params.get("lookback", 20)),
         stop_atr=float(params.get("stop_atr", 1.5)),

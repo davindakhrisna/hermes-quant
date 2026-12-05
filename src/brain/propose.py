@@ -10,11 +10,15 @@ import itertools
 import math
 
 from engine import Bar, Costs, run
-from strategy import DonchianBreakout
+from strategy import make_strategy
 
+FAMILIES = ("donchian-breakout", "mean-reversion")
 LOOKBACKS = (20, 30, 40)
+PERIODS = (10, 20, 30)
+Z_ENTRIES = (1.5, 2.0, 2.5)
 STOPS = (1.0, 1.5, 2.0)
 REWARDS = (1.5, 2.0, 2.5)
+REWARDS_MR = (1.0, 1.5, 2.0)
 EMA_PERIODS = (0, 100, 200)
 SPLIT = 0.7
 MIN_BARS = 400
@@ -41,16 +45,12 @@ def summarize(result) -> dict:
     }
 
 
-def evaluate(bars: list[Bar], spread: float, params: dict) -> dict:
+def evaluate(bars: list[Bar], spread: float, family: str, params: dict) -> dict:
     split = max(100, int(len(bars) * SPLIT))
-    strategy = DonchianBreakout(
-        lookback=int(params["lookback"]),
-        stop_atr=float(params["stop_atr"]),
-        reward_ratio=float(params["reward_ratio"]),
-        ema_period=int(params["ema_period"]),
-    )
+    strategy = make_strategy(params, family)
     costs = Costs(spread=spread)
     return {
+        "family": family,
         "params": params,
         "in_sample": summarize(run(bars[:split], strategy, costs)),
         "out_of_sample": summarize(run(bars[split:], strategy, costs)),
@@ -58,13 +58,38 @@ def evaluate(bars: list[Bar], spread: float, params: dict) -> dict:
 
 
 def select(results: list[dict], limit: int = 3) -> list[dict]:
-    keep = [
+    """Best candidate per family first, then fill the remaining slots.
+
+    Selecting purely by score produced three near-identical breakout variants,
+    which hides whether a family has any edge at all.
+    """
+    eligible = [
         item for item in results
         if item["out_of_sample"]["n"] >= MIN_TEST_TRADES
         and item["out_of_sample"]["expectancy_r"] >= MIN_TEST_EXPECTANCY
     ]
-    keep.sort(key=lambda item: item["out_of_sample"]["expectancy_r"], reverse=True)
-    return keep[:limit]
+    eligible.sort(key=lambda item: item["out_of_sample"]["expectancy_r"], reverse=True)
+
+    def key(item):
+        return tuple(sorted(item["params"].items()))
+
+    chosen = []
+    seen = set()
+    for item in eligible:
+        family = item["family"]
+        if family in seen:
+            continue
+        chosen.append(item)
+        seen.add(family)
+        if len(chosen) >= limit:
+            return chosen
+    for item in eligible:
+        if item in chosen:
+            continue
+        chosen.append(item)
+        if len(chosen) >= limit:
+            break
+    return chosen[:limit]
 
 
 def generate(client, limit: int = 3) -> int:
@@ -79,10 +104,17 @@ def generate(client, limit: int = 3) -> int:
     except Exception:  # noqa: BLE001 - a missing tick only zeroes the cost model
         spread = 0.0
     results = [
-        evaluate(bars, spread, {"lookback": lb, "stop_atr": st, "reward_ratio": rw, "ema_period": ema})
+        evaluate(bars, spread, "donchian-breakout",
+                 {"lookback": lb, "stop_atr": st, "reward_ratio": rw, "ema_period": ema})
         for lb, st, rw, ema in itertools.product(LOOKBACKS, STOPS, REWARDS, EMA_PERIODS)
     ]
+    results += [
+        evaluate(bars, spread, "mean-reversion",
+                 {"period": period, "z_entry": z, "stop_atr": st, "reward_ratio": rw})
+        for period, z, st, rw in itertools.product(PERIODS, Z_ENTRIES, STOPS, REWARDS_MR)
+    ]
     chosen = select(results, limit)
+    created = 0
     for item in chosen:
         config = {
             "instrument": workspace["instrument"],
@@ -92,13 +124,15 @@ def generate(client, limit: int = 3) -> int:
             "session_end_utc": workspace["session_end_utc"],
             "target_wr": workspace["target_wr"],
             "target_rr": workspace["target_rr"],
-            "strategy_family": workspace.get("strategy_family") or "donchian-breakout",
+            "strategy_family": item["family"],
             "params": item["params"],
         }
-        client.create_proposal(workspace["id"], config, {
+        response = client.create_proposal(workspace["id"], config, {
             "in_sample": item["in_sample"],
             "out_of_sample": item["out_of_sample"],
             "spread": spread,
         })
-    print(f"propose: bars={len(bars)} selected={len(chosen)}", flush=True)
-    return len(chosen)
+        if response.get("id"):
+            created += 1
+    print(f"propose: bars={len(bars)} selected={len(chosen)} created={created}", flush=True)
+    return created

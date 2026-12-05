@@ -87,7 +87,7 @@ def main() -> int:
             if not snapshot:
                 time.sleep(INTERVAL_SECONDS)
                 continue
-            strategy = make_strategy(workspace.get("params"))
+            strategy = make_strategy(workspace.get("params"), workspace.get("strategy_family") or "donchian-breakout")
             last_ts = int(snapshot[-1]["ts"])
             signal = signal_for(snapshot, strategy)
             if should_act(current, last_ts, last_acted, signal):
