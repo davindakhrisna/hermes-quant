@@ -37,6 +37,11 @@ def summary() -> dict:
     return _get("/api/pnl")
 
 
+@router.get("/trades")
+def trades() -> dict:
+    return _get("/api/trades?limit=10")
+
+
 @router.get("/gate")
 def gate() -> dict:
     return _get("/api/gate")

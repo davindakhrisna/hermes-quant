@@ -91,6 +91,7 @@
     var pnl = useJson("/api/plugins/pnl/summary");
     var settings = useJson("/api/plugins/pnl/settings");
     var gate = useJson("/api/plugins/pnl/gate");
+    var trades = useJson("/api/plugins/pnl/trades");
     var bump = React.useState(0);
     var setBump = bump[1];
 
@@ -155,6 +156,17 @@
           " · max DD " + gate.data.metrics.max_drawdown_r.toFixed(1) + "R · last50 " +
           gate.data.metrics.last50_expectancy_r.toFixed(3) + "R"),
       ]) : null,
+      trades.data && trades.data.trades.length ? h("div", {
+        key: "trades",
+        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
+                 borderRadius: frame.borderRadius, fontSize: "13px" },
+      }, [
+        h("div", { key: "title", className: "text-text-primary", style: { fontWeight: 600, marginBottom: "8px" } },
+          "Recent trades"),
+      ].concat(trades.data.trades.slice(0, 5).map(function (t) {
+        return h("div", { key: t.ticket, className: "text-text-secondary", style: { padding: "2px 0" } },
+          t.side + " " + t.symbol + " · " + Number(t.r_multiple).toFixed(2) + "R · " + t.exit_reason);
+      }))) : null,
       summary ? h("div", {
         key: "costs",
         className: "text-text-secondary",

@@ -134,6 +134,15 @@ gate=$(req GET /api/gate)
 jq -e '.pass == false and .progress == 1 and (.reasons | index("not enough trades"))' <<< "$gate" >/dev/null || fail "gate verdict wrong: $gate"
 pass 'gate refuses an unproven sample'
 
+reviewed=$("${DC[@]}" exec -T runner python -c 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
+[[ "$reviewed" == "1" ]] || fail "postmortem pass recorded $reviewed rows"
+pm=$(req GET /api/postmortems)
+jq -e '.postmortems | length == 1' <<< "$pm" >/dev/null || fail "postmortem missing: $pm"
+jq -e '.postmortems[0].category == "normal_variance"' <<< "$pm" >/dev/null || fail "unexpected category: $pm"
+reviewed=$("${DC[@]}" exec -T runner python -c 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
+[[ "$reviewed" == "0" ]] || fail 'postmortem pass is not idempotent'
+pass 'postmortem recorded once per trade'
+
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "200" ]] || fail 'activation after flatten failed'
 pass 'workspace B promoted after flatten'
 

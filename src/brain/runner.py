@@ -11,6 +11,7 @@ import time
 import math
 
 import core_client
+import postmortem
 from engine import Bar
 from strategy import DonchianBreakout
 
@@ -59,8 +60,17 @@ def should_act(state: dict, last_bar_ts: int, last_acted_ts: int | None, signal:
 
 def main() -> int:
     last_acted: int | None = None
+    last_review = 0.0
     while True:
         try:
+            if time.time() - last_review >= 300:
+                last_review = time.time()
+                try:
+                    new_rows = postmortem.review(core_client)
+                    if new_rows:
+                        print(f"runner: postmortems recorded={new_rows}", flush=True)
+                except Exception as exc:  # noqa: BLE001 - research side-job
+                    print(f"runner: postmortem skipped ({exc})", flush=True)
             current = core_client.state()
             workspace = core_client.workspace()
             snapshot = core_client.bars(workspace["symbol"], workspace["timeframe"], 300)

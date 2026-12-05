@@ -34,6 +34,8 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/bars", s.bars)
 	mux.HandleFunc("GET /api/trades", s.trades)
 	mux.HandleFunc("GET /api/gate", s.gateVerdict)
+	mux.HandleFunc("GET /api/postmortems", s.postmortems)
+	mux.HandleFunc("POST /api/postmortems", s.recordPostmortem)
 	mux.HandleFunc("GET /api/settings", s.settings)
 	mux.HandleFunc("POST /api/settings/live", s.setLive)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
@@ -418,6 +420,64 @@ func (s *Server) syncNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
+}
+
+func (s *Server) postmortems(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `SELECT ticket, category, pnl_r, rewrite_allowed, evidence, created_at
+		FROM postmortems ORDER BY created_at DESC LIMIT 200`)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0, 200)
+	for rows.Next() {
+		var ticket, category string
+		var pnlR float64
+		var rewrite bool
+		var evidence []byte
+		var created time.Time
+		if err := rows.Scan(&ticket, &category, &pnlR, &rewrite, &evidence, &created); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"ticket": ticket, "category": category, "pnl_r": pnlR,
+			"rewrite_allowed": rewrite, "evidence": json.RawMessage(evidence),
+			"created_at": created.UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"postmortems": out})
+}
+
+func (s *Server) recordPostmortem(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Ticket         string          `json:"ticket"`
+		Category       string          `json:"category"`
+		PnLR           float64         `json:"pnl_r"`
+		RewriteAllowed bool            `json:"rewrite_allowed"`
+		Evidence       json.RawMessage `json:"evidence"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.Ticket == "" || body.Category == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: ticket and category are required"))
+		return
+	}
+	if len(body.Evidence) == 0 {
+		body.Evidence = json.RawMessage(`{}`)
+	}
+	if _, err := s.pool.Exec(r.Context(), `
+		INSERT INTO postmortems (ticket, workspace_id, category, pnl_r, rewrite_allowed, evidence)
+		VALUES ($1, (SELECT workspace_id FROM trades WHERE ticket = $1 LIMIT 1), $2, $3, $4, $5)
+		ON CONFLICT (ticket) DO NOTHING`,
+		body.Ticket, body.Category, body.PnLR, body.RewriteAllowed, body.Evidence); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

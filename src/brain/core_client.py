@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 
-CORE_URL = "http://core:8080"
+CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
 
 
 def _request(method: str, path: str, body: dict | None = None, timeout: float = 5.0):
@@ -32,6 +33,18 @@ def symbol(name: str) -> dict:
 
 def workspace() -> dict:
     return _request("GET", "/api/workspace")
+
+
+def trades(limit: int = 200) -> list[dict]:
+    return _request("GET", f"/api/trades?limit={limit}")["trades"]
+
+
+def postmortems(limit: int = 200) -> list[dict]:
+    return _request("GET", f"/api/postmortems?limit={limit}")["postmortems"]
+
+
+def record_postmortem(row: dict) -> dict:
+    return _request("POST", "/api/postmortems", row)
 
 
 def place(intent: dict) -> dict:
