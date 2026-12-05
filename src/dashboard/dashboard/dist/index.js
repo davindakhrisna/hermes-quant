@@ -114,7 +114,7 @@
     var settings = useJson("/api/plugins/pnl/settings");
     var gate = useJson("/api/plugins/pnl/gate");
     var trades = useJson("/api/plugins/pnl/trades");
-    var proposals = useJson("/api/plugins/pnl/proposals");
+    var cycles = useJson("/api/plugins/pnl/cycles");
     var workspaces = useJson("/api/plugins/pnl/workspace-list");
     var metrics = useJson("/api/plugins/pnl/metrics");
 
@@ -164,13 +164,13 @@
       }).then(reload).catch(function () {});
     }
 
-    function decide(id, action) {
-      SDK.fetchJSON("/api/plugins/pnl/proposals/" + id + "/" + action, { method: "POST" })
+    function activate(id) {
+      SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
         .then(reload).catch(function () {});
     }
 
-    function activate(id) {
-      SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
+    function removeWorkspace(id) {
+      SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id, { method: "DELETE" })
         .then(reload).catch(function () {});
     }
 
@@ -254,22 +254,16 @@
           gate.data.metrics.last50_expectancy_r.toFixed(3) + "R"),
       ]) : null,
 
-      proposals.data && proposals.data.proposals.length ? h("div", { key: "proposals" }, [
-        h(SectionTitle, { key: "title" }, "Quarantined proposals"),
-      ].concat(proposals.data.proposals.map(function (p) {
-        var params = (p.config && p.config.params) || {};
-        var oos = (p.metrics && p.metrics.out_of_sample) || {};
+      cycles.data && cycles.data.cycles.length ? h("div", { key: "cycles" }, [
+        h(SectionTitle, { key: "title" }, "Improvement cycles"),
+      ].concat(cycles.data.cycles.slice(0, 5).map(function (c) {
         return h("div", {
-          key: "p" + p.id,
-          style: { display: "flex", alignItems: "baseline", gap: "16px", padding: "4px 0" },
-        }, [
-          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1, fontSize: "12px" } },
-            "#" + p.id + " · " + (p.config.strategy_family || "") +
-            " · lookback " + (params.lookback || params.period || "-") +
-            " · OOS " + Number(oos.expectancy_r || 0).toFixed(3) + "R"),
-          actionButton("Promote", function () { decide(p.id, "promote"); }, "promote" + p.id),
-          actionButton("Reject", function () { decide(p.id, "reject"); }, "reject" + p.id),
-        ]);
+          key: "c" + c.id,
+          className: "text-text-secondary",
+          style: { padding: "3px 0", fontSize: "12px" },
+        }, "#" + c.id + " · win " + Number(c.win_rate).toFixed(1) + "% < target " +
+           Number(c.target_wr).toFixed(1) + "% · sample " + c.sample_size +
+           " · promoted workspace " + (c.created_workspace_id || "-"));
       }))) : null,
 
       workspaces.data && workspaces.data.workspaces.length > 1 ? h("div", { key: "workspaces" }, [
@@ -281,8 +275,12 @@
         }, [
           h("span", { key: "text", className: "text-text-secondary", style: { flex: 1, fontSize: "12px" } },
             "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · " + w.status),
-          w.status === "live" ? h("span", { key: "live", className: "text-text-primary", style: { fontSize: "12px" } }, "live")
-            : actionButton("Activate", function () { activate(w.id); }, "act" + w.id),
+          w.status === "live"
+            ? h("span", { key: "live", className: "text-text-primary", style: { fontSize: "12px" } }, "live")
+            : h("span", { key: "actions" }, [
+                actionButton("Activate", function () { activate(w.id); }, "act" + w.id),
+                actionButton("Delete", function () { removeWorkspace(w.id); }, "del" + w.id),
+              ]),
         ]);
       }))) : null,
 

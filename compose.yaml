@@ -90,6 +90,15 @@ services:
       timeout: 3s
       retries: 5
 
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    logging: *logs
+    volumes:
+      - qdrantdata:/qdrant/storage
+    expose:
+      - "6333"
+
   brain:
     build: ./src/brain
     image: hermes-quant-brain
@@ -98,6 +107,7 @@ services:
     environment:
       - PORT=8081
       - CORE_URL=http://core:8080
+      - QDRANT_URL=http://qdrant:6333
     depends_on:
       core:
         condition: service_healthy
@@ -174,4 +184,5 @@ services:
     command: ["gateway", "run"]
 
 volumes:
+  qdrantdata:
   pgdata:

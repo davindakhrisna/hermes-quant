@@ -13,6 +13,7 @@ import math
 import core_client
 import postmortem
 import propose
+import rsi
 from engine import Bar
 from strategy import make_strategy
 
@@ -83,6 +84,7 @@ def main() -> int:
     last_acted: int | None = None
     last_review = 0.0
     last_proposal = 0.0
+    last_rsi = 0.0
     interval = INTERVAL_SECONDS
     while True:
         try:
@@ -102,6 +104,14 @@ def main() -> int:
                         print(f"runner: postmortems recorded={new_rows}", flush=True)
                 except Exception as exc:  # noqa: BLE001 - research side-job
                     print(f"runner: postmortem skipped ({exc})", flush=True)
+            if time.time() - last_rsi >= 300:
+                last_rsi = time.time()
+                try:
+                    promoted = rsi.run(core_client)
+                    if promoted:
+                        print(f"runner: rsi promoted workspace {promoted}", flush=True)
+                except Exception as exc:  # noqa: BLE001 - research side-job
+                    print(f"runner: rsi skipped ({exc})", flush=True)
             current = core_client.state()
             workspace = core_client.workspace()
             interval = poll_seconds(workspace)

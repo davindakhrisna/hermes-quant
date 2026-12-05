@@ -49,6 +49,9 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/workspaces", s.listWorkspaces)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
+	mux.HandleFunc("DELETE /api/workspaces/{id}", s.deleteWorkspace)
+	mux.HandleFunc("GET /api/rsi/cycles", s.rsiCycles)
+	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
 	mux.HandleFunc("POST /api/intents", s.intent)
 	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
 	mux.HandleFunc("POST /api/halt", s.halt)
@@ -677,7 +680,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT w.id, w.name, w.status, c.broker_symbol, c.timeframe, c.strategy_family
+		SELECT w.id, w.name, w.status, c.broker_symbol, c.timeframe, c.strategy_family, w.created_by
 		FROM workspaces w JOIN workspace_configs c ON c.workspace_id = w.id
 		ORDER BY w.id DESC LIMIT 50`)
 	if err != nil {
@@ -688,17 +691,133 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, 50)
 	for rows.Next() {
 		var id int64
-		var name, status, symbol, timeframe, family string
-		if err := rows.Scan(&id, &name, &status, &symbol, &timeframe, &family); err != nil {
+		var name, status, symbol, timeframe, family, createdBy string
+		if err := rows.Scan(&id, &name, &status, &symbol, &timeframe, &family, &createdBy); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		out = append(out, map[string]any{
 			"id": id, "name": name, "status": status, "symbol": symbol,
-			"timeframe": timeframe, "strategy_family": family,
+			"timeframe": timeframe, "strategy_family": family, "created_by": createdBy,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": out})
+}
+
+func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var status string
+	if err := s.pool.QueryRow(r.Context(), "SELECT status FROM workspaces WHERE id = $1", id).Scan(&status); err != nil {
+		writeErr(w, http.StatusNotFound, errors.New("api: workspace not found"))
+		return
+	}
+	if status == "live" {
+		writeErr(w, http.StatusConflict, errors.New("api: deactivate the live workspace before deleting it"))
+		return
+	}
+	var history int
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM intents WHERE workspace_id = $1", id).Scan(&history); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if history > 0 {
+		writeErr(w, http.StatusConflict, errors.New("api: workspace has trading history"))
+		return
+	}
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	if _, err := tx.Exec(r.Context(), "DELETE FROM proposals WHERE workspace_id = $1", id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if _, err := tx.Exec(r.Context(), "DELETE FROM workspace_configs WHERE workspace_id = $1", id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if _, err := tx.Exec(r.Context(), "DELETE FROM workspaces WHERE id = $1", id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) rsiCycles(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT id, live_workspace_id, sample_size, win_rate, target_wr, evidence,
+		       candidate_config, created_workspace_id, created_at
+		FROM rsi_cycles ORDER BY id DESC LIMIT 50`)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0, 50)
+	for rows.Next() {
+		var id, liveID int64
+		var sample int
+		var winRate, target float64
+		var evidence, config []byte
+		var createdID *int64
+		var createdAt time.Time
+		if err := rows.Scan(&id, &liveID, &sample, &winRate, &target, &evidence, &config, &createdID, &createdAt); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"id": id, "live_workspace_id": liveID, "sample_size": sample,
+			"win_rate": winRate, "target_wr": target,
+			"evidence": json.RawMessage(evidence), "candidate_config": json.RawMessage(config),
+			"created_workspace_id": createdID,
+			"created_at": createdAt.UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cycles": out})
+}
+
+func (s *Server) recordRsiCycle(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		LiveWorkspaceID    int64           `json:"live_workspace_id"`
+		SampleSize         int             `json:"sample_size"`
+		WinRate            float64         `json:"win_rate"`
+		TargetWR           float64         `json:"target_wr"`
+		Evidence           json.RawMessage `json:"evidence"`
+		CandidateConfig    json.RawMessage `json:"candidate_config"`
+		CreatedWorkspaceID *int64          `json:"created_workspace_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.LiveWorkspaceID == 0 || len(body.CandidateConfig) == 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: live_workspace_id and candidate_config are required"))
+		return
+	}
+	if len(body.Evidence) == 0 {
+		body.Evidence = json.RawMessage(`{}`)
+	}
+	var id int64
+	if err := s.pool.QueryRow(r.Context(), `
+		INSERT INTO rsi_cycles (live_workspace_id, sample_size, win_rate, target_wr,
+		                        evidence, candidate_config, created_workspace_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		body.LiveWorkspaceID, body.SampleSize, body.WinRate, body.TargetWR,
+		body.Evidence, body.CandidateConfig, body.CreatedWorkspaceID).Scan(&id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

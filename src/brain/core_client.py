@@ -39,6 +39,24 @@ def price(name: str) -> dict:
     return _request("GET", f"/api/price?name={name}")
 
 
+def create_workspace(name: str, config: dict, created_by: str = "rsi-agent") -> dict:
+    return _request("POST", "/api/workspaces", {
+        "name": name, "created_by": created_by, "config": config,
+    })
+
+
+def delete_workspace(workspace_id: int) -> dict:
+    return _request("DELETE", f"/api/workspaces/{workspace_id}")
+
+
+def rsi_cycles() -> list[dict]:
+    return _request("GET", "/api/rsi/cycles")["cycles"]
+
+
+def record_rsi_cycle(row: dict) -> dict:
+    return _request("POST", "/api/rsi/cycles", row)
+
+
 def create_proposal(workspace_id: int, config: dict, metrics: dict) -> dict:
     return _request("POST", "/api/proposals", {
         "workspace_id": workspace_id, "config": config, "metrics": metrics,

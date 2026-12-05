@@ -128,6 +128,14 @@ req POST "/api/proposals/$prop2_id/reject" >/dev/null
 [[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "409" ]] || fail 'rejected proposal was promoted'
 pass 'rejected proposal cannot be promoted'
 
+del_body=$(printf '{"name":"delete-test","created_by":"operator","config":{"instrument":"XRPUSD","broker_symbol":"XRPUSDm","timeframe":"M5","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}}')
+del_id=$(req POST /api/workspaces "$del_body" | jq -er .id)
+[[ "$(status_of DELETE "/api/workspaces/$del_id")" == "200" ]] || fail 'draft delete failed'
+[[ "$(psql_t "SELECT count(*) FROM workspaces WHERE id = $del_id")" == "0" ]] || fail 'draft still exists'
+pass 'draft workspace can be deleted'
+[[ "$(status_of DELETE "/api/workspaces/$id_a")" == "409" ]] || fail 'live workspace was deleted'
+pass 'live workspace cannot be deleted'
+
 no_sl=$(printf '{"workspace_id":%s,"idem_key":"e2e-nosl","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25}' "$id_a")
 [[ "$(status_of POST /api/intents "$no_sl")" == "400" ]] || fail 'order without a stop was accepted'
 pass 'order without a stop is rejected'
@@ -275,6 +283,19 @@ pass 'exactly one live workspace'
 req POST /api/settings/live '{"allow":false}' >/dev/null
 close_test_positions
 pass 'live trading disabled again'
+
+# Recursive self improvement: a win rate below target must promote a new draft
+# workspace automatically, without any human approval.
+live_id=$(psql_t "SELECT id FROM workspaces WHERE status = 'live'")
+psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
+  SELECT $live_id, 'rsi-sim-' || g, 'ETHUSDm', 'buy', 0.01, 100, 100, -1, -1, 'sl/tp'
+  FROM generate_series(1, 30) AS g" >/dev/null
+promoted=$("${DC[@]}" exec -T runner python -c 'import core_client, rsi; print(rsi.run(core_client))' | tail -1)
+[[ "$promoted" =~ ^[0-9]+$ ]] && [[ "$promoted" != "0" ]] || fail "rsi did not promote: $promoted"
+[[ "$(psql_t "SELECT created_by FROM workspaces WHERE id = $promoted")" == "rsi-agent" ]] || fail 'rsi workspace has the wrong author'
+[[ "$(req GET /api/rsi/cycles | jq '.cycles | length')" -ge 1 ]] || fail 'rsi cycle was not recorded'
+psql_t "DELETE FROM trades WHERE ticket LIKE 'rsi-sim-%'" >/dev/null
+pass "rsi promoted workspace $promoted without approval"
 
 pass 'phase 3 e2e complete'
 

@@ -55,6 +55,16 @@ def create_workspace(payload: dict) -> dict:
     return _post("/api/workspaces", payload)
 
 
+@router.get("/cycles")
+def cycles() -> dict:
+    return _get("/api/rsi/cycles")
+
+
+@router.delete("/workspaces/{workspace_id}")
+def delete_workspace(workspace_id: int) -> dict:
+    return _delete(f"/api/workspaces/{workspace_id}")
+
+
 @router.get("/proposals")
 def proposals() -> dict:
     return _get("/api/proposals?status=quarantined")
@@ -88,6 +98,19 @@ def metrics() -> dict:
 @router.get("/settings")
 def settings() -> dict:
     return _get("/api/settings")
+
+
+def _delete(path: str) -> dict:
+    url = CORE_URL.rstrip("/") + path
+    request = urllib.request.Request(url, method="DELETE")
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
 
 
 def _post(path: str, payload: dict) -> dict:

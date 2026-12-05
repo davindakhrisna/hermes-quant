@@ -44,12 +44,11 @@ profit factor, max drawdown in R and the last-50 expectancy from closed trades.
 Promotion requires 200 trades, expectancy >= 0.15R, PF >= 1.3, drawdown <= 12R and
 a non-negative last 50. An empty sample fails with explicit reasons.
 
-**Improvement is quarantined.** Postmortems classify each closed trade; only a
-loss beyond -2R counts as a regime shift that permits a rewrite. `propose.py`
-runs a deterministic grid (breakout and mean-reversion), takes the best candidate
-of each family, and stores quarantined proposals. Promotion is a human action in
-the dashboard and creates a new draft workspace; the live configuration is never
-mutated.
+**Improvement is automatic.** Postmortems classify each closed trade. When the
+live win rate falls below target with at least 30 trades, `rsi.py` stores the
+outcomes in Qdrant, retrieves similar cases, evaluates a small grid and creates a
+promoted draft workspace without human approval. A human only chooses which
+workspace is live; configuration is never edited in place.
 
 **News needs no key.** Lane A is the ForexFactory weekly calendar (USD and
 multi-currency, high/medium impact) cached for 15 minutes because the public feed

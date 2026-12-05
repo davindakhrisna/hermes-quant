@@ -14,10 +14,12 @@ trade-off.
    per order, promotion only when flat. Never allow a second order-sending
    workspace.
 2. **Workspace config is immutable.** Change means clone into a new workspace.
-   Agents may create `draft`; only a human promotes to `live`.
+   The RSI loop may create promoted drafts automatically; a human only chooses
+   which workspace is live.
 3. **Guardrails are not agent-writable.** Daily/weekly/kill drawdown,
    risk-per-trade and the live-trading switch live in the account plane,
-   written only by the dashboard. The agent reads them; it never writes them.
+   written only by the dashboard. The human also owns workspace add, delete and
+   activate; the agent reads everything and only creates promoted drafts.
 4. **No hardcoded instrument facts.** Symbol, contract size, tick value, tick
    size, swap, volume limits all come from `symbol_info()` /
    `account_info()` at runtime. Cent accounts (`USTEC.c`) must work without

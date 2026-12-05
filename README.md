@@ -83,6 +83,16 @@ M1, or as `params.poll_seconds` demands (capped at 60). A scalping workspace
 therefore reacts to each M1 close within a few seconds. The proposal generator
 adds the scalp grid only for M1 and M5 workspaces.
 
+## Recursive self improvement
+
+Qdrant runs in the stack. When the live workspace has at least 30 closed trades
+and its win rate is below the configured target, the RSI loop stores the recent
+outcomes as vectors, retrieves similar contexts, evaluates a small parameter
+grid, and creates a promoted draft workspace (`created_by = rsi-agent`) with the
+best candidate. No human approval is involved in promotion. A human only turns
+live trading on or off and adds, deletes or activates workspaces; configuration
+is never edited in place.
+
 ## Agent tools
 
 `scripts/agent.sh "use mt5_state and report the equity"` runs a one-shot query as
