@@ -11,9 +11,12 @@ import (
 	"hermes-quant/core/internal/market"
 )
 
+const barsRetention = 5000
+
 type Recorder struct {
-	pool   *pgxpool.Pool
-	client *market.Client
+	pool      *pgxpool.Pool
+	client    *market.Client
+	lastPrune time.Time
 }
 
 func New(pool *pgxpool.Pool, client *market.Client) *Recorder {
@@ -35,7 +38,25 @@ func (r *Recorder) Run(ctx context.Context, interval time.Duration) {
 			if err := r.sync(ctx); err != nil {
 				log.Printf("recorder: %v", err)
 			}
+			if time.Since(r.lastPrune) >= 30*time.Minute {
+				r.lastPrune = time.Now()
+				r.prune(ctx)
+			}
 		}
+	}
+}
+
+// prune keeps the newest barsRetention bars per symbol and timeframe.
+func (r *Recorder) prune(ctx context.Context) {
+	_, err := r.pool.Exec(ctx, `
+		DELETE FROM bars b
+		WHERE b.ts < (
+			SELECT same.ts FROM bars same
+			WHERE same.symbol = b.symbol AND same.timeframe = b.timeframe
+			ORDER BY same.ts DESC OFFSET $1 LIMIT 1
+		)`, barsRetention)
+	if err != nil {
+		log.Printf("recorder: prune: %v", err)
 	}
 }
 

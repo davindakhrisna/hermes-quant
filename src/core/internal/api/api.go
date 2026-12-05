@@ -45,6 +45,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/positions", s.positions)
 	mux.HandleFunc("GET /api/deals", s.deals)
 	mux.HandleFunc("GET /api/reconciliation", s.reconciliation)
+	mux.HandleFunc("GET /api/metrics", s.metrics)
 	mux.HandleFunc("GET /api/workspaces", s.listWorkspaces)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
@@ -632,6 +633,37 @@ func (s *Server) rejectProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	var equity, dayPnL float64
+	var halted bool
+	var liveID *int64
+	var positions, trades24h, quarantined, postmortems, migrations int
+	var lastBar *time.Time
+
+	_ = s.pool.QueryRow(r.Context(), "SELECT equity, day_pnl, halted FROM accounts WHERE id = 1").Scan(&equity, &dayPnL, &halted)
+	_ = s.pool.QueryRow(r.Context(), "SELECT id FROM workspaces WHERE status = 'live'").Scan(&liveID)
+	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM positions").Scan(&positions)
+	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM trades WHERE closed_at > now() - interval '24 hours'").Scan(&trades24h)
+	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM proposals WHERE status = 'quarantined'").Scan(&quarantined)
+	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM postmortems").Scan(&postmortems)
+	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM schema_migrations").Scan(&migrations)
+	_ = s.pool.QueryRow(r.Context(), "SELECT max(ts) FROM bars").Scan(&lastBar)
+
+	out := map[string]any{
+		"equity": equity, "day_pnl": dayPnL, "halted": halted,
+		"open_positions": positions, "trades_24h": trades24h,
+		"proposals_quarantined": quarantined, "postmortems": postmortems,
+		"migrations_applied": migrations,
+	}
+	if liveID != nil {
+		out["live_workspace_id"] = *liveID
+	}
+	if lastBar != nil {
+		out["last_bar_at"] = lastBar.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {

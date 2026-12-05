@@ -52,6 +52,10 @@ psql_t "TRUNCATE proposals, postmortems, trades, fills, positions, intents, work
 psql_t "UPDATE accounts SET day_pnl = 0, halted = false WHERE id = 1" >/dev/null
 pass 'database reset'
 
+metrics=$(req GET /api/metrics)
+jq -e '.migrations_applied >= 7 and .equity > 0 and .halted == false' <<< "$metrics" >/dev/null || fail "metrics wrong: $metrics"
+pass 'metrics endpoint reports schema and account state'
+
 req POST /api/settings/live '{"allow":true}' >/dev/null
 pass 'live trading enabled from the dashboard endpoint'
 

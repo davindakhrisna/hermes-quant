@@ -1,9 +1,16 @@
+x-logging: &logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 name: hermes-quant
 
 services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    logging: *logs
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cloudquant}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example)}
@@ -43,6 +50,7 @@ services:
     build: ./src/bridge
     image: hermes-quant-bridge
     restart: unless-stopped
+    logging: *logs
     environment:
       - MT5_HOST=mt5
       - MT5_PORT=${MT5_SERVER_PORT:-8001}
@@ -62,6 +70,7 @@ services:
     build: ./src/core
     image: hermes-quant-core
     restart: unless-stopped
+    logging: *logs
     environment:
       - PORT=8080
       - DATABASE_URL=postgres://${POSTGRES_USER:-cloudquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cloudquant}?sslmode=disable
@@ -85,6 +94,7 @@ services:
     build: ./src/brain
     image: hermes-quant-brain
     restart: unless-stopped
+    logging: *logs
     environment:
       - PORT=8081
       - CORE_URL=http://core:8080
@@ -103,6 +113,7 @@ services:
     build: ./src/brain
     image: hermes-quant-brain
     restart: unless-stopped
+    logging: *logs
     healthcheck:
       test: ["CMD", "python", "-c", "import core_client; core_client.state()"]
       interval: 30s
@@ -119,6 +130,7 @@ services:
     build: ./src/brain
     image: hermes-quant-brain
     restart: unless-stopped
+    logging: *logs
     healthcheck:
       test: ["CMD", "python", "-c", "import core_client; core_client.state()"]
       interval: 30s
@@ -137,6 +149,7 @@ services:
     profiles: ["hermes"]
     image: ${HERMES_IMAGE:-ghcr.io/nousresearch/hermes-agent:latest}
     restart: unless-stopped
+    logging: *logs
     environment:
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}
@@ -150,6 +163,7 @@ services:
     profiles: ["hermes"]
     image: ${HERMES_IMAGE:-ghcr.io/nousresearch/hermes-agent:latest}
     restart: unless-stopped
+    logging: *logs
     environment:
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}

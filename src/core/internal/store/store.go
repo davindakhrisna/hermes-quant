@@ -38,8 +38,24 @@ func Open(ctx context.Context, dsn, migrationsDir string) (*Store, error) {
 
 	migCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if _, err := pool.Exec(migCtx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			name TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("store: create schema_migrations: %w", err)
+	}
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+			continue
+		}
+		var applied bool
+		if err := pool.QueryRow(migCtx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", entry.Name()).Scan(&applied); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("store: check %s: %w", entry.Name(), err)
+		}
+		if applied {
 			continue
 		}
 		body, err := os.ReadFile(filepath.Join(migrationsDir, entry.Name()))
@@ -47,9 +63,24 @@ func Open(ctx context.Context, dsn, migrationsDir string) (*Store, error) {
 			pool.Close()
 			return nil, fmt.Errorf("store: read %s: %w", entry.Name(), err)
 		}
-		if _, err := pool.Exec(migCtx, string(body)); err != nil {
+		tx, err := pool.Begin(migCtx)
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("store: begin %s: %w", entry.Name(), err)
+		}
+		if _, err := tx.Exec(migCtx, string(body)); err != nil {
+			_ = tx.Rollback(migCtx)
 			pool.Close()
 			return nil, fmt.Errorf("store: migrate %s: %w", entry.Name(), err)
+		}
+		if _, err := tx.Exec(migCtx, "INSERT INTO schema_migrations (name) VALUES ($1)", entry.Name()); err != nil {
+			_ = tx.Rollback(migCtx)
+			pool.Close()
+			return nil, fmt.Errorf("store: record %s: %w", entry.Name(), err)
+		}
+		if err := tx.Commit(migCtx); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("store: commit %s: %w", entry.Name(), err)
 		}
 	}
 	return s, nil
