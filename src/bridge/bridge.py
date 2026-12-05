@@ -77,6 +77,28 @@ def positions_payload(client: MetaTrader5) -> list:
     ]
 
 
+def tick_payload(client: MetaTrader5, name: str) -> dict:
+    tick = client.symbol_info_tick(name)
+    if tick is None:
+        raise ValueError(f"no tick for {name!r}")
+    return {'symbol': name, 'bid': float(tick.bid), 'ask': float(tick.ask), 'time': int(tick.time)}
+
+
+def symbol_payload(client: MetaTrader5, name: str) -> dict:
+    info = client.symbol_info(name)
+    if info is None:
+        raise ValueError(f"symbol {name!r} not found")
+    return {
+        'name': info.name, 'description': info.description,
+        'contract_size': float(info.trade_contract_size),
+        'tick_size': float(info.trade_tick_size),
+        'tick_value': float(info.trade_tick_value),
+        'volume_min': float(info.volume_min),
+        'volume_step': float(info.volume_step),
+        'digits': int(info.digits),
+    }
+
+
 def deals_payload(client: MetaTrader5, days: int) -> list:
     # mt5linux cannot pickle datetime arguments: serialize ISO strings and let
     # the remote interpreter construct them, which also avoids its missing
@@ -97,7 +119,8 @@ def deals_payload(client: MetaTrader5, days: int) -> list:
             'type': int(d.type), 'entry': int(d.entry), 'volume': float(d.volume),
             'price': float(d.price), 'profit': float(d.profit),
             'commission': float(d.commission), 'swap': float(d.swap),
-            'time': int(d.time), 'magic': int(d.magic), 'comment': d.comment,
+            'position': int(d.position_id), 'time': int(d.time),
+            'magic': int(d.magic), 'comment': d.comment,
         }
         for d in rows
     ]
@@ -136,6 +159,10 @@ class Handler(BaseHTTPRequestHandler):
                 )})
             elif parsed.path == '/positions':
                 self._json(200, {'positions': positions_payload(client)})
+            elif parsed.path == '/tick':
+                self._json(200, tick_payload(client, query.get('name', '')))
+            elif parsed.path == '/symbol':
+                self._json(200, symbol_payload(client, query.get('name', '')))
             elif parsed.path == '/deals':
                 days = int(query.get('days', '7'))
                 self._json(200, {'deals': deals_payload(client, days)})

@@ -147,6 +147,8 @@ type Deal struct {
 	Symbol     string  `json:"symbol"`
 	Type       int     `json:"type"`
 	Volume     float64 `json:"volume"`
+	Position   int64   `json:"position"`
+	Entry      int     `json:"entry"`
 	Price      float64 `json:"price"`
 	Profit     float64 `json:"profit"`
 	Commission float64 `json:"commission"`
@@ -161,4 +163,34 @@ func (c *Client) Deals(ctx context.Context, days int) ([]Deal, error) {
 	path := fmt.Sprintf("/deals?days=%d", days)
 	err := c.get(ctx, path, &out)
 	return out.Deals, err
+}
+// SymbolInfo is the runtime contract description. Nothing about an instrument
+// may be hardcoded elsewhere.
+type SymbolInfo struct {
+	Name         string  `json:"name"`
+	Description  string  `json:"description"`
+	ContractSize float64 `json:"contract_size"`
+	TickSize     float64 `json:"tick_size"`
+	TickValue    float64 `json:"tick_value"`
+	VolumeMin    float64 `json:"volume_min"`
+	VolumeStep   float64 `json:"volume_step"`
+	Digits       int     `json:"digits"`
+}
+
+func (c *Client) Symbol(ctx context.Context, name string) (SymbolInfo, error) {
+	var out SymbolInfo
+	err := c.get(ctx, "/symbol?name="+url.QueryEscape(name), &out)
+	return out, err
+}
+type Tick struct {
+	Symbol string  `json:"symbol"`
+	Bid    float64 `json:"bid"`
+	Ask    float64 `json:"ask"`
+	Time   int64   `json:"time"`
+}
+
+func (c *Client) Price(ctx context.Context, name string) (Tick, error) {
+	var out Tick
+	err := c.get(ctx, "/tick?name="+url.QueryEscape(name), &out)
+	return out, err
 }

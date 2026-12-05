@@ -21,6 +21,8 @@ func (h *HTTP) Place(ctx context.Context, order Order) (Fill, error) {
 		Symbol:  order.Symbol,
 		Side:    order.Side,
 		Volume:  order.Volume,
+		SL:      order.SL,
+		TP:      order.TP,
 		Comment: "hermes-quant",
 	})
 	if err != nil {

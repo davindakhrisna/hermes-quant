@@ -26,6 +26,10 @@ def bars(symbol: str, timeframe: str, limit: int = 300) -> list[dict]:
     return _request("GET", f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}")["bars"]
 
 
+def symbol(name: str) -> dict:
+    return _request("GET", f"/api/symbol?name={name}")
+
+
 def workspace() -> dict:
     return _request("GET", "/api/workspace")
 

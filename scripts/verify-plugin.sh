@@ -6,8 +6,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ENV_FILE="${ENV_FILE:-.env}"
 [[ -f "$ENV_FILE" ]] || { echo "skip plugin check: no $ENV_FILE" >&2; exit 0; }
-user="$(sed -n 's/^HERMES_DASHBOARD_USER=//p' "$ENV_FILE" | head -1)"
-pass="$(sed -n 's/^HERMES_DASHBOARD_PASSWORD=//p' "$ENV_FILE" | head -1)"
+user="$(sed -n 's/^CUSTOM_USER=//p' "$ENV_FILE" | head -1)"
+pass="$(sed -n 's/^PASSWORD=//p' "$ENV_FILE" | head -1)"
 [[ -n "$user" && -n "$pass" ]] || { echo "skip plugin check: dashboard credentials missing" >&2; exit 0; }
 
 base="http://127.0.0.1:9119"

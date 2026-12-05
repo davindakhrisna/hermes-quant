@@ -12,6 +12,8 @@ type Order struct {
 	Symbol string
 	Side   string
 	Volume float64
+	SL     float64
+	TP     float64
 }
 
 // Fill is the execution receipt. Ticket is the broker identifier.

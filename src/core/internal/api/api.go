@@ -33,11 +33,14 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) h
 	mux.HandleFunc("GET /api/settings", s.settings)
 	mux.HandleFunc("POST /api/settings/live", s.setLive)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
+	mux.HandleFunc("GET /api/symbol", s.symbol)
+	mux.HandleFunc("GET /api/price", s.price)
 	mux.HandleFunc("GET /api/deals", s.deals)
 	mux.HandleFunc("GET /api/reconciliation", s.reconciliation)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
 	mux.HandleFunc("POST /api/intents", s.intent)
+	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
 	mux.HandleFunc("POST /api/halt", s.halt)
 	mux.HandleFunc("POST /api/resume", s.resume)
 	return mux
@@ -85,12 +88,17 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pnl(w http.ResponseWriter, r *http.Request) {
-	v, err := s.gw.Pnl(r.Context())
+	var trades int
+	var net, expectancy, winRate float64
+	err := s.pool.QueryRow(r.Context(), "SELECT count(*), COALESCE(sum(pnl), 0), COALESCE(avg(r_multiple), 0), COALESCE(100.0 * sum(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) / NULLIF(count(*), 0), 0) FROM trades").
+		Scan(&trades, &net, &expectancy, &winRate)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, v)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trades": trades, "net_pnl": net, "expectancy_r": expectancy, "win_rate": winRate,
+	})
 }
 
 func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +152,7 @@ func (s *Server) trades(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	query := "SELECT f.ticket, f.price, f.volume, i.workspace_id, i.idem_key, f.created_at FROM fills f JOIN intents i ON i.id = f.intent_id ORDER BY f.created_at DESC LIMIT $1"
+	query := "SELECT ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, closed_at FROM trades ORDER BY closed_at DESC LIMIT $1"
 	rows, err := s.pool.Query(r.Context(), query, limit)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
@@ -154,18 +162,18 @@ func (s *Server) trades(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]map[string]any, 0, limit)
 	for rows.Next() {
-		var ticket, idemKey string
-		var price, volume float64
-		var workspaceID int64
-		var created time.Time
-		if err := rows.Scan(&ticket, &price, &volume, &workspaceID, &idemKey, &created); err != nil {
+		var ticket, symbol, side, reason string
+		var volume, openPrice, closePrice, pnl, r float64
+		var closed time.Time
+		if err := rows.Scan(&ticket, &symbol, &side, &volume, &openPrice, &closePrice, &pnl, &r, &reason, &closed); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		out = append(out, map[string]any{
-			"ticket": ticket, "price": price, "volume": volume,
-			"workspace_id": workspaceID, "idem_key": idemKey,
-			"created_at": created.UTC().Format(time.RFC3339),
+			"ticket": ticket, "symbol": symbol, "side": side, "volume": volume,
+			"open_price": openPrice, "close_price": closePrice,
+			"pnl": pnl, "r_multiple": r, "exit_reason": reason,
+			"closed_at": closed.UTC().Format(time.RFC3339),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"trades": out})
@@ -248,6 +256,42 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) price(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: name is required"))
+		return
+	}
+	tick, err := s.market.Price(r.Context(), name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tick)
+}
+
+func (s *Server) symbol(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: name is required"))
+		return
+	}
+	info, err := s.market.Symbol(r.Context(), name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
 func (s *Server) deals(w http.ResponseWriter, r *http.Request) {
 	if s.market == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
@@ -298,6 +342,30 @@ func (s *Server) reconciliation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, recon.Match(tickets, deals))
 }
 
+func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	ticket := r.PathValue("ticket")
+	id, err := strconv.ParseInt(ticket, 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	price, err := s.market.Close(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	result, err := s.gw.RecordClose(r.Context(), ticket, price, "manual")
+	if err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name      string                  `json:"name"`
@@ -334,6 +402,20 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if s.market != nil {
+		info, err := s.market.Symbol(r.Context(), req.Symbol)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		req.ContractSize = info.ContractSize
+		req.TickSize = info.TickSize
+		req.TickValue = info.TickValue
+		if req.Volume < info.VolumeMin {
+			writeErr(w, http.StatusBadRequest, errors.New("api: volume below the symbol minimum"))
+			return
+		}
 	}
 	res, err := s.gw.PlaceIntent(r.Context(), req)
 	if err != nil {

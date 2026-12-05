@@ -17,6 +17,7 @@ import (
 
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/risk"
+	"hermes-quant/core/internal/trade"
 )
 
 var (
@@ -95,6 +96,11 @@ type IntentRequest struct {
 	Side        string  `json:"side"`
 	Volume      float64 `json:"volume"`
 	RiskPct     float64 `json:"risk_pct"`
+	SL          float64 `json:"sl"`
+	TP          float64 `json:"tp"`
+	ContractSize float64 `json:"contract_size"`
+	TickSize    float64 `json:"tick_size"`
+	TickValue   float64 `json:"tick_value"`
 }
 
 type IntentResult struct {
@@ -350,7 +356,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: decision.Reason}, nil
 	}
 
-	fill, placeErr := g.broker.Place(ctx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume})
+	fill, placeErr := g.broker.Place(ctx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume, SL: req.SL, TP: req.TP})
 	if placeErr != nil {
 		if _, uerr := tx.Exec(ctx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
 			return IntentResult{}, uerr
@@ -367,8 +373,10 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO positions (workspace_id, ticket, symbol, side, volume)
-		VALUES ($1, $2, $3, $4, $5)`, req.WorkspaceID, fill.Ticket, req.Symbol, req.Side, req.Volume); err != nil {
+		INSERT INTO positions (workspace_id, ticket, symbol, side, volume, open_price, sl, tp, contract_size, tick_size, tick_value)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		req.WorkspaceID, fill.Ticket, req.Symbol, req.Side, req.Volume, fill.Price,
+		req.SL, req.TP, normalize(req.ContractSize), normalize(req.TickSize), normalize(req.TickValue)); err != nil {
 		return IntentResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
@@ -378,6 +386,64 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 	return IntentResult{IntentID: intentID, State: "filled", Ticket: fill.Ticket, Price: fill.Price}, nil
+}
+
+// CloseResult is the recorded outcome of one exit.
+type CloseResult struct {
+	Ticket string  `json:"ticket"`
+	PnL    float64 `json:"pnl"`
+	R      float64 `json:"r_multiple"`
+	Reason string  `json:"exit_reason"`
+}
+
+// RecordClose turns an open position into a closed trade. It is idempotent:
+// a ticket that already has a trade row is not double counted.
+func (g *Gateway) RecordClose(ctx context.Context, ticket string, closePrice float64, reason string) (CloseResult, error) {
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return CloseResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var id, workspaceID int64
+	var symbol, side string
+	var volume, openPrice, stop, tickSize, tickValue float64
+	err = tx.QueryRow(ctx, `
+		SELECT id, workspace_id, symbol, side, volume, open_price, sl, tick_size, tick_value
+		FROM positions WHERE ticket = $1 FOR UPDATE`, ticket).
+		Scan(&id, &workspaceID, &symbol, &side, &volume, &openPrice, &stop, &tickSize, &tickValue)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CloseResult{}, ErrNotFound
+		}
+		return CloseResult{}, err
+	}
+
+	pnl, r := trade.Compute(side, openPrice, closePrice, stop, volume, tickSize, tickValue)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (ticket) DO NOTHING`,
+		workspaceID, ticket, symbol, side, volume, openPrice, closePrice, pnl, r, reason); err != nil {
+		return CloseResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM positions WHERE id = $1`, id); err != nil {
+		return CloseResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE accounts SET day_pnl = day_pnl + $1 WHERE id = 1`, pnl); err != nil {
+		return CloseResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CloseResult{}, err
+	}
+	return CloseResult{Ticket: ticket, PnL: pnl, R: r, Reason: reason}, nil
+}
+
+func normalize(v float64) float64 {
+	if v <= 0 {
+		return 1
+	}
+	return v
 }
 
 func (g *Gateway) State(ctx context.Context) (StateView, error) {

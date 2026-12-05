@@ -14,6 +14,7 @@ import (
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
+	"hermes-quant/core/internal/monitor"
 	"hermes-quant/core/internal/recorder"
 	"hermes-quant/core/internal/store"
 )
@@ -65,6 +66,7 @@ func main() {
 	if marketClient != nil {
 		go recorder.New(st.Pool, marketClient).Run(context.Background(), 60*time.Second)
 		go account.New(st.Pool, marketClient, killDD).Run(context.Background(), 30*time.Second)
+		go monitor.New(st.Pool, gw, marketClient).Run(context.Background(), 20*time.Second)
 	}
 
 	srv := &http.Server{

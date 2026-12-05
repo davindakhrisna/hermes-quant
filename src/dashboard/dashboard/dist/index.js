@@ -1,9 +1,9 @@
 /* PnL dashboard plugin.
  *
- * Theme contract: every colour comes from the dashboard's own CSS variables
- * (var(--foreground), var(--card), ...) through inline styles, and structure
- * comes from the SDK components. There is no palette in this file, so a theme
- * switch in Hermes repaints this tab with no change here.
+ * Theme contract: text uses the dashboard's semantic token classes
+ * (text-text-primary / text-text-secondary), structure uses SDK components and
+ * layout-only inline styles. There is no palette here, so switching the Hermes
+ * theme repaints this tab untouched.
  */
 (function () {
   "use strict";
@@ -19,24 +19,9 @@
 
   var poll = { ms: 5000 };
 
-  function assign(target) {
-    for (var i = 1; i < arguments.length; i += 1) {
-      var source = arguments[i];
-      if (!source) continue;
-      for (var key in source) {
-        if (Object.prototype.hasOwnProperty.call(source, key)) target[key] = source[key];
-      }
-    }
-    return target;
-  }
-
-  var tokens = {
-    color: "var(--foreground, currentColor)",
-    muted: "var(--muted-foreground, currentColor)",
-    card: "var(--card, transparent)",
-    border: "var(--border, currentColor)",
-    danger: "var(--destructive, currentColor)",
-    accent: "var(--primary, currentColor)",
+  var frame = {
+    border: "1px solid var(--border, currentColor)",
+    borderRadius: "8px",
   };
 
   function useJson(path) {
@@ -60,53 +45,53 @@
   }
 
   function shell(children) {
-    return h("div", { style: { padding: "16px", color: tokens.color } }, children);
+    return h("div", { className: "text-text-primary", style: { padding: "16px" } }, children);
   }
 
   function StatusBand(props) {
-    var running = props.running;
     return h(
       "div",
       {
-        style: assign({
+        style: {
           display: "flex", alignItems: "center", gap: "12px",
           padding: "14px 16px", marginBottom: "16px",
-          border: "1px solid " + tokens.border, borderRadius: "8px",
-          background: tokens.card,
-        }),
+          border: frame.border, borderRadius: frame.borderRadius,
+        },
       },
       h("span", {
         "aria-hidden": "true",
         style: {
           width: "10px", height: "10px", borderRadius: "50%",
-          background: running ? tokens.accent : tokens.danger,
+          background: props.running ? "var(--primary, currentColor)" : "var(--destructive, currentColor)",
         },
       }),
-      h("span", { style: { fontWeight: 600 } }, running ? "Live workspace" : "No live workspace"),
-      h("span", { style: { color: tokens.muted } },
-        running ? props.workspace : "create and activate a workspace to start"),
+      h("span", { style: { fontWeight: 600 } }, props.running ? "Live workspace" : "No live workspace"),
+      h("span", { className: "text-text-secondary" },
+        props.running ? props.workspace : "create and activate a workspace to start"),
     );
   }
 
-  // React calls a component with a single props object; this must not be read
-  // as positional arguments or the props object lands in the tree as a child.
+  // React calls a component with one props object; positional parameters here
+  // used to render the props object as a child (React error #31).
   function Metric(props) {
-    var label = props.label;
     var value = props.value;
     var hint = props.hint;
-    return h(C.Card || "div", { style: { border: "1px solid " + tokens.border, background: tokens.card } },
-      h(C.CardHeader || "div", null, h(C.CardTitle || "div", { style: { fontSize: "13px", color: tokens.muted } }, String(label))),
+    return h(C.Card || "div", null,
+      h(C.CardHeader || "div", null,
+        h(C.CardTitle || "div", { className: "text-text-secondary", style: { fontSize: "13px" } },
+          String(props.label))),
       h(C.CardContent || "div", null,
-        h("div", { style: { fontSize: "24px", fontWeight: 600, fontVariantNumeric: "tabular-nums" } }, String(value)),
-        hint ? h("div", { style: { fontSize: "12px", color: tokens.muted } }, String(hint)) : null));
+        h("div", { className: "text-text-primary", style: { fontSize: "24px", fontWeight: 600, fontVariantNumeric: "tabular-nums" } },
+          String(value)),
+        hint ? h("div", { className: "text-text-secondary", style: { fontSize: "12px" } }, String(hint)) : null));
   }
 
   function PnlPage() {
     var state = useJson("/api/plugins/pnl/state");
     var pnl = useJson("/api/plugins/pnl/summary");
     var settings = useJson("/api/plugins/pnl/settings");
-    var refresh = React.useState(0);
-    var setRefresh = refresh[1];
+    var bump = React.useState(0);
+    var setBump = bump[1];
 
     function toggleLive() {
       var allow = !(settings.data && settings.data.allow_live);
@@ -114,16 +99,18 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allow: allow }),
-      }).then(function () { setRefresh(refresh[0] + 1); }).catch(function () {});
+      }).then(function () { setBump(bump[0] + 1); }).catch(function () {});
     }
+
     var data = state.data;
     var summary = pnl.data;
 
     if (state.error) {
-      return shell(h("div", { style: { color: tokens.danger } }, "control plane unreachable: " + state.error));
+      return shell(h("div", { style: { color: "var(--destructive, currentColor)" } },
+        "control plane unreachable: " + state.error));
     }
     if (!data) {
-      return shell(h("div", { style: { color: tokens.muted } }, "loading"));
+      return shell(h("div", { className: "text-text-secondary" }, "loading"));
     }
 
     var running = data.live_workspace_id > 0;
@@ -135,27 +122,29 @@
         key: "live",
         type: "button",
         onClick: toggleLive,
+        className: "text-text-primary",
         style: {
           marginBottom: "16px", padding: "8px 14px", cursor: "pointer",
-          border: "1px solid " + tokens.border, borderRadius: "6px",
-          background: tokens.card, color: tokens.color, fontSize: "13px",
+          border: frame.border, borderRadius: "6px", background: "transparent",
+          fontSize: "13px",
         },
       }, "Live trading: " + (settings.data && settings.data.allow_live ? "ON" : "OFF")),
       h("div", {
         key: "metrics",
         style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "12px" },
       }, [
-        h(Metric, { key: "eq", label: "Equity", value: data.equity.toFixed(2) }, null),
-        h(Metric, { key: "pnl", label: "Day PnL", value: data.day_pnl.toFixed(2) },
-          data.day_pnl < 0 ? "loss" : "gain"),
-        h(Metric, { key: "pos", label: "Open positions", value: String(data.open_positions) }, null),
+        h(Metric, { key: "eq", label: "Equity", value: data.equity.toFixed(2) }),
+        h(Metric, { key: "pnl", label: "Day PnL", value: data.day_pnl.toFixed(2),
+          hint: data.day_pnl < 0 ? "loss" : "gain" }),
+        h(Metric, { key: "pos", label: "Open positions", value: String(data.open_positions) }),
         h(Metric, { key: "trades", label: "Gate progress",
-          value: data.trades + "/" + data.gate_target }, progress + "% of the sample window"),
+          value: data.trades + "/" + data.gate_target, hint: progress + "% of the sample window" }),
       ]),
       summary ? h("div", {
         key: "costs",
-        style: { marginTop: "16px", padding: "12px 16px", border: "1px solid " + tokens.border,
-                 borderRadius: "8px", color: tokens.muted, fontSize: "13px" },
+        className: "text-text-secondary",
+        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
+                 borderRadius: frame.borderRadius, fontSize: "13px" },
       }, "Fills " + summary.trades + " · volume " + summary.volume +
          " · commission " + summary.commission + " · swap " + summary.swap) : null,
     ]);
@@ -166,7 +155,8 @@
     if (!state.data) return null;
     var data = state.data;
     return h("span", {
-      style: { fontSize: "12px", color: tokens.muted, fontVariantNumeric: "tabular-nums" },
+      className: "text-text-secondary",
+      style: { fontSize: "12px", fontVariantNumeric: "tabular-nums" },
       title: "Equity / day PnL",
     }, data.equity.toFixed(2) + " / " + (data.day_pnl >= 0 ? "+" : "") + data.day_pnl.toFixed(2));
   }

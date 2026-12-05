@@ -64,7 +64,7 @@ pass "workspace A created (id=$id_a)"
 [[ "$(status_of POST /api/workspaces "$body_a")" == "409" ]] || fail 'duplicate config must be rejected'
 pass 'duplicate config rejected'
 
-cfg_b=$(sed 's/"BTCUSDm"/"BTCJPYm"/' <<< "$cfg_a")
+cfg_b=$(sed 's/"BTCUSDm"/"ETHUSDm"/' <<< "$cfg_a")
 body_b=$(printf '{"name":"B","created_by":"operator","config":%s}' "$cfg_b")
 resp=$(req POST /api/workspaces "$body_b")
 id_b=$(jq -er .id <<< "$resp")
@@ -73,19 +73,24 @@ pass "workspace B created (id=$id_b)"
 [[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "200" ]] || fail 'activation failed'
 pass 'workspace A is the single live workspace'
 
-intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25}' "$id_a")
+price=$(req GET "/api/price?name=BTCUSDm" | jq -er .ask)
+sl=$(jq -n "$price - 50")
+tp=$(jq -n "$price + 100")
+intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"BTCUSDm","side":"buy","volume":0.02,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_a" "$sl" "$tp")
 resp=$(req POST /api/intents "$intent")
 jq -e '.state == "filled"' <<< "$resp" >/dev/null || fail "intent was not filled: $resp"
 intent_id=$(jq -er .intent_id <<< "$resp")
 ticket=$(jq -er .ticket <<< "$resp")
 [[ "$ticket" != "DRY-"* ]] || fail 'fill must come from the broker, not a simulation'
 pass "order executed on MT5 (ticket=$ticket)"
+[[ "$(psql_t "SELECT sl FROM positions WHERE ticket = '$ticket'")" != "0.00000" ]] || fail 'stop loss was not stored'
+pass 'stop loss stored on the position'
 
 resp2=$(req POST /api/intents "$intent")
 [[ "$(jq -r .intent_id <<< "$resp2")" == "$intent_id" ]] || fail 'idempotent replay created a new intent'
 pass 'replay returns the recorded intent'
 
-intent_conflict=$(sed 's/"volume":0.01/"volume":0.02/' <<< "$intent")
+intent_conflict=$(sed 's/"volume":0.02/"volume":0.03/' <<< "$intent")
 [[ "$(status_of POST /api/intents "$intent_conflict")" == "409" ]] || fail 'conflicting payload must be rejected'
 pass 'conflicting payload rejected'
 
@@ -95,10 +100,46 @@ pass 'position recorded'
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "409" ]] || fail 'activation with open positions must fail'
 pass 'activation blocked while positions are open'
 
-psql_t "DELETE FROM positions WHERE workspace_id = $id_a" >/dev/null
-close_test_positions
+closed=$(req POST "/api/positions/$ticket/close" "")
+jq -e '.pnl != null and .r_multiple != null' <<< "$closed" >/dev/null || fail "close did not record a trade: $closed"
+pass "position closed and trade recorded (pnl=$(jq -r .pnl <<< "$closed"), R=$(jq -r .r_multiple <<< "$closed"))"
+[[ "$(psql_t "SELECT count(*) FROM positions WHERE workspace_id = $id_a")" == "0" ]] || fail 'closed position still open in the ledger'
+[[ "$(psql_t "SELECT count(*) FROM trades WHERE workspace_id = $id_a")" == "1" ]] || fail 'trade row missing'
+[[ "$(req GET /api/pnl | jq -r .trades)" == "1" ]] || fail 'pnl summary did not pick up the trade'
+pass 'ledger, positions and pnl agree'
+
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "200" ]] || fail 'activation after flatten failed'
 pass 'workspace B promoted after flatten'
+
+# Exit detection: close the position at the broker only, bypassing core. The
+# monitor must find the closing deal and write the trade with its R.
+price_b=$(req GET "/api/price?name=ETHUSDm" | jq -er .ask)
+sl_b=$(jq -n "$price_b - 20")
+tp_b=$(jq -n "$price_b + 40")
+intent_b=$(printf '{"workspace_id":%s,"idem_key":"e2e-exit","symbol":"ETHUSDm","side":"buy","volume":0.1,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_b" "$sl_b" "$tp_b")
+resp=$(req POST /api/intents "$intent_b")
+jq -e '.state == "filled"' <<< "$resp" >/dev/null || fail "second order was not filled: $resp"
+ticket_b=$(jq -er .ticket <<< "$resp")
+pass "second position opened (ticket=$ticket_b)"
+
+"${DC[@]}" exec -T bridge python - "$ticket_b" <<'PY'
+import sys
+from mt5linux import MetaTrader5
+ticket = int(sys.argv[1])
+client = MetaTrader5(host='mt5', port=8001)
+client.initialize()
+client.order_send({'action': 1, 'position': ticket, 'symbol': 'ETHUSDm', 'volume': 0.1, 'type': 1})
+client.shutdown()
+PY
+
+for _ in $(seq 1 12); do
+  count=$(psql_t "SELECT count(*) FROM trades WHERE ticket = '$ticket_b'")
+  [[ "$count" == "1" ]] && break
+  sleep 3
+done
+[[ "$count" == "1" ]] || fail 'monitor did not record the broker-side exit'
+[[ "$(psql_t "SELECT exit_reason FROM trades WHERE ticket = '$ticket_b'")" == "sl/tp" ]] || fail 'exit reason is not sl/tp'
+pass 'monitor recorded the broker-side exit'
 
 stale=$(sed 's/"e2e-1"/"e2e-2"/' <<< "$intent")
 [[ "$(status_of POST /api/intents "$stale")" == "409" ]] || fail 'order from an archived workspace must be rejected'
