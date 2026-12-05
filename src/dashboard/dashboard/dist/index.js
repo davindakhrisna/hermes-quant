@@ -92,6 +92,12 @@
     var settings = useJson("/api/plugins/pnl/settings");
     var gate = useJson("/api/plugins/pnl/gate");
     var trades = useJson("/api/plugins/pnl/trades");
+    var proposals = useJson("/api/plugins/pnl/proposals");
+
+    function decide(id, action) {
+      SDK.fetchJSON("/api/plugins/pnl/proposals/" + id + "/" + action, { method: "POST" })
+        .then(function () { setBump(bump[0] + 1); }).catch(function () {});
+    }
     var bump = React.useState(0);
     var setBump = bump[1];
 
@@ -156,6 +162,28 @@
           " · max DD " + gate.data.metrics.max_drawdown_r.toFixed(1) + "R · last50 " +
           gate.data.metrics.last50_expectancy_r.toFixed(3) + "R"),
       ]) : null,
+      proposals.data && proposals.data.proposals.length ? h("div", {
+        key: "proposals",
+        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
+                 borderRadius: frame.borderRadius, fontSize: "13px" },
+      }, [
+        h("div", { key: "title", className: "text-text-primary", style: { fontWeight: 600, marginBottom: "8px" } },
+          "Quarantined proposals"),
+      ].concat(proposals.data.proposals.map(function (p) {
+        var params = (p.config && p.config.params) || {};
+        var oos = (p.metrics && p.metrics.out_of_sample) || {};
+        return h("div", { key: p.id, style: { display: "flex", alignItems: "center", gap: "10px", padding: "4px 0" } }, [
+          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1 } },
+            "lookback " + params.lookback + " · ATR " + params.stop_atr + " · RR " + params.reward_ratio +
+            " · OOS " + Number(oos.expectancy_r || 0).toFixed(3) + "R"),
+          h("button", { key: "promote", type: "button", className: "text-text-primary",
+            onClick: function () { decide(p.id, "promote"); },
+            style: { padding: "4px 10px", cursor: "pointer", border: frame.border, borderRadius: "6px", background: "transparent" } }, "Promote"),
+          h("button", { key: "reject", type: "button", className: "text-text-secondary",
+            onClick: function () { decide(p.id, "reject"); },
+            style: { padding: "4px 10px", cursor: "pointer", border: frame.border, borderRadius: "6px", background: "transparent" } }, "Reject"),
+        ]);
+      }))) : null,
       trades.data && trades.data.trades.length ? h("div", {
         key: "trades",
         style: { marginTop: "16px", padding: "12px 16px", border: frame.border,

@@ -14,7 +14,7 @@ import core_client
 import postmortem
 import propose
 from engine import Bar
-from strategy import DonchianBreakout
+from strategy import make_strategy
 
 INTERVAL_SECONDS = float(os.environ.get("RUNNER_INTERVAL", "30"))
 RISK_PCT = 0.25
@@ -28,10 +28,10 @@ def to_bars(rows: list[dict]) -> list[Bar]:
     ]
 
 
-def signal_for(rows: list[dict]) -> int:
+def signal_for(rows: list[dict], strategy) -> int:
     if len(rows) < 50:
         return 0
-    return DonchianBreakout().signal(to_bars(rows))
+    return strategy.signal(to_bars(rows))
 
 
 def position_size(equity: float, risk_pct: float, stop_distance: float,
@@ -87,11 +87,12 @@ def main() -> int:
             if not snapshot:
                 time.sleep(INTERVAL_SECONDS)
                 continue
+            strategy = make_strategy(workspace.get("params"))
             last_ts = int(snapshot[-1]["ts"])
-            signal = signal_for(snapshot)
+            signal = signal_for(snapshot, strategy)
             if should_act(current, last_ts, last_acted, signal):
                 symbol = core_client.symbol(workspace["symbol"])
-                stop_distance = DonchianBreakout().stop_distance(to_bars(snapshot))
+                stop_distance = strategy.stop_distance(to_bars(snapshot))
                 volume = position_size(
                     current["equity"], RISK_PCT, stop_distance,
                     symbol["tick_size"], symbol["tick_value"],

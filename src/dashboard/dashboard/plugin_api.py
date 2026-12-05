@@ -37,6 +37,21 @@ def summary() -> dict:
     return _get("/api/pnl")
 
 
+@router.get("/proposals")
+def proposals() -> dict:
+    return _get("/api/proposals?status=quarantined")
+
+
+@router.post("/proposals/{proposal_id}/promote")
+def promote_proposal(proposal_id: int) -> dict:
+    return _post(f"/api/proposals/{proposal_id}/promote", {})
+
+
+@router.post("/proposals/{proposal_id}/reject")
+def reject_proposal(proposal_id: int) -> dict:
+    return _post(f"/api/proposals/{proposal_id}/reject", {})
+
+
 @router.get("/trades")
 def trades() -> dict:
     return _get("/api/trades?limit=10")
@@ -52,16 +67,19 @@ def settings() -> dict:
     return _get("/api/settings")
 
 
-@router.post("/settings/live")
-def set_live(payload: dict) -> dict:
-    allow = bool(payload.get("allow"))
-    url = CORE_URL.rstrip("/") + "/api/settings/live"
+def _post(path: str, payload: dict) -> dict:
+    url = CORE_URL.rstrip("/") + path
     request = urllib.request.Request(
-        url, data=json.dumps({"allow": allow}).encode(), method="POST",
+        url, data=json.dumps(payload).encode(), method="POST",
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=4) as response:
+        with urllib.request.urlopen(request, timeout=8) as response:
             return json.loads(response.read())
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
+
+
+@router.post("/settings/live")
+def set_live(payload: dict) -> dict:
+    return _post("/api/settings/live", {"allow": bool(payload.get("allow"))})

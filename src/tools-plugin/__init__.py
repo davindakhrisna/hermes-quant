@@ -61,6 +61,18 @@ def mt5_place_order(symbol: str, side: str, volume: float, risk_pct: float = 0.2
     return json.dumps(_request("POST", "/api/intents", intent))
 
 
+def mt5_positions() -> str:
+    return json.dumps(_request("GET", "/api/positions"))
+
+
+def mt5_gate() -> str:
+    return json.dumps(_request("GET", "/api/gate"))
+
+
+def mt5_close(ticket: str) -> str:
+    return json.dumps(_request("POST", f"/api/positions/{ticket}/close", {}))
+
+
 def mt5_halt(reason: str = "agent halt") -> str:
     return json.dumps(_request("POST", "/api/halt", {"reason": reason}))
 
@@ -104,6 +116,31 @@ ORDER_SCHEMA = {
     },
 }
 
+POSITIONS_SCHEMA = {
+    "name": "mt5_positions",
+    "description": "List open positions as the broker reports them, including ticket, symbol, volume and profit.",
+    "parameters": {"type": "object", "properties": {}},
+}
+
+GATE_SCHEMA = {
+    "name": "mt5_gate",
+    "description": "Read the promotion-gate verdict: sample size, expectancy R, profit factor, drawdown and the reasons it fails.",
+    "parameters": {"type": "object", "properties": {}},
+}
+
+CLOSE_SCHEMA = {
+    "name": "mt5_close",
+    "description": (
+        "Close one open position by ticket and record the trade with its R multiple. "
+        "Rejected when live trading is disabled or the ticket is unknown."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"ticket": {"type": "string", "description": "Broker position ticket"}},
+        "required": ["ticket"],
+    },
+}
+
 HALT_SCHEMA = {
     "name": "mt5_halt",
     "description": "Halt trading immediately and flatten open positions. There is no resume tool; a human resumes from the dashboard.",
@@ -118,4 +155,7 @@ def register(ctx) -> None:
     ctx.register_tool(name="mt5_state", toolset="trading", schema=STATE_SCHEMA, handler=mt5_state)
     ctx.register_tool(name="mt5_bars", toolset="trading", schema=BARS_SCHEMA, handler=mt5_bars)
     ctx.register_tool(name="mt5_place_order", toolset="trading", schema=ORDER_SCHEMA, handler=mt5_place_order)
+    ctx.register_tool(name="mt5_positions", toolset="trading", schema=POSITIONS_SCHEMA, handler=mt5_positions)
+    ctx.register_tool(name="mt5_gate", toolset="trading", schema=GATE_SCHEMA, handler=mt5_gate)
+    ctx.register_tool(name="mt5_close", toolset="trading", schema=CLOSE_SCHEMA, handler=mt5_close)
     ctx.register_tool(name="mt5_halt", toolset="trading", schema=HALT_SCHEMA, handler=mt5_halt)

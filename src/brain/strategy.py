@@ -8,14 +8,17 @@ from engine import Bar
 
 class DonchianBreakout:
     def __init__(self, lookback: int = 20, exit_lookback: int = 10, atr_period: int = 14,
-                 stop_atr: float = 1.5, reward_ratio: float = 2.0) -> None:
+                 stop_atr: float = 1.5, reward_ratio: float = 2.0, ema_period: int = 0) -> None:
         if lookback < 2 or exit_lookback < 2:
             raise ValueError("strategy: lookbacks must be >= 2")
+        if ema_period < 0:
+            raise ValueError("strategy: ema_period must be >= 0")
         self.lookback = lookback
         self.exit_lookback = exit_lookback
         self.atr_period = atr_period
         self.stop_atr = stop_atr
         self.reward_ratio = reward_ratio
+        self.ema_period = ema_period
 
     def _atr(self, bars: Sequence[Bar]) -> float:
         window = bars[-self.atr_period - 1:]
@@ -31,6 +34,16 @@ class DonchianBreakout:
     def stop_distance(self, bars: Sequence[Bar]) -> float:
         return self._atr(bars) * self.stop_atr
 
+    def _ema(self, bars: Sequence[Bar]) -> float:
+        if self.ema_period <= 0 or len(bars) < self.ema_period + 1:
+            return 0.0
+        window = bars[-self.ema_period - 1:]
+        weight = 2.0 / (self.ema_period + 1)
+        value = window[0].close
+        for bar in window[1:]:
+            value = bar.close * weight + value * (1.0 - weight)
+        return value
+
     def signal(self, bars: Sequence[Bar]) -> int:
         if len(bars) < max(self.lookback, self.exit_lookback) + 1:
             return 0
@@ -40,12 +53,30 @@ class DonchianBreakout:
         close = bars[-1].close
         recent_low = min(b.low for b in bars[-self.exit_lookback - 1:-1])
         recent_high = max(b.high for b in bars[-self.exit_lookback - 1:-1])
+        side = 0
         if close > prior_high:
-            return 1
-        if close < prior_low:
-            return -1
+            side = 1
+        elif close < prior_low:
+            side = -1
+        if side and self.ema_period > 0:
+            trend = self._ema(bars)
+            if trend > 0 and ((side == 1 and close <= trend) or (side == -1 and close >= trend)):
+                side = 0
+        if side:
+            return side
         if close < recent_low:
             return 0
         if close > recent_high:
             return 0
         return 0
+
+
+def make_strategy(params: dict | None) -> DonchianBreakout:
+    """Build the strategy from immutable workspace parameters."""
+    params = params or {}
+    return DonchianBreakout(
+        lookback=int(params.get("lookback", 20)),
+        stop_atr=float(params.get("stop_atr", 1.5)),
+        reward_ratio=float(params.get("reward_ratio", 2.0)),
+        ema_period=int(params.get("ema_period", 0)),
+    )

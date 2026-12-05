@@ -75,7 +75,7 @@ func (c WorkspaceConfig) Validate() error {
 		return fmt.Errorf("gateway: target_wr %.1f%% is below break-even %.1f%% at R:%.2f", c.TargetWR, breakeven, c.TargetRR)
 	}
 	for key, value := range c.Params {
-		if key == "" || value <= 0 || value > 1000 {
+		if key == "" || value < 0 || value > 1000 {
 			return fmt.Errorf("gateway: invalid strategy parameter %q", key)
 		}
 	}

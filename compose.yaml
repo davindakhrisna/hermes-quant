@@ -103,6 +103,11 @@ services:
     build: ./src/brain
     image: hermes-quant-brain
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import core_client; core_client.state()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     environment:
       - CORE_URL=http://core:8080
     depends_on:
@@ -114,6 +119,11 @@ services:
     build: ./src/brain
     image: hermes-quant-brain
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import core_client; core_client.state()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     environment:
       - CORE_URL=http://core:8080
       - NEWS_CALENDAR=/app/news/calendar.json

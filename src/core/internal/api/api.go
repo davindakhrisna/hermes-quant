@@ -41,6 +41,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/symbol", s.symbol)
 	mux.HandleFunc("GET /api/price", s.price)
+	mux.HandleFunc("GET /api/positions", s.positions)
 	mux.HandleFunc("GET /api/deals", s.deals)
 	mux.HandleFunc("GET /api/reconciliation", s.reconciliation)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
@@ -283,6 +284,19 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 		"target_wr": targetWR, "target_rr": targetRR,
 		"strategy_family": family, "params": json.RawMessage(params),
 	})
+}
+
+func (s *Server) positions(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	positions, err := s.market.Positions(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"positions": positions})
 }
 
 func (s *Server) price(w http.ResponseWriter, r *http.Request) {

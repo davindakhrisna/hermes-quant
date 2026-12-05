@@ -15,6 +15,7 @@ from strategy import DonchianBreakout
 LOOKBACKS = (20, 30, 40)
 STOPS = (1.0, 1.5, 2.0)
 REWARDS = (1.5, 2.0, 2.5)
+EMA_PERIODS = (0, 100, 200)
 SPLIT = 0.7
 MIN_BARS = 400
 MIN_TEST_TRADES = 5
@@ -46,6 +47,7 @@ def evaluate(bars: list[Bar], spread: float, params: dict) -> dict:
         lookback=int(params["lookback"]),
         stop_atr=float(params["stop_atr"]),
         reward_ratio=float(params["reward_ratio"]),
+        ema_period=int(params["ema_period"]),
     )
     costs = Costs(spread=spread)
     return {
@@ -77,8 +79,8 @@ def generate(client, limit: int = 3) -> int:
     except Exception:  # noqa: BLE001 - a missing tick only zeroes the cost model
         spread = 0.0
     results = [
-        evaluate(bars, spread, {"lookback": lb, "stop_atr": st, "reward_ratio": rw})
-        for lb, st, rw in itertools.product(LOOKBACKS, STOPS, REWARDS)
+        evaluate(bars, spread, {"lookback": lb, "stop_atr": st, "reward_ratio": rw, "ema_period": ema})
+        for lb, st, rw, ema in itertools.product(LOOKBACKS, STOPS, REWARDS, EMA_PERIODS)
     ]
     chosen = select(results, limit)
     for item in chosen:

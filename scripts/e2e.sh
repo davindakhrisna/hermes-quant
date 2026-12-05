@@ -167,6 +167,18 @@ reviewed=$("${DC[@]}" exec -T runner python -c 'import postmortem, core_client; 
 [[ "$reviewed" == "0" ]] || fail 'postmortem pass is not idempotent'
 pass 'postmortem recorded once per trade'
 
+# Generator: the same deterministic search the runner runs every 6h. The
+# number of new quarantined rows must equal what it reports.
+before=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')
+generated=$("${DC[@]}" exec -T runner python -c 'import core_client, propose; print(propose.generate(core_client, 2))' | tail -1)
+after=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')
+[[ "$((after - before))" == "$generated" ]] || fail "generator reported $generated but added $((after - before))"
+pass "generator quarantined $generated candidate(s)"
+if [[ "$generated" != "0" ]]; then
+  req GET '/api/proposals?status=quarantined' | jq -e '.proposals[0].config.params.ema_period != null' >/dev/null || fail 'proposal is missing strategy params'
+  pass 'proposal carries strategy params'
+fi
+
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "200" ]] || fail 'activation after flatten failed'
 pass 'workspace B promoted after flatten'
 
@@ -217,3 +229,8 @@ close_test_positions
 pass 'live trading disabled again'
 
 pass 'phase 3 e2e complete'
+
+bash scripts/backup.sh >/dev/null
+dump=$(ls -1t backups/hermes-quant-*.sql.gz | head -1)
+[[ -s "$dump" ]] || fail 'backup dump is empty'
+pass "backup written ($dump)"
