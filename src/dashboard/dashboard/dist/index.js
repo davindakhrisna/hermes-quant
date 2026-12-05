@@ -101,6 +101,13 @@
     }));
   }
 
+  function barAge(iso) {
+    if (!iso) return "none";
+    var minutes = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+    if (!isFinite(minutes)) return "unknown";
+    return minutes + "m ago" + (minutes > 180 ? " (stale)" : "");
+  }
+
   var emptyDraft = {
     name: "", instrument: "BTCUSD", broker_symbol: "BTCUSDm", timeframe: "M15",
     start: "00:00", end: "23:59", wr: "55", rr: "2",
@@ -242,7 +249,7 @@
         className: "text-text-secondary",
         style: { marginTop: "12px", fontSize: "12px" },
       }, "trades 24h " + metrics.data.trades_24h +
-         " · last bar " + (metrics.data.last_bar_at || "none") +
+         " · last bar " + barAge(metrics.data.last_bar_at) +
          " · migrations " + metrics.data.migrations_applied +
          " · postmortems " + metrics.data.postmortems) : null,
       gate.data ? h("div", {

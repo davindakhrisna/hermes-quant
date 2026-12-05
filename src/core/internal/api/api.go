@@ -399,6 +399,15 @@ func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	var exists bool
+	if err := s.pool.QueryRow(r.Context(), "SELECT EXISTS (SELECT 1 FROM positions WHERE ticket = $1)", ticket).Scan(&exists); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, errors.New("api: position not found"))
+		return
+	}
 	price, err := s.market.Close(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)

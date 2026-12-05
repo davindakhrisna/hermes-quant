@@ -123,6 +123,16 @@ req POST "/api/proposals/$prop2_id/reject" >/dev/null
 [[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "409" ]] || fail 'rejected proposal was promoted'
 pass 'rejected proposal cannot be promoted'
 
+no_sl=$(printf '{"workspace_id":%s,"idem_key":"e2e-nosl","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25}' "$id_a")
+[[ "$(status_of POST /api/intents "$no_sl")" == "400" ]] || fail 'order without a stop was accepted'
+pass 'order without a stop is rejected'
+
+req POST /api/settings/live '{"allow":false}' >/dev/null
+live_off=$(printf '{"workspace_id":%s,"idem_key":"e2e-live-off","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25,"sl":100}' "$id_a")
+[[ "$(status_of POST /api/intents "$live_off")" == "422" ]] || fail 'order was accepted while live trading was off'
+req POST /api/settings/live '{"allow":true}' >/dev/null
+pass 'order is rejected while live trading is off'
+
 price=$(req GET "/api/price?name=BTCUSDm" | jq -er .ask)
 sl=$(jq -n "$price - 50")
 tp=$(jq -n "$price + 100")
@@ -165,6 +175,14 @@ pass "position closed and trade recorded (pnl=$(jq -r .pnl <<< "$closed"), R=$(j
 [[ "$(psql_t "SELECT count(*) FROM trades WHERE workspace_id = $id_a")" == "1" ]] || fail 'trade row missing'
 [[ "$(req GET /api/pnl | jq -r .trades)" == "1" ]] || fail 'pnl summary did not pick up the trade'
 pass 'ledger, positions and pnl agree'
+
+[[ "$(status_of POST "/api/positions/$ticket/close" "")" == "404" ]] || fail 'closing twice was accepted'
+[[ "$(psql_t "SELECT count(*) FROM trades WHERE ticket = '$ticket'")" == "1" ]] || fail 'close was recorded twice'
+pass 'closing the same position twice is rejected'
+
+recon=$(req GET /api/reconciliation)
+jq -e '.matched >= 1 and (.missing_at_broker | length) == 0' <<< "$recon" >/dev/null || fail "reconciliation mismatch: $recon"
+pass 'reconciliation matches the broker deal'
 
 gate=$(req GET /api/gate)
 jq -e '.pass == false and .progress == 1 and (.reasons | index("not enough trades"))' <<< "$gate" >/dev/null || fail "gate verdict wrong: $gate"
