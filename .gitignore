@@ -2,3 +2,15 @@
 .devcontainer/
 .env
 config/
+
+.direnv/
+result
+
+data/
+vendor/
+
+SCRATCHPAD.md
+
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,5 @@
+/* No palette here on purpose: the dashboard theme owns every colour. */
+.pnl-plugin-root {
+  color: var(--foreground, currentColor);
+  background: var(--background, transparent);
+}

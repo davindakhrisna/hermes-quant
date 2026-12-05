@@ -1,0 +1,37 @@
+"""Backend routes for the PnL dashboard plugin.
+
+Mounted by the Hermes dashboard at /api/plugins/pnl/. The browser never talks
+to the control plane: this module proxies over the internal compose network so
+there is one origin, one session and no CORS surface.
+"""
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+
+from fastapi import APIRouter, HTTPException
+
+router = APIRouter()
+
+CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
+
+
+def _get(path: str) -> dict:
+    url = CORE_URL.rstrip("/") + path
+    try:
+        with urllib.request.urlopen(url, timeout=4) as response:
+            return json.loads(response.read())
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
+
+
+@router.get("/state")
+def state() -> dict:
+    return _get("/api/state")
+
+
+@router.get("/summary")
+def summary() -> dict:
+    return _get("/api/pnl")

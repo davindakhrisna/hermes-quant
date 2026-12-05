@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-#
-# MetaTrader 5 container bootstrap.
-#
-# Runs on every container start (see /defaults/autostart) and is idempotent:
-# each step only does work when its result is missing. Any failure is logged
-# and aborts the script so a broken bootstrap is visible instead of leaving a
-# container that is up but unusable.
 
 set -Eeuo pipefail
 
-# --- Configuration -----------------------------------------------------------
 
 readonly WINEPREFIX="${WINEPREFIX:-/config/.wine}"
 export WINEPREFIX
@@ -21,9 +13,6 @@ readonly MT5_CMD_OPTIONS="${MT5_CMD_OPTIONS:-}"
 readonly MT5_SERVER_HOST="${MT5_SERVER_HOST:-0.0.0.0}"
 readonly MT5_SERVER_PORT="${MT5_SERVER_PORT:-8001}"
 
-# Pinned so a rebuild cannot silently pick up an incompatible release.
-# The mt5linux client itself is pinned at image build time (see Dockerfile);
-# 0.1.9 is the last release whose bridge works on a fresh start.
 readonly RPYC_VERSION="${RPYC_VERSION:-5.3.1}"
 readonly PLUMBUM_VERSION="${PLUMBUM_VERSION:-1.7.0}"
 readonly NUMPY_VERSION="${NUMPY_VERSION:-1.26.4}"

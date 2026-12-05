@@ -1,0 +1,476 @@
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hermes-quant/core/internal/broker"
+	"hermes-quant/core/internal/risk"
+)
+
+var (
+	ErrNotFound          = errors.New("gateway: not found")
+	ErrNoLiveWorkspace   = errors.New("gateway: no live workspace")
+	ErrWorkspaceNotLive  = errors.New("gateway: workspace is not the live one")
+	ErrNotFlat           = errors.New("gateway: workspace has open positions")
+	ErrIntentConflict    = errors.New("gateway: idempotency key reused with a different payload")
+	ErrDuplicateConfig   = errors.New("gateway: a workspace with this config already exists")
+	ErrWorkspaceStatus   = errors.New("gateway: workspace status does not allow this action")
+)
+
+// GateTargetTrades is the sample window from the evaluation gate.
+const GateTargetTrades = 200
+
+type WorkspaceConfig struct {
+	Instrument      string  `json:"instrument"`
+	BrokerSymbol    string  `json:"broker_symbol"`
+	Timeframe       string  `json:"timeframe"`
+	SessionStartUTC string  `json:"session_start_utc"`
+	SessionEndUTC   string  `json:"session_end_utc"`
+	TargetWR        float64 `json:"target_wr"`
+	TargetRR        float64 `json:"target_rr"`
+	StrategyFamily  string  `json:"strategy_family"`
+}
+
+// Validate is the deterministic half of the WR x RR consistency checker.
+func (c WorkspaceConfig) Validate() error {
+	if c.Instrument == "" || c.BrokerSymbol == "" {
+		return errors.New("gateway: instrument and broker_symbol are required")
+	}
+	switch c.Timeframe {
+	case "M1", "M5", "M15", "H1", "H4":
+	default:
+		return fmt.Errorf("gateway: unsupported timeframe %q", c.Timeframe)
+	}
+	if _, err := parseClock(c.SessionStartUTC); err != nil {
+		return err
+	}
+	if _, err := parseClock(c.SessionEndUTC); err != nil {
+		return err
+	}
+	if c.TargetWR <= 0 || c.TargetWR > 100 {
+		return errors.New("gateway: target_wr must be in (0, 100]")
+	}
+	if c.TargetRR <= 0 {
+		return errors.New("gateway: target_rr must be > 0")
+	}
+	if c.TargetRR < 0.7 {
+		return errors.New("gateway: target_rr below 0.7 is structurally unprofitable after spread")
+	}
+	breakeven := 100 / (1 + c.TargetRR)
+	if c.TargetWR < breakeven {
+		return fmt.Errorf("gateway: target_wr %.1f%% is below break-even %.1f%% at R:%.2f", c.TargetWR, breakeven, c.TargetRR)
+	}
+	if c.TargetWR >= 65 && c.TargetRR >= 1.5 {
+		// Implausible, not impossible: callers may still choose it explicitly.
+		return nil
+	}
+	return nil
+}
+
+func (c WorkspaceConfig) Hash() (string, error) {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return "", fmt.Errorf("gateway: hash config: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+type IntentRequest struct {
+	WorkspaceID int64   `json:"workspace_id"`
+	IdemKey     string  `json:"idem_key"`
+	Symbol      string  `json:"symbol"`
+	Side        string  `json:"side"`
+	Volume      float64 `json:"volume"`
+	RiskPct     float64 `json:"risk_pct"`
+	DryRun      bool    `json:"dry_run"`
+}
+
+type IntentResult struct {
+	IntentID int64   `json:"intent_id"`
+	State    string  `json:"state"`
+	Reason   string  `json:"reason,omitempty"`
+	Ticket   string  `json:"ticket,omitempty"`
+	Price    float64 `json:"price,omitempty"`
+}
+
+type StateView struct {
+	LiveWorkspaceID int64   `json:"live_workspace_id"`
+	Equity          float64 `json:"equity"`
+	DayPnL          float64 `json:"day_pnl"`
+	OpenPositions   int     `json:"open_positions"`
+	Trades          int     `json:"trades"`
+	GateTarget      int     `json:"gate_target"`
+}
+
+type PnlView struct {
+	Trades     int     `json:"trades"`
+	Volume     float64 `json:"volume"`
+	Commission float64 `json:"commission"`
+	Swap       float64 `json:"swap"`
+}
+
+type Gateway struct {
+	pool   *pgxpool.Pool
+	broker broker.Broker
+	now    func() time.Time
+}
+
+func New(pool *pgxpool.Pool, b broker.Broker) *Gateway {
+	return &Gateway{pool: pool, broker: b, now: time.Now}
+}
+
+// SeedAccount makes the single account row idempotent.
+func (g *Gateway) SeedAccount(ctx context.Context, equity float64, mode string) error {
+	if mode != "hedging" && mode != "netting" {
+		return fmt.Errorf("gateway: account mode %q must be hedging or netting", mode)
+	}
+	_, err := g.pool.Exec(ctx, `
+		INSERT INTO accounts (id, broker, mode, currency, equity)
+		VALUES (1, 'exness', $1, 'USD', $2)
+		ON CONFLICT (id) DO NOTHING`, mode, equity)
+	if err != nil {
+		return fmt.Errorf("gateway: seed account: %w", err)
+	}
+	_, err = g.pool.Exec(ctx, `
+		INSERT INTO account_guardrails (account_id) VALUES (1)
+		ON CONFLICT (account_id) DO NOTHING`)
+	if err != nil {
+		return fmt.Errorf("gateway: seed guardrails: %w", err)
+	}
+	return nil
+}
+
+func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg WorkspaceConfig, createdBy string) (int64, error) {
+	if name == "" || createdBy == "" {
+		return 0, errors.New("gateway: name and created_by are required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return 0, err
+	}
+	hash, err := cfg.Hash()
+	if err != nil {
+		return 0, err
+	}
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var id int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO workspaces (name, status, config_hash, created_by)
+		VALUES ($1, 'draft', $2, $3) RETURNING id`, name, hash, createdBy).Scan(&id)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return 0, ErrDuplicateConfig
+		}
+		return 0, err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO workspace_configs
+			(workspace_id, instrument, broker_symbol, timeframe, session_start_utc,
+			 session_end_utc, target_wr, target_rr, strategy_family)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		id, cfg.Instrument, cfg.BrokerSymbol, cfg.Timeframe, cfg.SessionStartUTC,
+		cfg.SessionEndUTC, cfg.TargetWR, cfg.TargetRR, cfg.StrategyFamily)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// Activate promotes a workspace to live. The database index is the last line of
+// defence; this transaction is the first.
+func (g *Gateway) Activate(ctx context.Context, id int64) error {
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM workspaces WHERE id = $1 FOR UPDATE`, id).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	switch status {
+	case "live":
+		return nil
+	case "draft", "paper":
+	default:
+		return ErrWorkspaceStatus
+	}
+
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions WHERE workspace_id = $1`, id).Scan(&open); err != nil {
+		return err
+	}
+	if open > 0 {
+		return ErrNotFlat
+	}
+	// Switching away from a live workspace that holds positions orphans them.
+	var liveOpen int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM positions p JOIN workspaces w ON w.id = p.workspace_id WHERE w.status = 'live'").Scan(&liveOpen); err != nil {
+		return err
+	}
+	if liveOpen > 0 {
+		return ErrNotFlat
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE workspaces SET status = 'archived' WHERE status = 'live'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workspaces SET status = 'live' WHERE id = $1`, id); err != nil {
+		if isUniqueViolation(err) {
+			return ErrWorkspaceNotLive
+		}
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentResult, error) {
+	if req.IdemKey == "" {
+		return IntentResult{}, errors.New("gateway: idem_key is required")
+	}
+	if req.Symbol == "" || (req.Side != "buy" && req.Side != "sell") || req.Volume <= 0 {
+		return IntentResult{}, errors.New("gateway: symbol, side and volume are required")
+	}
+
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return IntentResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var liveID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live' FOR UPDATE`).Scan(&liveID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return IntentResult{}, ErrNoLiveWorkspace
+		}
+		return IntentResult{}, err
+	}
+	if req.WorkspaceID != liveID {
+		return IntentResult{}, ErrWorkspaceNotLive
+	}
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return IntentResult{}, err
+	}
+
+	var intentID int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO intents (workspace_id, idem_key, state, payload)
+		VALUES ($1, $2, 'proposed', $3)
+		ON CONFLICT (idem_key) DO NOTHING
+		RETURNING id`, req.WorkspaceID, req.IdemKey, payload).Scan(&intentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Existing key: same payload returns the recorded result, a different
+			// payload is a conflict. Never a second order.
+			var storedPayload []byte
+			var state string
+			if err := tx.QueryRow(ctx, `
+				SELECT id, payload, state FROM intents WHERE idem_key = $1`, req.IdemKey).
+				Scan(&intentID, &storedPayload, &state); err != nil {
+				return IntentResult{}, err
+			}
+			if !samePayload(storedPayload, payload) {
+				return IntentResult{}, ErrIntentConflict
+			}
+			return IntentResult{IntentID: intentID, State: state}, nil
+		}
+		return IntentResult{}, err
+	}
+
+	cfg, limits, equity, dayPnL, open, err := g.loadContext(ctx, tx, req.WorkspaceID)
+	if err != nil {
+		return IntentResult{}, err
+	}
+
+	session, err := buildSession(cfg, g.now())
+	if err != nil {
+		return IntentResult{}, err
+	}
+	decision := risk.Check(risk.State{
+		Equity:        equity,
+		DayPnL:        dayPnL,
+		OpenPositions: open,
+		Now:           g.now(),
+		Session:       session,
+		Limits:        limits,
+	}, risk.Order{RiskPct: req.RiskPct})
+	if !decision.Allow {
+		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
+			return IntentResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return IntentResult{}, err
+		}
+		return IntentResult{IntentID: intentID, State: "rejected", Reason: decision.Reason}, nil
+	}
+
+	fill, err := g.broker.Place(ctx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume})
+	if err != nil {
+		if _, uerr := tx.Exec(ctx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
+			return IntentResult{}, uerr
+		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return IntentResult{}, cerr
+		}
+		return IntentResult{IntentID: intentID, State: "unknown", Reason: err.Error()}, nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO fills (intent_id, ticket, price, volume, commission, swap)
+		VALUES ($1, $2, $3, $4, 0, 0)`, intentID, fill.Ticket, fill.Price, req.Volume); err != nil {
+		return IntentResult{}, err
+	}
+	if !req.DryRun {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO positions (workspace_id, ticket, symbol, side, volume)
+			VALUES ($1, $2, $3, $4, $5)`, req.WorkspaceID, fill.Ticket, req.Symbol, req.Side, req.Volume); err != nil {
+			return IntentResult{}, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
+		return IntentResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return IntentResult{}, err
+	}
+	return IntentResult{IntentID: intentID, State: "filled", Ticket: fill.Ticket, Price: fill.Price}, nil
+}
+
+func (g *Gateway) State(ctx context.Context) (StateView, error) {
+	var v StateView
+	v.GateTarget = GateTargetTrades
+	var id *int64
+	if err := g.pool.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live'`).Scan(&id); err == nil && id != nil {
+		v.LiveWorkspaceID = *id
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return v, err
+	}
+	if err := g.pool.QueryRow(ctx, `SELECT equity, day_pnl FROM accounts WHERE id = 1`).Scan(&v.Equity, &v.DayPnL); err != nil {
+		return v, err
+	}
+	if v.LiveWorkspaceID != 0 {
+		if err := g.pool.QueryRow(ctx, `
+			SELECT count(*) FROM positions WHERE workspace_id = $1`, v.LiveWorkspaceID).Scan(&v.OpenPositions); err != nil {
+			return v, err
+		}
+		if err := g.pool.QueryRow(ctx, `
+			SELECT count(*) FROM intents WHERE workspace_id = $1 AND state = 'filled'`,
+			v.LiveWorkspaceID).Scan(&v.Trades); err != nil {
+			return v, err
+		}
+	}
+	return v, nil
+}
+
+func (g *Gateway) Pnl(ctx context.Context) (PnlView, error) {
+	var v PnlView
+	err := g.pool.QueryRow(ctx, `
+		SELECT count(*), COALESCE(sum(f.volume), 0), COALESCE(sum(f.commission), 0), COALESCE(sum(f.swap), 0)
+		FROM fills f
+		JOIN intents i ON i.id = f.intent_id
+		JOIN workspaces w ON w.id = i.workspace_id
+		WHERE w.status = 'live'`).Scan(&v.Trades, &v.Volume, &v.Commission, &v.Swap)
+	return v, err
+}
+
+func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, error) {
+	var cfg WorkspaceConfig
+	var limits risk.Limits
+	var equity, dayPnL float64
+	var open int
+
+	if err := tx.QueryRow(ctx, `
+		SELECT instrument, broker_symbol, timeframe, session_start_utc, session_end_utc,
+		       target_wr, target_rr, strategy_family
+		FROM workspace_configs WHERE workspace_id = $1`, workspaceID).Scan(
+		&cfg.Instrument, &cfg.BrokerSymbol, &cfg.Timeframe, &cfg.SessionStartUTC,
+		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.StrategyFamily,
+	); err != nil {
+		return cfg, limits, 0, 0, 0, err
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT max_risk_pct, daily_dd_pct, max_positions FROM account_guardrails WHERE account_id = 1`).
+		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions); err != nil {
+		return cfg, limits, 0, 0, 0, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT equity, day_pnl FROM accounts WHERE id = 1`).Scan(&equity, &dayPnL); err != nil {
+		return cfg, limits, 0, 0, 0, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions WHERE workspace_id = $1`, workspaceID).Scan(&open); err != nil {
+		return cfg, limits, 0, 0, 0, err
+	}
+	return cfg, limits, equity, dayPnL, open, nil
+}
+
+func buildSession(cfg WorkspaceConfig, now time.Time) (risk.Session, error) {
+	startOff, err := parseClock(cfg.SessionStartUTC)
+	if err != nil {
+		return risk.Session{}, err
+	}
+	endOff, err := parseClock(cfg.SessionEndUTC)
+	if err != nil {
+		return risk.Session{}, err
+	}
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	start := midnight.Add(startOff)
+	end := midnight.Add(endOff)
+	if !end.After(start) {
+		end = end.Add(24 * time.Hour)
+	}
+	return risk.Session{Start: start, End: end}, nil
+}
+
+func parseClock(v string) (time.Duration, error) {
+	parts := strings.Split(v, ":")
+	if len(parts) != 2 {
+		return 0, fmt.Errorf("gateway: clock %q must be HH:MM", v)
+	}
+	h, err := strconv.Atoi(parts[0])
+	if err != nil || h < 0 || h > 23 {
+		return 0, fmt.Errorf("gateway: hour in %q is invalid", v)
+	}
+	m, err := strconv.Atoi(parts[1])
+	if err != nil || m < 0 || m > 59 {
+		return 0, fmt.Errorf("gateway: minute in %q is invalid", v)
+	}
+	return time.Duration(h)*time.Hour + time.Duration(m)*time.Minute, nil
+}
+
+func samePayload(a, b []byte) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return fmt.Sprint(x) == fmt.Sprint(y)
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}

@@ -1,0 +1,17 @@
+{
+  "name": "pnl",
+  "label": "PnL",
+  "description": "Session state, equity and gate progress for the trading control plane.",
+  "icon": "Activity",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/pnl",
+    "position": "after:skills"
+  },
+  "slots": [
+    "header-right"
+  ],
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

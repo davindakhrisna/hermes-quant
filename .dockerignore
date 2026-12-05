@@ -1,8 +1,18 @@
+# Build context for the MT5 engine image only.
 .devcontainer
 .git
-docker-compose.yaml
+.agents
+data
+vendor
+src/core
+src/brain
+src/dashboard
+scripts
+compose.yaml
 README.md
 LICENSE.md
+AGENTS.md
+SCRATCHPAD.md
 .gitignore
 .env.example
 .env

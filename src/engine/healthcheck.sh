@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-#
-# Container healthcheck: both user-facing services must be listening.
-# Plain bash /dev/tcp keeps this dependency-free (no curl, ss or netcat).
 
 set -uo pipefail
 

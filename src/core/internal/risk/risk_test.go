@@ -1,0 +1,85 @@
+package risk
+
+import (
+	"testing"
+	"time"
+)
+
+func baseState() State {
+	start := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
+	return State{
+		Equity:        10000,
+		DayPnL:        0,
+		OpenPositions: 0,
+		Now:           start.Add(2 * time.Hour),
+		Session:       Session{Start: start, End: start.Add(9 * time.Hour)},
+		Limits:        Limits{MaxRiskPct: 0.5, DailyDDPct: 3, MaxPositions: 1},
+	}
+}
+
+func TestAllowsWithinLimits(t *testing.T) {
+	if d := Check(baseState(), Order{RiskPct: 0.25}); !d.Allow {
+		t.Fatalf("expected allow, got %q", d.Reason)
+	}
+}
+
+func TestDeniesOutsideSession(t *testing.T) {
+	s := baseState()
+	s.Now = s.Session.End.Add(time.Minute)
+	if d := Check(s, Order{RiskPct: 0.1}); d.Allow {
+		t.Fatal("expected denial outside session")
+	}
+}
+
+func TestSessionCrossesMidnight(t *testing.T) {
+	start := time.Date(2026, 12, 5, 20, 30, 0, 0, time.UTC)
+	s := Session{Start: start, End: start.Add(7 * time.Hour)}
+	if !s.Contains(start.Add(6 * time.Hour)) {
+		t.Fatal("expected window to include 02:30 next day")
+	}
+	if s.Contains(start.Add(-time.Hour)) {
+		t.Fatal("expected window to exclude 19:30")
+	}
+}
+
+func TestDeniesMaxPositions(t *testing.T) {
+	s := baseState()
+	s.OpenPositions = 1
+	if d := Check(s, Order{RiskPct: 0.1}); d.Allow {
+		t.Fatal("expected denial at max positions")
+	}
+}
+
+func TestDeniesDailyLoss(t *testing.T) {
+	s := baseState()
+	s.DayPnL = -350 // 3.5% of 10000
+	d := Check(s, Order{RiskPct: 0.1})
+	if d.Allow {
+		t.Fatal("expected denial after daily loss breach")
+	}
+	if d.Reason == "" {
+		t.Fatal("expected a reason")
+	}
+}
+
+func TestDeniesOversizedRisk(t *testing.T) {
+	if d := Check(baseState(), Order{RiskPct: 0.9}); d.Allow {
+		t.Fatal("expected denial above MaxRiskPct")
+	}
+}
+
+func TestDeniesMissingClock(t *testing.T) {
+	s := baseState()
+	s.Now = time.Time{}
+	if d := Check(s, Order{RiskPct: 0.1}); d.Allow {
+		t.Fatal("expected denial without a clock")
+	}
+}
+
+func TestInvalidLimitsFailClosed(t *testing.T) {
+	s := baseState()
+	s.Limits.MaxRiskPct = 0
+	if d := Check(s, Order{RiskPct: 0.1}); d.Allow {
+		t.Fatal("expected denial with invalid limits")
+	}
+}

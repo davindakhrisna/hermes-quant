@@ -1,0 +1,119 @@
+name: hermes-quant
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cloudquant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example)}
+      POSTGRES_DB: ${POSTGRES_DB:-cloudquant}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mt5:
+    build: .
+    image: hermes-quant-mt5
+    container_name: mt5
+    restart: "on-failure:5"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./config:/config
+    ports:
+      # Local only: the MT5 desktop for login, and the RPyC bridge for probes.
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:8001:8001"
+    environment:
+      - UID=${UID:-1000}
+      - GID=${GID:-1000}
+      - CUSTOM_USER=${CUSTOM_USER:?Set CUSTOM_USER in .env (copy .env.example)}
+      - PASSWORD=${PASSWORD:?Set PASSWORD in .env (copy .env.example)}
+      - MT5_CMD_OPTIONS=${MT5_CMD_OPTIONS:-}
+      - MT5_SERVER_HOST=${MT5_SERVER_HOST:-0.0.0.0}
+      - MT5_SERVER_PORT=${MT5_SERVER_PORT:-8001}
+
+  core:
+    build: ./src/core
+    image: hermes-quant-core
+    restart: unless-stopped
+    environment:
+      - PORT=8080
+      - DATABASE_URL=postgres://${POSTGRES_USER:-cloudquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cloudquant}?sslmode=disable
+      - MT5_RPYC_ADDR=mt5:${MT5_SERVER_PORT:-8001}
+      - ACCOUNT_EQUITY=${ACCOUNT_EQUITY:-10000}
+      - ACCOUNT_MODE=${ACCOUNT_MODE:-hedging}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  brain:
+    build: ./src/brain
+    image: hermes-quant-brain
+    restart: unless-stopped
+    environment:
+      - PORT=8081
+      - CORE_URL=http://core:8080
+    depends_on:
+      core:
+        condition: service_healthy
+    expose:
+      - "8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  hermes:
+    profiles: ["hermes"]
+    image: ${HERMES_IMAGE:-ghcr.io/nousresearch/hermes-agent:latest}
+    restart: unless-stopped
+    environment:
+      - HERMES_UID=${UID:-1000}
+      - HERMES_GID=${GID:-1000}
+    volumes:
+      - ./data/hermes:/opt/data
+      - ./src/dashboard:/opt/data/plugins/pnl:ro
+    command: ["gateway", "run"]
+
+  hermes-dashboard:
+    profiles: ["hermes"]
+    image: ${HERMES_IMAGE:-ghcr.io/nousresearch/hermes-agent:latest}
+    restart: unless-stopped
+    environment:
+      - HERMES_UID=${UID:-1000}
+      - HERMES_GID=${GID:-1000}
+      - HERMES_DASHBOARD=1
+      - HERMES_DASHBOARD_HOST=0.0.0.0
+      - HERMES_DASHBOARD_PORT=9119
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_USER:-admin}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_PASSWORD:?Set HERMES_DASHBOARD_PASSWORD in .env}
+    # The s6 service supervises the dashboard; the main program only keeps the
+    # container alive. Running `hermes dashboard` here too would fight for 9119.
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./data/hermes:/opt/data
+      - ./src/dashboard:/opt/data/plugins/pnl:ro
+    depends_on:
+      core:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9119:9119"
+      - "[::1]:9119:9119"
+
+volumes:
+  pgdata:
