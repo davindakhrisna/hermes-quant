@@ -1,37 +1,43 @@
 # hermes-quant
 
-Single Docker Compose stack that runs MetaTrader 5 under Wine, a Go control plane, a
-Python research plane, and Hermes Agent with a PnL dashboard plugin.
+One Docker Compose stack for a 24/7, single-account trading system:
+
+- MT5 under Wine as the execution engine (demo or live account)
+- Go control plane: risk, ordering, ledger, reconciliation, HTTP API
+- Python research plane: strategies, backtests, postmortems, proposals, news
+- Hermes agent with a dashboard plugin for PnL, gate, proposals and workspaces
+
+Exactly one workspace is live at a time. Configuration is immutable; change means
+cloning a workspace. The live-trading switch is a dashboard setting, not an
+environment variable.
 
 ## Requirements
 
 - Docker with Compose v2.24 or newer
-- x86_64/amd64 host, several GB of disk
-- Network access during the first start (MT5, Mono and Python are installed inside the Wine prefix)
+- x86_64/amd64 host with several GB of disk
+- Network access on first start (MT5, Mono and Python are installed in the Wine prefix)
 
 ## Quick start
 
 ```bash
 cp .env.example .env
-# edit .env: CUSTOM_USER, PASSWORD, POSTGRES_PASSWORD, HERMES_DASHBOARD_PASSWORD
+# set CUSTOM_USER, PASSWORD, POSTGRES_PASSWORD
 docker compose up -d --build
 ```
 
-First start installs MT5 inside the container and takes 5 to 10 minutes.
+The first start installs MT5 and takes 5 to 10 minutes.
 
 ```bash
 docker compose logs -f mt5
 docker compose ps
 ```
 
-Log in to a broker account in the desktop at <http://127.0.0.1:3000> with the
-`CUSTOM_USER` / `PASSWORD` values from `.env`. The RPyC bridge is only usable after
-the terminal is logged in.
+Log in to the broker account in the desktop at <http://127.0.0.1:3000> using
+`CUSTOM_USER` / `PASSWORD`. The RPyC bridge only works after the terminal is
+logged in. Enable **Algo Trading** in the terminal once; the order path returns
+retcode 10027 until it is on.
 
 ## Hermes profile
-
-Hermes ships behind a compose profile and needs an image. Either build the upstream
-source or set `HERMES_IMAGE` to a registry reference.
 
 ```bash
 git clone --depth 1 https://github.com/NousResearch/hermes-agent vendor/hermes-agent
@@ -39,64 +45,114 @@ docker build -t hermes-agent vendor/hermes-agent
 docker compose --profile hermes up -d
 ```
 
-Dashboard: <http://127.0.0.1:9119>, credentials `HERMES_DASHBOARD_USER` /
-`HERMES_DASHBOARD_PASSWORD`. The PnL tab comes from `src/dashboard` mounted at
-`/opt/data/plugins/pnl`.
+Dashboard: <http://127.0.0.1:9119>. It uses the same `CUSTOM_USER` / `PASSWORD`
+as the desktop; there is no separate dashboard credential. The PnL tab is the
+plugin in `src/dashboard` mounted at `/opt/data/plugins/pnl`.
 
-## Ports
+Restart order matters: stop `hermes-dashboard`, restart `hermes`, then start
+`hermes-dashboard`. Both processes claim the same Hermes runtime profile, and
+starting the dashboard first leaves the gateway in a restart loop.
 
-| Port | Service | Bound to |
-|---|---|---|
-| 3000 | KasmVNC desktop | 127.0.0.1 |
-| 8001 | mt5linux RPyC (no authentication) | 127.0.0.1 |
-| 9119 | Hermes dashboard | 127.0.0.1 (profile `hermes`) |
+## Live trading switch
 
-Nothing is published publicly. A public reverse proxy belongs to the operator's own
-compose project.
-
-## Layout
-
-```
-compose.yaml        services: postgres, mt5, core, brain, hermes, hermes-dashboard
-Dockerfile          MT5 engine image
-src/engine/         Wine and MT5 bootstrap
-src/core/           Go control plane: gateway, risk, store, API
-src/brain/          Python: backtest engine, strategy, CLI
-src/dashboard/      Hermes dashboard plugin (manifest, bundle, plugin API)
-scripts/            verify.sh, e2e.sh, check-theme.sh
-```
-
-## Commands
+Live execution is off until a human enables it in the dashboard (PnL tab) or
 
 ```bash
-docker compose up -d --build
-docker compose --profile hermes up -d
+curl -X POST -H 'Content-Type: application/json' -d '{"allow":true}' \
+  http://core:8080/api/settings/live   # from inside the compose network only
+```
 
+The agent has no tool to enable it and cannot clear a manual halt. Order volume is
+never taken from the caller: the control plane derives it from equity, the risk
+percentage and the stop distance, so the runner and the agent obey the same
+budget.
+
+## Agent tools
+
+`scripts/agent.sh "use mt5_state and report the equity"` runs a one-shot query as
+the runtime user. Tools: `mt5_state`, `mt5_bars`, `mt5_place_order` (stop loss
+required), `mt5_positions`, `mt5_close`, `mt5_gate`, `mt5_halt`. There is no
+resume tool.
+
+BYOK lives in `data/hermes/config.yaml` (provider block) and `data/hermes/.env`
+(API token). Nothing is required in the repository's `.env` for the model.
+
+## News
+
+- Lane A (deterministic halt): ForexFactory weekly calendar, no API key,
+  cached for 15 minutes, filtered to USD and multi-currency events
+- Lane B (advisory bias): public RSS from ForexLive, MarketWatch and CNBC,
+  scored by a fixed lexicon; it never halts and never gates an order
+
+No paid feed and no personal API key is required for either lane.
+
+## Scripts
+
+```bash
+scripts/verify.sh        # config, fail-loud env, loopback ports, health, theme
+scripts/e2e.sh           # full lifecycle on the demo account; RESETS the database
+scripts/backup.sh        # pg_dump into backups/, keeps seven dumps
+scripts/agent.sh "..."   # one-shot Hermes query
+scripts/check-theme.sh   # dashboard plugin carries no palette
+```
+
+Tests:
+
+```bash
 cd src/core && go test ./...
 cd src/brain && python -m unittest discover -s tests -t .
-
-scripts/verify.sh        # config, fail-loud env, ports, health endpoints, theme check
-scripts/e2e.sh           # workspace lifecycle; resets the local database
 ```
+
+## Control plane API (internal network only)
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/state` | live workspace, equity, day PnL, halted, gate progress |
+| `GET /api/metrics` | health snapshot for external checks (no port exposure) |
+| `GET /api/workspaces` / `POST /api/workspaces` | list and create drafts |
+| `POST /api/workspaces/{id}/activate` | promote a draft; requires flat account |
+| `POST /api/intents` | order intent; SL required, volume derived |
+| `POST /api/positions/{ticket}/close` | close and record the trade with its R |
+| `GET /api/trades` | closed trades with PnL and R |
+| `GET /api/gate` | promotion verdict from the live sample |
+| `GET /api/postmortems` | one classification per closed trade |
+| `GET /api/proposals` / `POST .../promote` / `.../reject` | quarantined candidates |
+| `POST /api/halt` / `POST /api/resume` | halt by source; news cannot clear manual |
+| `GET /api/reconciliation` | fills versus broker deals |
+| `GET /api/symbol`, `GET /api/price`, `GET /api/deals` | runtime broker facts |
 
 ## Configuration
 
 | Variable | Default | Description |
 |---|---|---|
-| `CUSTOM_USER` | required | Desktop login |
-| `PASSWORD` | required | Desktop login |
+| `CUSTOM_USER` | required | Desktop and dashboard login |
+| `PASSWORD` | required | Desktop and dashboard login |
 | `POSTGRES_PASSWORD` | required | Local database |
-| `HERMES_DASHBOARD_PASSWORD` | required for the profile | Dashboard login |
+| `POSTGRES_USER` / `POSTGRES_DB` | `cloudquant` | Database names |
+| `KILL_DD_PCT` | `20` | Peak drawdown hard kill |
+| `ACCOUNT_EQUITY` | `10000` | Seed equity before the first broker sync |
 | `MT5_SERVER_PORT` | `8001` | RPyC bridge port |
-| `ACCOUNT_EQUITY` | `10000` | Paper account seeded into the control plane |
 | `HERMES_IMAGE` | upstream tag | Image used by the `hermes` profile |
+
+Everything else has a code default. There is no paper mode: every accepted intent
+executes on the MT5 account (demo or live).
+
+## Operations
+
+- Backups: `scripts/backup.sh` writes to `backups/` and prunes beyond seven files
+- Migrations: recorded in `schema_migrations`; each file runs once, in a transaction
+- Bars: 5,000 most recent per symbol/timeframe, pruned every 30 minutes
+- Logs: json-file, 10 MB × 3 per service
+- Drawdown ladder: 3% daily deny, 8% weekly halt, 12% review, 20% peak kill
+- Weekly halt clears on a new week; a manual halt is only cleared by a human
 
 ## Security
 
-- Port 8001 has no authentication and allows arbitrary Python execution inside the
-  container. Keep it on loopback or a private network.
-- `.env` is gitignored. `SCRATCHPAD.md` is gitignored and holds local credentials.
-- `/config` holds the Wine prefix, broker session and MQL5 code; treat it as sensitive.
+- Port 8001 has no authentication and allows arbitrary Python in the container.
+  Keep it on loopback or a private network.
+- Core publishes no port; the dashboard plugin proxies to it.
+- `.env`, `SCRATCHPAD.md`, `data/` and `backups/` are gitignored.
+- `/config` holds the Wine prefix, broker session and MQL5 code; treat it as secret.
 
 ## License
 
