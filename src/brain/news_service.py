@@ -8,9 +8,11 @@ from datetime import datetime, timezone
 
 import core_client
 from news import Event, halt_state
+from news_feed import fetch as fetch_feed
 
 CALENDAR = os.environ.get("NEWS_CALENDAR", "/app/news/calendar.json")
 INTERVAL = float(os.environ.get("NEWS_INTERVAL", "30"))
+SOURCE = os.environ.get("NEWS_SOURCE", "forexfactory")
 
 
 def load() -> list[Event]:
@@ -22,11 +24,20 @@ def load() -> list[Event]:
     ]
 
 
+def events_now() -> list[Event]:
+    if SOURCE == "forexfactory":
+        try:
+            return fetch_feed()
+        except Exception as exc:  # noqa: BLE001 - fall back to the bundled calendar
+            print(f"news: feed unavailable ({exc}), using calendar", flush=True)
+    return load()
+
+
 def main() -> int:
     halted_by_news = False
     while True:
         try:
-            events = load()
+            events = events_now()
             halted, reason = halt_state(datetime.now(timezone.utc), events)
             if halted and not halted_by_news:
                 core_client.halt(reason)

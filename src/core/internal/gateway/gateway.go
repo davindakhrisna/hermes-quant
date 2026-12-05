@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/sha256"
+	"os"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -316,6 +317,16 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			return IntentResult{}, err
 		}
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: "account:halted"}, nil
+	}
+	// Live trading needs an explicit operator opt-in. Dry runs are unaffected.
+	if !req.DryRun && os.Getenv("ALLOW_LIVE") != "1" {
+		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
+			return IntentResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return IntentResult{}, err
+		}
+		return IntentResult{IntentID: intentID, State: "rejected", Reason: "live trading disabled (set ALLOW_LIVE=1)"}, nil
 	}
 
 	session, err := buildSession(cfg, g.now())
