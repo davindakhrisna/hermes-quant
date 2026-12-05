@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hermes-quant/core/internal/breakers"
 	"hermes-quant/core/internal/market"
 )
 
@@ -52,32 +53,47 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	now := time.Now().UTC()
 
 	var halted bool
-	var dayStart float64
-	var dayAt *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at FROM accounts WHERE id = 1`).
-		Scan(&halted, &dayStart, &dayAt); err != nil {
+	var dayStart, weekStart, peak float64
+	var dayAt, weekAt *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity
+		FROM accounts WHERE id = 1`).
+		Scan(&halted, &dayStart, &dayAt, &weekStart, &weekAt, &peak); err != nil {
 		return err
 	}
 
 	if dayAt == nil || dayAt.UTC().YearDay() != now.YearDay() {
 		dayStart = acc.Equity
-		if _, err := s.pool.Exec(ctx, "UPDATE accounts SET day_start_equity = $1, day_start_at = $2 WHERE id = 1", dayStart, now); err != nil {
-			return err
+		dayAt = &now
+	}
+	if weekAt == nil || now.Sub(*weekAt) >= 7*24*time.Hour {
+		weekStart = acc.Equity
+		weekAt = &now
+		// Resume policy A: a weekly halt clears itself when a new week starts.
+		if halted && ResumeNow(ctx, s.pool, "account-weekly") == nil {
+			halted = false
 		}
 	}
-	if _, err := s.pool.Exec(ctx, "UPDATE accounts SET equity = $1, balance = $2 WHERE id = 1", acc.Equity, acc.Balance); err != nil {
+	if peak < acc.Equity {
+		peak = acc.Equity
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2, day_start_equity = $3,
+		day_start_at = $4, week_start_equity = $5, week_start_at = $6, peak_equity = $7 WHERE id = 1`,
+		acc.Equity, acc.Balance, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
 		return err
 	}
 
-	if !halted && dayStart > 0 && s.killDD > 0 {
-		drawdown := (dayStart - acc.Equity) / dayStart * 100
-		if drawdown >= s.killDD {
-			log.Printf("account: kill switch, drawdown %.2f%% >= %.2f%%", drawdown, s.killDD)
-			if err := HaltNow(ctx, s.pool, "drawdown kill", "account-sync"); err != nil {
-				return err
-			}
-			return CloseAll(ctx, s.client)
+	result := breakers.Evaluate(breakers.State{
+		Equity: acc.Equity, DayStart: dayStart, WeekStart: weekStart, Peak: peak,
+	}, s.killDD)
+	if result.Review {
+		log.Printf("account: drawdown review band, peak %.2f%% week %.2f%%", result.PeakPct, result.WeekPct)
+	}
+	if !halted && result.Halt {
+		log.Printf("account: %s, peak %.2f%% week %.2f%%", result.Reason, result.PeakPct, result.WeekPct)
+		if err := HaltNow(ctx, s.pool, result.Reason, result.Source); err != nil {
+			return err
 		}
+		return CloseAll(ctx, s.client)
 	}
 	if halted {
 		return CloseAll(ctx, s.client)

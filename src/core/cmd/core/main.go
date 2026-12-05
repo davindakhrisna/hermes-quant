@@ -63,15 +63,18 @@ func main() {
 		log.Fatalf("core: %v", err)
 	}
 
+	var syncFn func(context.Context) error
 	if marketClient != nil {
 		go recorder.New(st.Pool, marketClient).Run(context.Background(), 60*time.Second)
-		go account.New(st.Pool, marketClient, killDD).Run(context.Background(), 30*time.Second)
+		sync := account.New(st.Pool, marketClient, killDD)
+		syncFn = sync.SyncOnce
+		go sync.Run(context.Background(), 30*time.Second)
 		go monitor.New(st.Pool, gw, marketClient).Run(context.Background(), 20*time.Second)
 	}
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           api.New(gw, st.Pool, marketClient),
+		Handler:           api.New(gw, st.Pool, marketClient, syncFn),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("core listening on :%s", port)

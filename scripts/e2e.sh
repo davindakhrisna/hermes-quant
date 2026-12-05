@@ -64,6 +64,19 @@ req POST /api/resume '{}' >/dev/null
 [[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "false" ]] || fail 'manual resume did not clear the halt'
 pass 'manual resume clears the halt'
 
+# Weekly breaker: force the week baseline high, run one sync, expect a halt
+# that a manual resume can clear afterwards.
+equity=$(req GET /api/state | jq -r .equity)
+psql_t "UPDATE accounts SET week_start_equity = $equity * 2, week_start_at = now() WHERE id = 1" >/dev/null
+req POST /api/accounts/sync >/dev/null
+[[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "true" ]] || fail 'weekly drawdown did not halt'
+pass 'weekly breaker halts'
+psql_t "UPDATE accounts SET week_start_equity = $equity, week_start_at = now() WHERE id = 1" >/dev/null
+req POST /api/resume '{}' >/dev/null
+req POST /api/accounts/sync >/dev/null
+[[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "false" ]] || fail 'resume after weekly halt failed'
+pass 'weekly halt resumed'
+
 cfg_a='{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}'
 body_a=$(printf '{"name":"A","created_by":"operator","config":%s}' "$cfg_a")
 resp=$(req POST /api/workspaces "$body_a")

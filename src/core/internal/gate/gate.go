@@ -1,8 +1,6 @@
 // Package gate turns a series of R multiples into a promotion verdict.
 package gate
 
-import "math"
-
 const (
 	TargetTrades = 200
 	MinExpectancy = 0.15
@@ -45,7 +43,8 @@ func Compute(rs []float64) Metrics {
 	if losses > 0 {
 		m.ProfitFactor = wins / losses
 	} else if wins > 0 {
-		m.ProfitFactor = math.Inf(1)
+		// No losing trade yet: keep the value finite so the API can encode it.
+		m.ProfitFactor = 999.0
 	}
 	peak, equity := 0.0, 0.0
 	for _, r := range rs {

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -21,10 +22,11 @@ type Server struct {
 	gw     *gateway.Gateway
 	pool   *pgxpool.Pool
 	market *market.Client
+	syncFn func(context.Context) error
 }
 
-func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) http.Handler {
-	s := &Server{gw: gw, pool: pool, market: marketClient}
+func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, syncFn func(context.Context) error) http.Handler {
+	s := &Server{gw: gw, pool: pool, market: marketClient, syncFn: syncFn}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /api/state", s.state)
@@ -45,6 +47,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) h
 	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
 	mux.HandleFunc("POST /api/halt", s.halt)
 	mux.HandleFunc("POST /api/resume", s.resume)
+	mux.HandleFunc("POST /api/accounts/sync", s.syncNow)
 	return mux
 }
 
@@ -403,6 +406,18 @@ func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
 		rs = append(rs, rMultiple)
 	}
 	writeJSON(w, http.StatusOK, gate.Evaluate(rs))
+}
+
+func (s *Server) syncNow(w http.ResponseWriter, r *http.Request) {
+	if s.syncFn == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: account sync is not wired"))
+		return
+	}
+	if err := s.syncFn(r.Context()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
