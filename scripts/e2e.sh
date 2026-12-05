@@ -48,7 +48,7 @@ PY
 }
 
 close_test_positions
-psql_t "TRUNCATE fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
+psql_t "TRUNCATE proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
 psql_t "UPDATE accounts SET day_pnl = 0, halted = false WHERE id = 1" >/dev/null
 pass 'database reset'
 
@@ -94,6 +94,30 @@ pass "workspace B created (id=$id_b)"
 
 [[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "200" ]] || fail 'activation failed'
 pass 'workspace A is the single live workspace'
+
+# Proposal lifecycle: quarantine -> human promote -> draft workspace. A live
+# workspace is never mutated and the new workspace is not activated here.
+prop_cfg=$(printf '{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout","params":{"lookback":30}}')
+prop=$(printf '{"workspace_id":%s,"config":%s,"metrics":{"expectancy_r":0.22,"n":180}}' "$id_a" "$prop_cfg")
+resp=$(req POST /api/proposals "$prop")
+prop_id=$(jq -er .id <<< "$resp")
+[[ "$(jq -r .status <<< "$resp")" == "quarantined" ]] || fail "proposal not quarantined: $resp"
+[[ "$(jq -r .status <<< "$(req POST /api/proposals "$prop")")" == "exists" ]] || fail 'duplicate proposal accepted'
+pass "proposal quarantined (id=$prop_id)"
+
+[[ "$(req GET /api/proposals | jq -r '.proposals | length')" == "1" ]] || fail 'proposal list is wrong'
+promoted=$(req POST "/api/proposals/$prop_id/promote")
+[[ "$(jq -r .status <<< "$promoted")" == "promoted" ]] || fail "promotion failed: $promoted"
+new_ws=$(jq -er .workspace_id <<< "$promoted")
+[[ "$(psql_t "SELECT status FROM workspaces WHERE id = $new_ws")" == "draft" ]] || fail 'promoted proposal did not create a draft'
+[[ "$(req GET /api/state | jq -r .live_workspace_id)" == "$id_a" ]] || fail 'promotion changed the live workspace'
+pass 'promotion creates a draft, live stays put'
+
+prop2=$(sed 's/"lookback":30/"lookback":40/' <<< "$prop")
+prop2_id=$(req POST /api/proposals "$prop2" | jq -er .id)
+req POST "/api/proposals/$prop2_id/reject" >/dev/null
+[[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "409" ]] || fail 'rejected proposal was promoted'
+pass 'rejected proposal cannot be promoted'
 
 price=$(req GET "/api/price?name=BTCUSDm" | jq -er .ask)
 sl=$(jq -n "$price - 50")

@@ -50,6 +50,10 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/halt", s.halt)
 	mux.HandleFunc("POST /api/resume", s.resume)
 	mux.HandleFunc("POST /api/accounts/sync", s.syncNow)
+	mux.HandleFunc("GET /api/proposals", s.proposals)
+	mux.HandleFunc("POST /api/proposals", s.createProposal)
+	mux.HandleFunc("POST /api/proposals/{id}/promote", s.promoteProposal)
+	mux.HandleFunc("POST /api/proposals/{id}/reject", s.rejectProposal)
 	return mux
 }
 
@@ -263,17 +267,21 @@ func (s *Server) setLive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
-	var symbol, timeframe, start, end string
+	var id int64
+	var instrument, symbol, timeframe, start, end, family string
 	var targetWR, targetRR float64
-	err := s.pool.QueryRow(r.Context(), "SELECT c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
-		Scan(&symbol, &timeframe, &start, &end, &targetWR, &targetRR)
+	var params []byte
+	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.strategy_family, c.params FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
+		Scan(&id, &instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &family, &params)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, errors.New("api: no live workspace"))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"symbol": symbol, "timeframe": timeframe, "session_start_utc": start,
-		"session_end_utc": end, "target_wr": targetWR, "target_rr": targetRR,
+		"id": id, "instrument": instrument, "symbol": symbol, "timeframe": timeframe,
+		"session_start_utc": start, "session_end_utc": end,
+		"target_wr": targetWR, "target_rr": targetRR,
+		"strategy_family": family, "params": json.RawMessage(params),
 	})
 }
 
@@ -478,6 +486,136 @@ func (s *Server) recordPostmortem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
+}
+
+func (s *Server) proposals(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	query := "SELECT id, workspace_id, config, metrics, status, created_workspace_id, created_at FROM proposals"
+	args := []any{}
+	if status != "" {
+		query += " WHERE status = $1"
+		args = append(args, status)
+	}
+	query += " ORDER BY created_at DESC LIMIT 50"
+	rows, err := s.pool.Query(r.Context(), query, args...)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0, 50)
+	for rows.Next() {
+		var id, workspaceID int64
+		var config, metrics, state []byte
+		var createdID *int64
+		var created time.Time
+		if err := rows.Scan(&id, &workspaceID, &config, &metrics, &state, &createdID, &created); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"id": id, "workspace_id": workspaceID,
+			"config": json.RawMessage(config), "metrics": json.RawMessage(metrics),
+			"status": string(state), "created_workspace_id": createdID,
+			"created_at": created.UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"proposals": out})
+}
+
+func (s *Server) createProposal(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkspaceID int64                  `json:"workspace_id"`
+		Config      gateway.WorkspaceConfig `json:"config"`
+		Metrics     json.RawMessage        `json:"metrics"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.WorkspaceID == 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: workspace_id is required"))
+		return
+	}
+	if err := body.Config.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	hash, err := body.Config.Hash()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(body.Metrics) == 0 {
+		body.Metrics = json.RawMessage(`{}`)
+	}
+	configJSON, err := json.Marshal(body.Config)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var id int64
+	err = s.pool.QueryRow(r.Context(), `
+		INSERT INTO proposals (workspace_id, config, config_hash, metrics)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (workspace_id, config_hash) DO NOTHING
+		RETURNING id`, body.WorkspaceID, configJSON, hash, body.Metrics).Scan(&id)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "exists"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "quarantined"})
+}
+
+func (s *Server) promoteProposal(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var configJSON []byte
+	var status string
+	if err := s.pool.QueryRow(r.Context(), "SELECT config, status FROM proposals WHERE id = $1", id).Scan(&configJSON, &status); err != nil {
+		writeErr(w, http.StatusNotFound, errors.New("api: proposal not found"))
+		return
+	}
+	if status != "quarantined" {
+		writeErr(w, http.StatusConflict, errors.New("api: proposal already decided"))
+		return
+	}
+	var cfg gateway.WorkspaceConfig
+	if err := json.Unmarshal(configJSON, &cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	workspaceID, err := s.gw.CreateWorkspace(r.Context(), "proposal-"+strconv.FormatInt(id, 10), cfg, "dashboard")
+	if err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
+	if _, err := s.pool.Exec(r.Context(), "UPDATE proposals SET status = 'promoted', decided_at = now(), created_workspace_id = $1 WHERE id = $2", workspaceID, id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "promoted", "workspace_id": workspaceID})
+}
+
+func (s *Server) rejectProposal(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	tag, err := s.pool.Exec(r.Context(), "UPDATE proposals SET status = 'rejected', decided_at = now() WHERE id = $1 AND status = 'quarantined'", id)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeErr(w, http.StatusConflict, errors.New("api: proposal is not quarantined"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,102 @@
+"""Deterministic parameter search that produces quarantined proposals.
+
+No LLM is involved: the grid is fixed, costs come from the live spread, and a
+candidate only leaves quarantine when a human promotes it. Promotion creates a
+draft workspace; it never mutates the live configuration.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+
+from engine import Bar, Costs, run
+from strategy import DonchianBreakout
+
+LOOKBACKS = (20, 30, 40)
+STOPS = (1.0, 1.5, 2.0)
+REWARDS = (1.5, 2.0, 2.5)
+SPLIT = 0.7
+MIN_BARS = 400
+MIN_TEST_TRADES = 5
+MIN_TEST_EXPECTANCY = 0.05
+
+
+def to_bars(rows: list[dict]) -> list[Bar]:
+    return [
+        Bar(ts=int(r["ts"]), open=float(r["open"]), high=float(r["high"]),
+            low=float(r["low"]), close=float(r["close"]))
+        for r in rows
+    ]
+
+
+def summarize(result) -> dict:
+    ratio = result.profit_factor
+    return {
+        "n": len(result.trades),
+        "expectancy_r": round(result.expectancy_r, 4),
+        "profit_factor": 999.0 if not math.isfinite(ratio) else round(ratio, 3),
+        "win_rate": round(result.win_rate, 1),
+        "max_drawdown_pct": round(result.max_drawdown_pct, 2),
+    }
+
+
+def evaluate(bars: list[Bar], spread: float, params: dict) -> dict:
+    split = max(100, int(len(bars) * SPLIT))
+    strategy = DonchianBreakout(
+        lookback=int(params["lookback"]),
+        stop_atr=float(params["stop_atr"]),
+        reward_ratio=float(params["reward_ratio"]),
+    )
+    costs = Costs(spread=spread)
+    return {
+        "params": params,
+        "in_sample": summarize(run(bars[:split], strategy, costs)),
+        "out_of_sample": summarize(run(bars[split:], strategy, costs)),
+    }
+
+
+def select(results: list[dict], limit: int = 3) -> list[dict]:
+    keep = [
+        item for item in results
+        if item["out_of_sample"]["n"] >= MIN_TEST_TRADES
+        and item["out_of_sample"]["expectancy_r"] >= MIN_TEST_EXPECTANCY
+    ]
+    keep.sort(key=lambda item: item["out_of_sample"]["expectancy_r"], reverse=True)
+    return keep[:limit]
+
+
+def generate(client, limit: int = 3) -> int:
+    workspace = client.workspace()
+    bars = to_bars(client.bars(workspace["symbol"], workspace["timeframe"], 3000))
+    if len(bars) < MIN_BARS:
+        print(f"propose: {len(bars)} bars, need {MIN_BARS}", flush=True)
+        return 0
+    try:
+        tick = client.price(workspace["symbol"])
+        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
+    except Exception:  # noqa: BLE001 - a missing tick only zeroes the cost model
+        spread = 0.0
+    results = [
+        evaluate(bars, spread, {"lookback": lb, "stop_atr": st, "reward_ratio": rw})
+        for lb, st, rw in itertools.product(LOOKBACKS, STOPS, REWARDS)
+    ]
+    chosen = select(results, limit)
+    for item in chosen:
+        config = {
+            "instrument": workspace["instrument"],
+            "broker_symbol": workspace["symbol"],
+            "timeframe": workspace["timeframe"],
+            "session_start_utc": workspace["session_start_utc"],
+            "session_end_utc": workspace["session_end_utc"],
+            "target_wr": workspace["target_wr"],
+            "target_rr": workspace["target_rr"],
+            "strategy_family": workspace.get("strategy_family") or "donchian-breakout",
+            "params": item["params"],
+        }
+        client.create_proposal(workspace["id"], config, {
+            "in_sample": item["in_sample"],
+            "out_of_sample": item["out_of_sample"],
+            "spread": spread,
+        })
+    print(f"propose: bars={len(bars)} selected={len(chosen)}", flush=True)
+    return len(chosen)

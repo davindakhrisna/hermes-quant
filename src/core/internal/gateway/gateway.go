@@ -41,7 +41,8 @@ type WorkspaceConfig struct {
 	SessionEndUTC   string  `json:"session_end_utc"`
 	TargetWR        float64 `json:"target_wr"`
 	TargetRR        float64 `json:"target_rr"`
-	StrategyFamily  string  `json:"strategy_family"`
+	StrategyFamily  string             `json:"strategy_family"`
+	Params          map[string]float64 `json:"params,omitempty"`
 }
 
 // Validate is the deterministic half of the WR x RR consistency checker.
@@ -72,6 +73,11 @@ func (c WorkspaceConfig) Validate() error {
 	breakeven := 100 / (1 + c.TargetRR)
 	if c.TargetWR < breakeven {
 		return fmt.Errorf("gateway: target_wr %.1f%% is below break-even %.1f%% at R:%.2f", c.TargetWR, breakeven, c.TargetRR)
+	}
+	for key, value := range c.Params {
+		if key == "" || value <= 0 || value > 1000 {
+			return fmt.Errorf("gateway: invalid strategy parameter %q", key)
+		}
 	}
 	if c.TargetWR >= 65 && c.TargetRR >= 1.5 {
 		// Implausible, not impossible: callers may still choose it explicitly.
@@ -166,6 +172,13 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 	if err := cfg.Validate(); err != nil {
 		return 0, err
 	}
+	if cfg.Params == nil {
+		cfg.Params = map[string]float64{}
+	}
+	paramsJSON, err := json.Marshal(cfg.Params)
+	if err != nil {
+		return 0, err
+	}
 	hash, err := cfg.Hash()
 	if err != nil {
 		return 0, err
@@ -189,10 +202,10 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 	_, err = tx.Exec(ctx, `
 		INSERT INTO workspace_configs
 			(workspace_id, instrument, broker_symbol, timeframe, session_start_utc,
-			 session_end_utc, target_wr, target_rr, strategy_family)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			 session_end_utc, target_wr, target_rr, strategy_family, params)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		id, cfg.Instrument, cfg.BrokerSymbol, cfg.Timeframe, cfg.SessionStartUTC,
-		cfg.SessionEndUTC, cfg.TargetWR, cfg.TargetRR, cfg.StrategyFamily)
+		cfg.SessionEndUTC, cfg.TargetWR, cfg.TargetRR, cfg.StrategyFamily, paramsJSON)
 	if err != nil {
 		return 0, err
 	}

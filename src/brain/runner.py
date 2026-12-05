@@ -12,6 +12,7 @@ import math
 
 import core_client
 import postmortem
+import propose
 from engine import Bar
 from strategy import DonchianBreakout
 
@@ -61,8 +62,17 @@ def should_act(state: dict, last_bar_ts: int, last_acted_ts: int | None, signal:
 def main() -> int:
     last_acted: int | None = None
     last_review = 0.0
+    last_proposal = 0.0
     while True:
         try:
+            if time.time() - last_proposal >= 21600:
+                last_proposal = time.time()
+                try:
+                    selected = propose.generate(core_client)
+                    if selected:
+                        print(f"runner: proposals quarantined={selected}", flush=True)
+                except Exception as exc:  # noqa: BLE001 - research side-job
+                    print(f"runner: proposal skipped ({exc})", flush=True)
             if time.time() - last_review >= 300:
                 last_review = time.time()
                 try:

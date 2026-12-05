@@ -35,6 +35,16 @@ def workspace() -> dict:
     return _request("GET", "/api/workspace")
 
 
+def price(name: str) -> dict:
+    return _request("GET", f"/api/price?name={name}")
+
+
+def create_proposal(workspace_id: int, config: dict, metrics: dict) -> dict:
+    return _request("POST", "/api/proposals", {
+        "workspace_id": workspace_id, "config": config, "metrics": metrics,
+    })
+
+
 def trades(limit: int = 200) -> list[dict]:
     return _request("GET", f"/api/trades?limit={limit}")["trades"]
 

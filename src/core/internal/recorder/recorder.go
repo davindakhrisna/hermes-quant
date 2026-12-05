@@ -64,7 +64,7 @@ func (r *Recorder) sync(ctx context.Context) error {
 	}
 
 	for _, t := range targets {
-		bars, err := r.client.Bars(ctx, t.symbol, t.timeframe, 500)
+		bars, err := r.client.Bars(ctx, t.symbol, t.timeframe, 3000)
 		if err != nil {
 			return err
 		}
