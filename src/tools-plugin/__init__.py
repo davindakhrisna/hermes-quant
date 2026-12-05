@@ -33,17 +33,26 @@ def _request(method: str, path: str, body: dict | None = None) -> dict:
         return {"error": str(exc)}
 
 
-def mt5_state() -> str:
+def mt5_state(params: dict | None = None) -> str:
     return json.dumps(_request("GET", "/api/state"))
 
 
-def mt5_bars(symbol: str, timeframe: str = "M15", limit: int = 10) -> str:
+def mt5_bars(params: dict) -> str:
+    symbol = str(params.get("symbol", ""))
+    timeframe = str(params.get("timeframe", "M15"))
+    limit = int(params.get("limit", 10))
     payload = _request("GET", f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}")
     bars = payload.get("bars", [])
     return json.dumps({"count": len(bars), "last": bars[-1] if bars else None, "error": payload.get("error")})
 
 
-def mt5_place_order(symbol: str, side: str, volume: float, risk_pct: float = 0.25) -> str:
+def mt5_place_order(params: dict) -> str:
+    symbol = str(params.get("symbol", ""))
+    side = str(params.get("side", ""))
+    volume = float(params.get("volume", 0))
+    risk_pct = float(params.get("risk_pct", 0.25))
+    sl = float(params.get("sl", 0))
+    tp = float(params.get("tp", 0))
     state = _request("GET", "/api/state")
     workspace = state.get("live_workspace_id", 0)
     if not workspace:
@@ -57,23 +66,27 @@ def mt5_place_order(symbol: str, side: str, volume: float, risk_pct: float = 0.2
         "side": side,
         "volume": volume,
         "risk_pct": risk_pct,
+        "sl": sl,
+        "tp": tp,
     }
     return json.dumps(_request("POST", "/api/intents", intent))
 
 
-def mt5_positions() -> str:
+def mt5_positions(params: dict | None = None) -> str:
     return json.dumps(_request("GET", "/api/positions"))
 
 
-def mt5_gate() -> str:
+def mt5_gate(params: dict | None = None) -> str:
     return json.dumps(_request("GET", "/api/gate"))
 
 
-def mt5_close(ticket: str) -> str:
+def mt5_close(params: dict) -> str:
+    ticket = str(params.get("ticket", ""))
     return json.dumps(_request("POST", f"/api/positions/{ticket}/close", {}))
 
 
-def mt5_halt(reason: str = "agent halt") -> str:
+def mt5_halt(params: dict | None = None) -> str:
+    reason = str((params or {}).get("reason", "agent halt"))
     return json.dumps(_request("POST", "/api/halt", {"reason": reason}))
 
 
@@ -100,19 +113,21 @@ BARS_SCHEMA = {
 ORDER_SCHEMA = {
     "name": "mt5_place_order",
     "description": (
-        "Place an order through the control plane. It executes on the MT5 account (demo or live) "
-        "and is rejected when live trading is disabled, the account is halted, a position is "
-        "open, or the session is closed."
+        "Place an order through the control plane. Volume is computed from risk_pct and the "
+        "stop distance, never taken from the caller. Rejected when live trading is disabled, "
+        "the account is halted, a position is open, or the session is closed."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "symbol": {"type": "string"},
             "side": {"type": "string", "enum": ["buy", "sell"]},
-            "volume": {"type": "number", "minimum": 0.01},
+            "volume": {"type": "number", "minimum": 0.01, "description": "Ignored: the control plane derives volume from risk and the stop."},
             "risk_pct": {"type": "number", "minimum": 0.01, "maximum": 2.0},
+            "sl": {"type": "number", "description": "Absolute stop-loss price; required."},
+            "tp": {"type": "number", "description": "Absolute take-profit price."},
         },
-        "required": ["symbol", "side", "volume"],
+        "required": ["symbol", "side", "volume", "sl"],
     },
 }
 

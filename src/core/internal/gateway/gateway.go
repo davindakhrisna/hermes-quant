@@ -292,7 +292,16 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, ErrWorkspaceNotLive
 	}
 
-	payload, err := json.Marshal(req)
+	// Identity excludes the derived volume and symbol facts: the control plane
+	// computes those, so two callers asking for the same risk are the same intent.
+	payload, err := json.Marshal(struct {
+		WorkspaceID int64   `json:"workspace_id"`
+		Symbol      string  `json:"symbol"`
+		Side        string  `json:"side"`
+		RiskPct     float64 `json:"risk_pct"`
+		SL          float64 `json:"sl"`
+		TP          float64 `json:"tp"`
+	}{req.WorkspaceID, req.Symbol, req.Side, req.RiskPct, req.SL, req.TP})
 	if err != nil {
 		return IntentResult{}, err
 	}

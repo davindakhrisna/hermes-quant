@@ -94,6 +94,7 @@ def symbol_payload(client: MetaTrader5, name: str) -> dict:
         'tick_size': float(info.trade_tick_size),
         'tick_value': float(info.trade_tick_value),
         'volume_min': float(info.volume_min),
+        'volume_max': float(info.volume_max),
         'volume_step': float(info.volume_step),
         'digits': int(info.digits),
     }

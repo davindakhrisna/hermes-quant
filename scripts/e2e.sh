@@ -122,7 +122,7 @@ pass 'rejected proposal cannot be promoted'
 price=$(req GET "/api/price?name=BTCUSDm" | jq -er .ask)
 sl=$(jq -n "$price - 50")
 tp=$(jq -n "$price + 100")
-intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"BTCUSDm","side":"buy","volume":0.02,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_a" "$sl" "$tp")
+intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"BTCUSDm","side":"buy","volume":1.0,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_a" "$sl" "$tp")
 resp=$(req POST /api/intents "$intent")
 jq -e '.state == "filled"' <<< "$resp" >/dev/null || fail "intent was not filled: $resp"
 intent_id=$(jq -er .intent_id <<< "$resp")
@@ -131,12 +131,15 @@ ticket=$(jq -er .ticket <<< "$resp")
 pass "order executed on MT5 (ticket=$ticket)"
 [[ "$(psql_t "SELECT sl FROM positions WHERE ticket = '$ticket'")" != "0.00000" ]] || fail 'stop loss was not stored'
 pass 'stop loss stored on the position'
+stored_volume=$(psql_t "SELECT volume FROM positions WHERE ticket = '$ticket'")
+awk -v v="$stored_volume" 'BEGIN{exit !(v < 1)}' || fail "server accepted the caller volume: $stored_volume"
+pass "server sized the order to $stored_volume lots"
 
 resp2=$(req POST /api/intents "$intent")
 [[ "$(jq -r .intent_id <<< "$resp2")" == "$intent_id" ]] || fail 'idempotent replay created a new intent'
 pass 'replay returns the recorded intent'
 
-intent_conflict=$(sed 's/"volume":0.02/"volume":0.03/' <<< "$intent")
+intent_conflict=$(jq -c '.sl = (.sl - 25)' <<< "$intent")
 [[ "$(status_of POST /api/intents "$intent_conflict")" == "409" ]] || fail 'conflicting payload must be rejected'
 pass 'conflicting payload rejected'
 
@@ -147,7 +150,7 @@ pass 'position recorded'
 pass 'activation blocked while positions are open'
 
 if "${DC[@]}" ps --status running --services 2>/dev/null | grep -qx hermes; then
-  closed=$("${DC[@]}" exec -T hermes python -c "import importlib.util as u; s=u.spec_from_file_location('q','/opt/data/plugins/mt5-tools/__init__.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.mt5_close('$ticket'))" | tail -1)
+  closed=$("${DC[@]}" exec -T hermes python -c "import importlib.util as u; s=u.spec_from_file_location('q','/opt/data/plugins/mt5-tools/__init__.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.mt5_close({'ticket': '$ticket'}))" | tail -1)
   pass 'position closed through the agent tool'
 else
   closed=$(req POST "/api/positions/$ticket/close" "")

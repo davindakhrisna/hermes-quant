@@ -173,6 +173,7 @@ type SymbolInfo struct {
 	TickSize     float64 `json:"tick_size"`
 	TickValue    float64 `json:"tick_value"`
 	VolumeMin    float64 `json:"volume_min"`
+	VolumeMax    float64 `json:"volume_max"`
 	VolumeStep   float64 `json:"volume_step"`
 	Digits       int     `json:"digits"`
 }

@@ -16,6 +16,7 @@ import (
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/recon"
+	"hermes-quant/core/internal/sizing"
 )
 
 type Server struct {
@@ -675,13 +676,34 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		if req.SL <= 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: a stop loss is required; volume is derived from risk"))
+			return
+		}
+		var equity float64
+		if err := s.pool.QueryRow(r.Context(), "SELECT equity FROM accounts WHERE id = 1").Scan(&equity); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		tick, err := s.market.Price(r.Context(), req.Symbol)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		entry := tick.Ask
+		if req.Side == "sell" {
+			entry = tick.Bid
+		}
+		volume, err := sizing.Volume(equity, req.RiskPct, entry, req.SL,
+			info.TickSize, info.TickValue, info.VolumeStep, info.VolumeMin, info.VolumeMax)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		req.ContractSize = info.ContractSize
 		req.TickSize = info.TickSize
 		req.TickValue = info.TickValue
-		if req.Volume < info.VolumeMin {
-			writeErr(w, http.StatusBadRequest, errors.New("api: volume below the symbol minimum"))
-			return
-		}
+		req.Volume = volume
 	}
 	res, err := s.gw.PlaceIntent(r.Context(), req)
 	if err != nil {
