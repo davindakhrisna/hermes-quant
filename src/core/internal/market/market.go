@@ -140,3 +140,25 @@ func (c *Client) Close(ctx context.Context, ticket int64) (float64, error) {
 	err := c.post(ctx, "/close", map[string]any{"ticket": ticket}, &out)
 	return out.Price, err
 }
+// Deal is one MT5 history deal. Order is the order ticket a fill refers to.
+type Deal struct {
+	Ticket     int64   `json:"ticket"`
+	Order      int64   `json:"order"`
+	Symbol     string  `json:"symbol"`
+	Type       int     `json:"type"`
+	Volume     float64 `json:"volume"`
+	Price      float64 `json:"price"`
+	Profit     float64 `json:"profit"`
+	Commission float64 `json:"commission"`
+	Swap       float64 `json:"swap"`
+	Comment    string  `json:"comment"`
+}
+
+func (c *Client) Deals(ctx context.Context, days int) ([]Deal, error) {
+	var out struct {
+		Deals []Deal `json:"deals"`
+	}
+	path := fmt.Sprintf("/deals?days=%d", days)
+	err := c.get(ctx, path, &out)
+	return out.Deals, err
+}

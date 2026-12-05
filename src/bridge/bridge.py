@@ -77,6 +77,32 @@ def positions_payload(client: MetaTrader5) -> list:
     ]
 
 
+def deals_payload(client: MetaTrader5, days: int) -> list:
+    # mt5linux cannot pickle datetime arguments: serialize ISO strings and let
+    # the remote interpreter construct them, which also avoids its missing
+    # datetime import in the eval namespace.
+    from datetime import datetime, timedelta
+    end = datetime.now()
+    start = end - timedelta(days=max(1, days))
+    code = (
+        "mt5.history_deals_get("
+        "__import__('datetime').datetime.fromisoformat(%r), "
+        "__import__('datetime').datetime.fromisoformat(%r))"
+    ) % (start.isoformat(), end.isoformat())
+    connection = getattr(client, '_MetaTrader5__conn')
+    rows = connection.eval(code) or []
+    return [
+        {
+            'ticket': int(d.ticket), 'order': int(d.order), 'symbol': d.symbol,
+            'type': int(d.type), 'entry': int(d.entry), 'volume': float(d.volume),
+            'price': float(d.price), 'profit': float(d.profit),
+            'commission': float(d.commission), 'swap': float(d.swap),
+            'time': int(d.time), 'magic': int(d.magic), 'comment': d.comment,
+        }
+        for d in rows
+    ]
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'hermes-quant-bridge/0.1.0'
 
@@ -110,6 +136,9 @@ class Handler(BaseHTTPRequestHandler):
                 )})
             elif parsed.path == '/positions':
                 self._json(200, {'positions': positions_payload(client)})
+            elif parsed.path == '/deals':
+                days = int(query.get('days', '7'))
+                self._json(200, {'deals': deals_payload(client, days)})
             else:
                 self._json(404, {'error': 'not found'})
         except Exception as exc:  # noqa: BLE001 - the bridge reports every failure

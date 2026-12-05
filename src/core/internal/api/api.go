@@ -13,6 +13,7 @@ import (
 	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
+	"hermes-quant/core/internal/recon"
 )
 
 type Server struct {
@@ -32,6 +33,8 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) h
 	mux.HandleFunc("GET /api/settings", s.settings)
 	mux.HandleFunc("POST /api/settings/live", s.setLive)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
+	mux.HandleFunc("GET /api/deals", s.deals)
+	mux.HandleFunc("GET /api/reconciliation", s.reconciliation)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
 	mux.HandleFunc("POST /api/intents", s.intent)
@@ -243,6 +246,56 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 		"symbol": symbol, "timeframe": timeframe, "session_start_utc": start,
 		"session_end_utc": end, "target_wr": targetWR, "target_rr": targetRR,
 	})
+}
+
+func (s *Server) deals(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	days := 7
+	if raw := r.URL.Query().Get("days"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 || parsed > 90 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: days must be 1..90"))
+			return
+		}
+		days = parsed
+	}
+	deals, err := s.market.Deals(r.Context(), days)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deals": deals, "days": days})
+}
+
+func (s *Server) reconciliation(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	rows, err := s.pool.Query(r.Context(), "SELECT ticket FROM fills ORDER BY created_at DESC LIMIT 1000")
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	tickets := make([]string, 0, 256)
+	for rows.Next() {
+		var ticket string
+		if err := rows.Scan(&ticket); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		tickets = append(tickets, ticket)
+	}
+	deals, err := s.market.Deals(r.Context(), 7)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, recon.Match(tickets, deals))
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

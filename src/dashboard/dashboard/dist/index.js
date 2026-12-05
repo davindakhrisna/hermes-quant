@@ -88,12 +88,17 @@
     );
   }
 
-  function Metric(label, value, hint) {
+  // React calls a component with a single props object; this must not be read
+  // as positional arguments or the props object lands in the tree as a child.
+  function Metric(props) {
+    var label = props.label;
+    var value = props.value;
+    var hint = props.hint;
     return h(C.Card || "div", { style: { border: "1px solid " + tokens.border, background: tokens.card } },
-      h(C.CardHeader || "div", null, h(C.CardTitle || "div", { style: { fontSize: "13px", color: tokens.muted } }, label)),
+      h(C.CardHeader || "div", null, h(C.CardTitle || "div", { style: { fontSize: "13px", color: tokens.muted } }, String(label))),
       h(C.CardContent || "div", null,
-        h("div", { style: { fontSize: "24px", fontWeight: 600, fontVariantNumeric: "tabular-nums" } }, value),
-        hint ? h("div", { style: { fontSize: "12px", color: tokens.muted } }, hint) : null));
+        h("div", { style: { fontSize: "24px", fontWeight: 600, fontVariantNumeric: "tabular-nums" } }, String(value)),
+        hint ? h("div", { style: { fontSize: "12px", color: tokens.muted } }, String(hint)) : null));
   }
 
   function PnlPage() {
