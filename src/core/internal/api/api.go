@@ -29,6 +29,9 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) h
 	mux.HandleFunc("GET /api/pnl", s.pnl)
 	mux.HandleFunc("GET /api/bars", s.bars)
 	mux.HandleFunc("GET /api/trades", s.trades)
+	mux.HandleFunc("GET /api/settings", s.settings)
+	mux.HandleFunc("POST /api/settings/live", s.setLive)
+	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
 	mux.HandleFunc("POST /api/intents", s.intent)
@@ -195,6 +198,51 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})
+}
+
+func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
+	var allowLive bool
+	var dailyDD, maxRisk float64
+	var maxPositions int
+	if err := s.pool.QueryRow(r.Context(), "SELECT allow_live, daily_dd_pct, max_risk_pct, max_positions FROM account_guardrails WHERE account_id = 1").
+		Scan(&allowLive, &dailyDD, &maxRisk, &maxPositions); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"allow_live": allowLive, "daily_dd_pct": dailyDD,
+		"max_risk_pct": maxRisk, "max_positions": maxPositions,
+	})
+}
+
+func (s *Server) setLive(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Allow bool `json:"allow"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if _, err := s.pool.Exec(r.Context(), "UPDATE account_guardrails SET allow_live = $1, updated_at = now() WHERE account_id = 1", body.Allow); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"allow_live": body.Allow})
+}
+
+func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
+	var symbol, timeframe, start, end string
+	var targetWR, targetRR float64
+	err := s.pool.QueryRow(r.Context(), "SELECT c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
+		Scan(&symbol, &timeframe, &start, &end, &targetWR, &targetRR)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, errors.New("api: no live workspace"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"symbol": symbol, "timeframe": timeframe, "session_start_utc": start,
+		"session_end_utc": end, "target_wr": targetWR, "target_rr": targetRR,
+	})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

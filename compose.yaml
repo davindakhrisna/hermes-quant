@@ -70,7 +70,6 @@ services:
       - ACCOUNT_EQUITY=${ACCOUNT_EQUITY:-10000}
       - ACCOUNT_MODE=${ACCOUNT_MODE:-hedging}
       - KILL_DD_PCT=${KILL_DD_PCT:-20}
-      - ALLOW_LIVE=${ALLOW_LIVE:-0}
     depends_on:
       postgres:
         condition: service_healthy
@@ -106,7 +105,6 @@ services:
     restart: unless-stopped
     environment:
       - CORE_URL=http://core:8080
-      - PAPER=${PAPER:-1}
     depends_on:
       core:
         condition: service_healthy

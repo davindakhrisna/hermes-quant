@@ -15,9 +15,9 @@ trade-off.
    workspace.
 2. **Workspace config is immutable.** Change means clone into a new workspace.
    Agents may create `draft`; only a human promotes to `live`.
-3. **Guardrails are not agent-writable.** Daily/weekly/kill drawdown and
-   risk-per-trade live in the account plane, written only by the dashboard.
-   The agent reads them; it never writes them.
+3. **Guardrails are not agent-writable.** Daily/weekly/kill drawdown,
+   risk-per-trade and the live-trading switch live in the account plane,
+   written only by the dashboard. The agent reads them; it never writes them.
 4. **No hardcoded instrument facts.** Symbol, contract size, tick value, tick
    size, swap, volume limits all come from `symbol_info()` /
    `account_info()` at runtime. Cent accounts (`USTEC.c`) must work without

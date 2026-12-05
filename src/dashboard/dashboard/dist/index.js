@@ -99,6 +99,18 @@
   function PnlPage() {
     var state = useJson("/api/plugins/pnl/state");
     var pnl = useJson("/api/plugins/pnl/summary");
+    var settings = useJson("/api/plugins/pnl/settings");
+    var refresh = React.useState(0);
+    var setRefresh = refresh[1];
+
+    function toggleLive() {
+      var allow = !(settings.data && settings.data.allow_live);
+      SDK.fetchJSON("/api/plugins/pnl/settings/live", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow: allow }),
+      }).then(function () { setRefresh(refresh[0] + 1); }).catch(function () {});
+    }
     var data = state.data;
     var summary = pnl.data;
 
@@ -114,6 +126,16 @@
 
     return shell([
       h(StatusBand, { key: "band", running: running, workspace: "workspace #" + data.live_workspace_id }),
+      h("button", {
+        key: "live",
+        type: "button",
+        onClick: toggleLive,
+        style: {
+          marginBottom: "16px", padding: "8px 14px", cursor: "pointer",
+          border: "1px solid " + tokens.border, borderRadius: "6px",
+          background: tokens.card, color: tokens.color, fontSize: "13px",
+        },
+      }, "Live trading: " + (settings.data && settings.data.allow_live ? "ON" : "OFF")),
       h("div", {
         key: "metrics",
         style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "12px" },

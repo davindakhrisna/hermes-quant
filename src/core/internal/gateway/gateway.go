@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"crypto/sha256"
-	"os"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -96,7 +95,6 @@ type IntentRequest struct {
 	Side        string  `json:"side"`
 	Volume      float64 `json:"volume"`
 	RiskPct     float64 `json:"risk_pct"`
-	DryRun      bool    `json:"dry_run"`
 }
 
 type IntentResult struct {
@@ -305,7 +303,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 
-	cfg, limits, equity, dayPnL, open, halted, err := g.loadContext(ctx, tx, req.WorkspaceID)
+	cfg, limits, equity, dayPnL, open, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID)
 	if err != nil {
 		return IntentResult{}, err
 	}
@@ -318,15 +316,16 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		}
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: "account:halted"}, nil
 	}
-	// Live trading needs an explicit operator opt-in. Dry runs are unaffected.
-	if !req.DryRun && os.Getenv("ALLOW_LIVE") != "1" {
+	// Execution is always real (demo or live account); the account-level switch
+	// decides whether an order is allowed to reach the broker at all.
+	if !allowLive {
 		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
 			return IntentResult{}, err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return IntentResult{}, err
 		}
-		return IntentResult{IntentID: intentID, State: "rejected", Reason: "live trading disabled (set ALLOW_LIVE=1)"}, nil
+		return IntentResult{IntentID: intentID, State: "rejected", Reason: "live trading disabled (enable it in the dashboard)"}, nil
 	}
 
 	session, err := buildSession(cfg, g.now())
@@ -351,23 +350,15 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: decision.Reason}, nil
 	}
 
-	// A dry run never reaches the broker: it records a synthetic receipt so the
-	// paper profile cannot place an order by accident.
-	var fill broker.Fill
-	if req.DryRun {
-		fill = broker.Fill{Ticket: fmt.Sprintf("DRY-%d", intentID), Price: 0}
-	} else {
-		var placeErr error
-		fill, placeErr = g.broker.Place(ctx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume})
-		if placeErr != nil {
-			if _, uerr := tx.Exec(ctx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
-				return IntentResult{}, uerr
-			}
-			if cerr := tx.Commit(ctx); cerr != nil {
-				return IntentResult{}, cerr
-			}
-			return IntentResult{IntentID: intentID, State: "unknown", Reason: placeErr.Error()}, nil
+	fill, placeErr := g.broker.Place(ctx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume})
+	if placeErr != nil {
+		if _, uerr := tx.Exec(ctx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
+			return IntentResult{}, uerr
 		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return IntentResult{}, cerr
+		}
+		return IntentResult{IntentID: intentID, State: "unknown", Reason: placeErr.Error()}, nil
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -375,12 +366,10 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		VALUES ($1, $2, $3, $4, 0, 0)`, intentID, fill.Ticket, fill.Price, req.Volume); err != nil {
 		return IntentResult{}, err
 	}
-	if !req.DryRun {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO positions (workspace_id, ticket, symbol, side, volume)
-			VALUES ($1, $2, $3, $4, $5)`, req.WorkspaceID, fill.Ticket, req.Symbol, req.Side, req.Volume); err != nil {
-			return IntentResult{}, err
-		}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO positions (workspace_id, ticket, symbol, side, volume)
+		VALUES ($1, $2, $3, $4, $5)`, req.WorkspaceID, fill.Ticket, req.Symbol, req.Side, req.Volume); err != nil {
+		return IntentResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
 		return IntentResult{}, err
@@ -428,12 +417,12 @@ func (g *Gateway) Pnl(ctx context.Context) (PnlView, error) {
 	return v, err
 }
 
-func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, bool, error) {
+func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, bool, bool, error) {
 	var cfg WorkspaceConfig
 	var limits risk.Limits
 	var equity, dayPnL float64
 	var open int
-	var halted bool
+	var halted, allowLive bool
 
 	if err := tx.QueryRow(ctx, `
 		SELECT instrument, broker_symbol, timeframe, session_start_utc, session_end_utc,
@@ -442,20 +431,20 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		&cfg.Instrument, &cfg.BrokerSymbol, &cfg.Timeframe, &cfg.SessionStartUTC,
 		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.StrategyFamily,
 	); err != nil {
-		return cfg, limits, 0, 0, 0, false, err
+		return cfg, limits, 0, 0, 0, false, false, err
 	}
 	if err := tx.QueryRow(ctx, `
-		SELECT max_risk_pct, daily_dd_pct, max_positions FROM account_guardrails WHERE account_id = 1`).
-		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions); err != nil {
-		return cfg, limits, 0, 0, 0, false, err
+		SELECT max_risk_pct, daily_dd_pct, max_positions, allow_live FROM account_guardrails WHERE account_id = 1`).
+		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &allowLive); err != nil {
+		return cfg, limits, 0, 0, 0, false, false, err
 	}
 	if err := tx.QueryRow(ctx, `SELECT equity, day_pnl, halted FROM accounts WHERE id = 1`).Scan(&equity, &dayPnL, &halted); err != nil {
-		return cfg, limits, 0, 0, 0, false, err
+		return cfg, limits, 0, 0, 0, false, false, err
 	}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions WHERE workspace_id = $1`, workspaceID).Scan(&open); err != nil {
-		return cfg, limits, 0, 0, 0, false, err
+		return cfg, limits, 0, 0, 0, false, false, err
 	}
-	return cfg, limits, equity, dayPnL, open, halted, nil
+	return cfg, limits, equity, dayPnL, open, halted, allowLive, nil
 }
 
 func buildSession(cfg WorkspaceConfig, now time.Time) (risk.Session, error) {

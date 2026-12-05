@@ -13,7 +13,6 @@ from engine import Bar
 from strategy import DonchianBreakout
 
 INTERVAL_SECONDS = float(os.environ.get("RUNNER_INTERVAL", "30"))
-PAPER = os.environ.get("PAPER", "1") == "1"
 
 
 def to_bars(rows: list[dict]) -> list[Bar]:
@@ -47,7 +46,8 @@ def main() -> int:
     while True:
         try:
             current = core_client.state()
-            snapshot = core_client.bars("USTECm", "M15", 300)
+            workspace = core_client.workspace()
+            snapshot = core_client.bars(workspace["symbol"], workspace["timeframe"], 300)
             if not snapshot:
                 time.sleep(INTERVAL_SECONDS)
                 continue
@@ -58,11 +58,10 @@ def main() -> int:
                 intent = {
                     "workspace_id": current["live_workspace_id"],
                     "idem_key": f"runner-{last_ts}-{side}",
-                    "symbol": "USTECm",
+                    "symbol": workspace["symbol"],
                     "side": side,
-                    "volume": 0.05,
+                    "volume": float(os.environ.get("RUNNER_VOLUME", "0.01")),
                     "risk_pct": 0.25,
-                    "dry_run": PAPER,
                 }
                 result = core_client.place(intent)
                 print(f"runner: {side} bar={last_ts} -> {result.get('state')}", flush=True)
