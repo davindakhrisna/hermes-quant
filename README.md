@@ -67,6 +67,21 @@ never taken from the caller: the control plane derives it from equity, the risk
 percentage and the stop distance, so the runner and the agent obey the same
 budget.
 
+## Strategies
+
+Three families are available to a workspace, chosen by `strategy_family`:
+
+| Family | Logic | Typical timeframe |
+|---|---|---|
+| `donchian-breakout` | close beyond the N-bar range, optional EMA trend filter | M15 |
+| `mean-reversion` | fade a close z standard deviations from its mean | M5 to H1 |
+| `scalp-momentum` | fast/slow EMA crossover with an ATR stop | M1, M5 |
+
+The runner polls every 30 seconds by default, 10 seconds on M5 and 5 seconds on
+M1, or as `params.poll_seconds` demands (capped at 60). A scalping workspace
+therefore reacts to each M1 close within a few seconds. The proposal generator
+adds the scalp grid only for M1 and M5 workspaces.
+
 ## Agent tools
 
 `scripts/agent.sh "use mt5_state and report the equity"` runs a one-shot query as

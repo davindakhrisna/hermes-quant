@@ -19,6 +19,7 @@ from strategy import make_strategy
 INTERVAL_SECONDS = float(os.environ.get("RUNNER_INTERVAL", "30"))
 RISK_PCT = 0.25
 TIMEFRAME_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
+POLL_BY_TIMEFRAME = {"M1": 5.0, "M5": 10.0}
 
 
 def to_bars(rows: list[dict]) -> list[Bar]:
@@ -33,6 +34,18 @@ def signal_for(rows: list[dict], strategy) -> int:
     if len(rows) < 50:
         return 0
     return strategy.signal(to_bars(rows))
+
+
+def poll_seconds(workspace: dict) -> float:
+    """How often to look for a new bar. Scalping needs a fast loop."""
+    params = workspace.get("params") or {}
+    try:
+        requested = float(params.get("poll_seconds", 0))
+    except (TypeError, ValueError):
+        requested = 0
+    if requested >= 1:
+        return min(requested, 60.0)
+    return POLL_BY_TIMEFRAME.get(workspace.get("timeframe", ""), INTERVAL_SECONDS)
 
 
 def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 1.5) -> bool:
@@ -70,6 +83,7 @@ def main() -> int:
     last_acted: int | None = None
     last_review = 0.0
     last_proposal = 0.0
+    interval = INTERVAL_SECONDS
     while True:
         try:
             if time.time() - last_proposal >= 21600:
@@ -90,15 +104,16 @@ def main() -> int:
                     print(f"runner: postmortem skipped ({exc})", flush=True)
             current = core_client.state()
             workspace = core_client.workspace()
+            interval = poll_seconds(workspace)
             snapshot = core_client.bars(workspace["symbol"], workspace["timeframe"], 300)
             if not snapshot:
-                time.sleep(INTERVAL_SECONDS)
+                time.sleep(interval)
                 continue
             strategy = make_strategy(workspace.get("params"), workspace.get("strategy_family") or "donchian-breakout")
             last_ts = int(snapshot[-1]["ts"])
             if not bars_fresh(last_ts, int(time.time()), workspace["timeframe"]):
                 print(f"runner: stale bars last={last_ts}, skipping", flush=True)
-                time.sleep(INTERVAL_SECONDS)
+                time.sleep(interval)
                 continue
             signal = signal_for(snapshot, strategy)
             if should_act(current, last_ts, last_acted, signal):

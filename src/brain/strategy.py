@@ -117,7 +117,82 @@ class MeanReversion:
         return 0
 
 
+class ScalpMomentum:
+    """Fast/slow EMA crossover with an ATR stop, built for M1 and M5."""
+
+    def __init__(self, fast: int = 5, slow: int = 15, atr_period: int = 14,
+                 stop_atr: float = 1.0, reward_ratio: float = 1.0,
+                 min_atr_ratio: float = 0.0) -> None:
+        if fast < 2 or slow <= fast:
+            raise ValueError("strategy: scalp needs 2 <= fast < slow")
+        if min_atr_ratio < 0:
+            raise ValueError("strategy: min_atr_ratio must be >= 0")
+        self.fast = fast
+        self.slow = slow
+        self.atr_period = atr_period
+        self.stop_atr = stop_atr
+        self.reward_ratio = reward_ratio
+        self.min_atr_ratio = min_atr_ratio
+
+    def _atr(self, bars: Sequence[Bar]) -> float:
+        window = bars[-self.atr_period - 1:]
+        if len(window) < 2:
+            return 0.0
+        ranges = []
+        for previous, current in zip(window, window[1:]):
+            ranges.append(max(current.high - current.low,
+                              abs(current.high - previous.close),
+                              abs(current.low - previous.close)))
+        return sum(ranges) / len(ranges) if ranges else 0.0
+
+    def stop_distance(self, bars: Sequence[Bar]) -> float:
+        return self._atr(bars) * self.stop_atr
+
+    def _ema(self, bars: Sequence[Bar], period: int) -> float:
+        if len(bars) < period + 1:
+            return 0.0
+        window = bars[-period - 1:]
+        weight = 2.0 / (period + 1)
+        value = window[0].close
+        for bar in window[1:]:
+            value = bar.close * weight + value * (1.0 - weight)
+        return value
+
+    def signal(self, bars: Sequence[Bar]) -> int:
+        if len(bars) < self.slow + 2:
+            return 0
+        if self.min_atr_ratio > 0 and bars[-1].close > 0:
+            if self._atr(bars) / bars[-1].close < self.min_atr_ratio:
+                return 0
+        fast_now = self._ema(bars, self.fast)
+        slow_now = self._ema(bars, self.slow)
+        fast_prev = self._ema(bars[:-1], self.fast)
+        slow_prev = self._ema(bars[:-1], self.slow)
+        if fast_prev <= slow_prev and fast_now > slow_now:
+            return 1
+        if fast_prev >= slow_prev and fast_now < slow_now:
+            return -1
+        return 0
+
+
 def make_strategy(params: dict | None, family: str = "donchian-breakout"):
+    """Build the strategy family from immutable workspace parameters."""
+    params = params or {}
+    if family == "mean-reversion":
+        return MeanReversion(
+            period=int(params.get("period", 20)),
+            z_entry=float(params.get("z_entry", 2.0)),
+            stop_atr=float(params.get("stop_atr", 1.5)),
+            reward_ratio=float(params.get("reward_ratio", 1.0)),
+        )
+    if family == "scalp-momentum":
+        return ScalpMomentum(
+            fast=int(params.get("fast", 5)),
+            slow=int(params.get("slow", 15)),
+            stop_atr=float(params.get("stop_atr", 1.0)),
+            reward_ratio=float(params.get("reward_ratio", 1.0)),
+            min_atr_ratio=float(params.get("min_atr_ratio", 0.0)),
+        )
     """Build the strategy family from immutable workspace parameters."""
     params = params or {}
     if family == "mean-reversion":

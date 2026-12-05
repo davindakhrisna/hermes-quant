@@ -20,6 +20,8 @@ STOPS = (1.0, 1.5, 2.0)
 REWARDS = (1.5, 2.0, 2.5)
 REWARDS_MR = (1.0, 1.5, 2.0)
 EMA_PERIODS = (0, 100, 200)
+SCALP_FAST = (5, 8)
+SCALP_SLOW = (15, 21)
 SPLIT = 0.7
 MIN_BARS = 400
 MIN_TEST_TRADES = 5
@@ -113,6 +115,14 @@ def generate(client, limit: int = 3) -> int:
                  {"period": period, "z_entry": z, "stop_atr": st, "reward_ratio": rw})
         for period, z, st, rw in itertools.product(PERIODS, Z_ENTRIES, STOPS, REWARDS_MR)
     ]
+    if workspace["timeframe"] in ("M1", "M5"):
+        results += [
+            evaluate(bars, spread, "scalp-momentum",
+                     {"fast": fast, "slow": slow, "stop_atr": stop_atr, "reward_ratio": rw})
+            for fast, slow, stop_atr, rw in itertools.product(
+                SCALP_FAST, SCALP_SLOW, (1.0, 1.5), (1.0, 1.5))
+            if fast < slow
+        ]
     chosen = select(results, limit)
     created = 0
     for item in chosen:
