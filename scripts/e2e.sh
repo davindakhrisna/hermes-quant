@@ -55,6 +55,15 @@ pass 'database reset'
 req POST /api/settings/live '{"allow":true}' >/dev/null
 pass 'live trading enabled from the dashboard endpoint'
 
+# A news halt and a manual halt are separate owners: the news service must not
+# be able to clear a manual kill switch.
+req POST /api/halt '{"reason":"manual test","source":"api"}' >/dev/null
+[[ "$(status_of POST /api/resume '{"source":"news"}')" == "409" ]] || fail 'news resume cleared a manual halt'
+pass 'news cannot clear a manual halt'
+req POST /api/resume '{}' >/dev/null
+[[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "false" ]] || fail 'manual resume did not clear the halt'
+pass 'manual resume clears the halt'
+
 cfg_a='{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}'
 body_a=$(printf '{"name":"A","created_by":"operator","config":%s}' "$cfg_a")
 resp=$(req POST /api/workspaces "$body_a")

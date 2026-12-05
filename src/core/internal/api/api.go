@@ -182,6 +182,7 @@ func (s *Server) trades(w http.ResponseWriter, r *http.Request) {
 func (s *Server) halt(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Reason string `json:"reason"`
+		Source string `json:"source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -190,7 +191,10 @@ func (s *Server) halt(w http.ResponseWriter, r *http.Request) {
 	if body.Reason == "" {
 		body.Reason = "manual halt"
 	}
-	if err := account.HaltNow(r.Context(), s.pool, body.Reason, "api"); err != nil {
+	if body.Source == "" {
+		body.Source = "api"
+	}
+	if err := account.HaltNow(r.Context(), s.pool, body.Reason, body.Source); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
@@ -204,8 +208,18 @@ func (s *Server) halt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
-	if err := account.ResumeNow(r.Context(), s.pool); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
+	var body struct {
+		Source string `json:"source"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if err := account.ResumeNow(r.Context(), s.pool, body.Source); err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, account.ErrNotOwner) {
+			status = http.StatusConflict
+		}
+		writeErr(w, status, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})

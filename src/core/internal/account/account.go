@@ -4,9 +4,11 @@ package account
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hermes-quant/core/internal/market"
@@ -95,11 +97,34 @@ func HaltNow(ctx context.Context, pool *pgxpool.Pool, reason, source string) err
 }
 
 // ResumeNow clears the halt. Positions are not touched.
-func ResumeNow(ctx context.Context, pool *pgxpool.Pool) error {
+// ErrNotOwner means a subsystem tried to clear a halt it did not create.
+var ErrNotOwner = errors.New("account: halt was not created by this source")
+
+// ResumeNow clears the halt. An empty source clears everything (a human
+// action); a named source may only clear its own latest halt, so the news
+// service can never release a manual kill switch.
+func ResumeNow(ctx context.Context, pool *pgxpool.Pool, source string) error {
+	if source != "" {
+		var latest string
+		err := pool.QueryRow(ctx, "SELECT source FROM halts WHERE cleared_at IS NULL ORDER BY id DESC LIMIT 1").Scan(&latest)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if latest != source {
+			return ErrNotOwner
+		}
+	}
 	if _, err := pool.Exec(ctx, "UPDATE accounts SET halted = false WHERE id = 1"); err != nil {
 		return err
 	}
-	_, err := pool.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL")
+	if source == "" {
+		_, err := pool.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL")
+		return err
+	}
+	_, err := pool.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL AND source = $1", source)
 	return err
 }
 

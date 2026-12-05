@@ -38,9 +38,9 @@ def place(intent: dict) -> dict:
     return _request("POST", "/api/intents", intent)
 
 
-def halt(reason: str) -> dict:
-    return _request("POST", "/api/halt", {"reason": reason})
+def halt(reason: str, source: str = "news") -> dict:
+    return _request("POST", "/api/halt", {"reason": reason, "source": source})
 
 
-def resume() -> dict:
-    return _request("POST", "/api/resume", {})
+def resume(source: str = "news") -> dict:
+    return _request("POST", "/api/resume", {"source": source})
