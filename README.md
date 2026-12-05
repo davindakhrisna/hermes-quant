@@ -49,9 +49,10 @@ Dashboard: <http://127.0.0.1:9119>. It uses the same `CUSTOM_USER` / `PASSWORD`
 as the desktop; there is no separate dashboard credential. The PnL tab is the
 plugin in `src/dashboard` mounted at `/opt/data/plugins/pnl`.
 
-Restart order matters: stop `hermes-dashboard`, restart `hermes`, then start
-`hermes-dashboard`. Both processes claim the same Hermes runtime profile, and
-starting the dashboard first leaves the gateway in a restart loop.
+The dashboard is supervised inside the same container as the gateway
+(`HERMES_DASHBOARD=1`). Run exactly one Hermes container per `/opt/data`
+volume: a second container on the same home fights over the runtime profile
+lock, and the chat sidecar then reconnects forever.
 
 ## Live trading switch
 

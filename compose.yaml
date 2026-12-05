@@ -153,38 +153,25 @@ services:
     environment:
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}
+      # The image supervises the dashboard next to the gateway in this one
+      # container. Two containers on the same /opt/data fight over the runtime
+      # profile lock and the chat sidecar never stays connected.
+      - HERMES_DASHBOARD=1
+      - HERMES_DASHBOARD_HOST=0.0.0.0
+      - HERMES_DASHBOARD_PORT=9119
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${CUSTOM_USER:?Set CUSTOM_USER in .env}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${PASSWORD:?Set PASSWORD in .env}
     volumes:
       - ./data/hermes:/opt/data
       - ./src/dashboard:/opt/data/plugins/pnl:ro
       - ./src/tools-plugin:/opt/data/plugins/mt5-tools:ro
-    command: ["gateway", "run"]
-
-  hermes-dashboard:
-    profiles: ["hermes"]
-    image: ${HERMES_IMAGE:-ghcr.io/nousresearch/hermes-agent:latest}
-    restart: unless-stopped
-    logging: *logs
-    environment:
-      - HERMES_UID=${UID:-1000}
-      - HERMES_GID=${GID:-1000}
-      - HERMES_DASHBOARD=1
-      - HERMES_DASHBOARD_HOST=0.0.0.0
-      - HERMES_DASHBOARD_PORT=9119
-      # Reuse the desktop credentials: one login for the whole local stack.
-      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${CUSTOM_USER:?Set CUSTOM_USER in .env}
-      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${PASSWORD:?Set PASSWORD in .env}
-    # The s6 service supervises the dashboard; the main program only keeps the
-    # container alive. Running `hermes dashboard` here too would fight for 9119.
-    command: ["sleep", "infinity"]
-    volumes:
-      - ./data/hermes:/opt/data
-      - ./src/dashboard:/opt/data/plugins/pnl:ro
-    depends_on:
-      core:
-        condition: service_healthy
     ports:
       - "127.0.0.1:9119:9119"
       - "[::1]:9119:9119"
+    depends_on:
+      core:
+        condition: service_healthy
+    command: ["gateway", "run"]
 
 volumes:
   pgdata:

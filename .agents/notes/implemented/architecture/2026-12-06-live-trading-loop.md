@@ -79,5 +79,6 @@ Observed on 2026-12-06 against the demo account:
 
 - Gate progress needs weeks of market time; nothing can compress 200 trades.
 - Promotion and real-money decisions remain human.
-- Dashboard and gateway share a Hermes runtime profile, so they must be restarted
-  in order (stop dashboard, restart gateway, start dashboard).
+- The dashboard runs inside the gateway container (`HERMES_DASHBOARD=1`); two
+  containers on one `/opt/data` fight over the runtime profile lock and break the
+  chat sidecar.

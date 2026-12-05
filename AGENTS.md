@@ -54,7 +54,7 @@ trade-off.
 ## Layout
 
 ```
-compose.yaml          one stack: postgres, mt5, bridge, core, brain, runner, news, hermes, hermes-dashboard
+compose.yaml          one stack: postgres, mt5, bridge, core, brain, runner, news, hermes
 src/engine/           MT5/Wine bootstrap (start.sh, healthcheck.sh)
 src/bridge/           MT5 HTTP bridge; the only RPyC client
 src/core/             Go: gateway, risk, store, recorder, account sync, API

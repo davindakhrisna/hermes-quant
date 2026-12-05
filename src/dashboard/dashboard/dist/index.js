@@ -1,9 +1,8 @@
 /* PnL dashboard plugin.
  *
- * Theme contract: text uses the dashboard's semantic token classes
- * (text-text-primary / text-text-secondary), structure uses SDK components and
- * layout-only inline styles. There is no palette here, so switching the Hermes
- * theme repaints this tab untouched.
+ * Design contract: this tab uses the dashboard's own tokens and layout
+ * language. No cards, borders, radii or palette of its own; text colours come
+ * from the semantic classes text-text-primary / text-text-secondary.
  */
 (function () {
   "use strict";
@@ -15,14 +14,8 @@
 
   var React = SDK.React;
   var h = React.createElement;
-  var C = SDK.components || {};
 
-  var poll = { ms: 5000 };
-
-  var frame = {
-    border: "1px solid var(--border, currentColor)",
-    borderRadius: "8px",
-  };
+  var POLL_MS = 5000;
 
   function useJson(path) {
     var state = React.useState({ data: null, error: null });
@@ -37,7 +30,7 @@
           .catch(function (err) { if (alive) setValue({ data: null, error: String(err) }); });
       }
       tick();
-      var handle = setInterval(tick, poll.ms);
+      var handle = setInterval(tick, POLL_MS);
       return function () { alive = false; clearInterval(handle); };
     }, [path]);
 
@@ -45,60 +38,63 @@
   }
 
   function shell(children) {
-    return h("div", { className: "text-text-primary", style: { padding: "16px" } }, children);
+    return h("div", {
+      className: "text-text-primary",
+      style: { padding: "20px 24px", display: "flex", flexDirection: "column", gap: "20px" },
+    }, children);
   }
 
-  function StatusBand(props) {
-    return h(
-      "div",
-      {
-        style: {
-          display: "flex", alignItems: "center", gap: "12px",
-          padding: "14px 16px", marginBottom: "16px",
-          border: frame.border, borderRadius: frame.borderRadius,
-        },
+  function actionButton(label, onClick, key) {
+    return h("button", {
+      key: key,
+      type: "button",
+      onClick: onClick,
+      className: "text-text-secondary",
+      style: {
+        background: "transparent", border: "none", padding: "2px 0", cursor: "pointer",
+        fontSize: "12px", letterSpacing: "0.08em", textTransform: "uppercase",
       },
-      h("span", {
-        "aria-hidden": "true",
-        style: {
-          width: "10px", height: "10px", borderRadius: "50%",
-          background: props.running ? "var(--primary, currentColor)" : "var(--destructive, currentColor)",
-        },
-      }),
-      h("span", { style: { fontWeight: 600 } }, props.running ? "Live workspace" : "No live workspace"),
-      h("span", { className: "text-text-secondary" },
-        props.running ? props.workspace : "create and activate a workspace to start"),
-    );
+    }, label);
   }
 
-  // React calls a component with one props object; positional parameters here
-  // used to render the props object as a child (React error #31).
   function Metric(props) {
-    var value = props.value;
-    var hint = props.hint;
-    return h(C.Card || "div", null,
-      h(C.CardHeader || "div", null,
-        h(C.CardTitle || "div", { className: "text-text-secondary", style: { fontSize: "13px" } },
-          String(props.label))),
-      h(C.CardContent || "div", null,
-        h("div", { className: "text-text-primary", style: { fontSize: "24px", fontWeight: 600, fontVariantNumeric: "tabular-nums" } },
-          String(value)),
-        hint ? h("div", { className: "text-text-secondary", style: { fontSize: "12px" } }, String(hint)) : null));
+    return h("div", {
+      style: { flex: "1 1 160px", minWidth: "150px", display: "flex", flexDirection: "column", gap: "6px" },
+    },
+      h("div", {
+        className: "text-text-secondary",
+        style: { fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase" },
+      }, String(props.label)),
+      h("div", {
+        className: "text-text-primary",
+        style: { fontSize: "30px", fontWeight: 500, lineHeight: 1, fontVariantNumeric: "tabular-nums" },
+      }, String(props.value)),
+      props.hint ? h("div", { className: "text-text-secondary", style: { fontSize: "12px" } }, String(props.hint)) : null);
+  }
+
+  function SectionTitle(props) {
+    return h("div", {
+      className: "text-text-secondary",
+      style: { fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: "10px" },
+    }, String(props.children));
   }
 
   function Field(props) {
     return h("label", {
       className: "text-text-secondary",
-      style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" },
-    }, String(props.label), h("input", {
-      className: "text-text-primary",
-      value: props.value,
-      onChange: function (event) { props.onChange(event.target.value); },
-      style: {
-        padding: "6px 8px", border: frame.border, borderRadius: "6px",
-        background: "transparent", fontSize: "13px",
-      },
-    }));
+      style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "11px",
+               letterSpacing: "0.08em", textTransform: "uppercase" },
+    }, String(props.label),
+      h("input", {
+        value: props.value,
+        onChange: function (event) { props.onChange(event.target.value); },
+        className: "text-text-primary",
+        style: {
+          background: "transparent", border: "none",
+          borderBottom: "1px solid var(--border, currentColor)",
+          padding: "4px 0", fontSize: "14px",
+        },
+      }));
   }
 
   function barAge(iso) {
@@ -115,7 +111,6 @@
 
   function PnlPage() {
     var state = useJson("/api/plugins/pnl/state");
-    var pnl = useJson("/api/plugins/pnl/summary");
     var settings = useJson("/api/plugins/pnl/settings");
     var gate = useJson("/api/plugins/pnl/gate");
     var trades = useJson("/api/plugins/pnl/trades");
@@ -123,15 +118,6 @@
     var workspaces = useJson("/api/plugins/pnl/workspace-list");
     var metrics = useJson("/api/plugins/pnl/metrics");
 
-    function activate(id) {
-      SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
-        .then(function () { setBump(bump[0] + 1); }).catch(function () {});
-    }
-
-    function decide(id, action) {
-      SDK.fetchJSON("/api/plugins/pnl/proposals/" + id + "/" + action, { method: "POST" })
-        .then(function () { setBump(bump[0] + 1); }).catch(function () {});
-    }
     var bump = React.useState(0);
     var setBump = bump[1];
     var draft = React.useState(emptyDraft);
@@ -140,6 +126,8 @@
     var setShowDraft = showDraft[1];
     var notice = React.useState("");
     var setNotice = notice[1];
+
+    function reload() { setBump(bump[0] + 1); }
 
     function edit(field) {
       return function (value) {
@@ -162,8 +150,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: f.name || f.broker_symbol + " draft", created_by: "dashboard", config: config }),
       }).then(function (created) {
-        setNotice("draft #" + created.id + " created; activate it when ready");
-        setBump(bump[0] + 1);
+        setNotice("draft #" + created.id + " created");
+        reload();
       }).catch(function (err) { setNotice("failed: " + err); });
     }
 
@@ -173,15 +161,22 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allow: allow }),
-      }).then(function () { setBump(bump[0] + 1); }).catch(function () {});
+      }).then(reload).catch(function () {});
+    }
+
+    function decide(id, action) {
+      SDK.fetchJSON("/api/plugins/pnl/proposals/" + id + "/" + action, { method: "POST" })
+        .then(reload).catch(function () {});
+    }
+
+    function activate(id) {
+      SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
+        .then(reload).catch(function () {});
     }
 
     var data = state.data;
-    var summary = pnl.data;
-
     if (state.error) {
-      return shell(h("div", { style: { color: "var(--destructive, currentColor)" } },
-        "control plane unreachable: " + state.error));
+      return shell(h("div", { className: "text-text-secondary" }, "control plane unreachable: " + state.error));
     }
     if (!data) {
       return shell(h("div", { className: "text-text-secondary" }, "loading"));
@@ -190,21 +185,34 @@
     var running = data.live_workspace_id > 0;
     var progress = data.gate_target ? Math.round((data.trades / data.gate_target) * 100) : 0;
 
-    return shell([
-      h(StatusBand, { key: "band", running: running, workspace: "workspace #" + data.live_workspace_id }),
-      h("button", {
-        key: "new-draft",
-        type: "button",
-        onClick: function () { setShowDraft(!showDraft[0]); },
-        className: "text-text-secondary",
-        style: { marginBottom: "16px", marginRight: "8px", padding: "8px 14px", cursor: "pointer",
-                 border: frame.border, borderRadius: "6px", background: "transparent", fontSize: "13px" },
-      }, showDraft[0] ? "Close new workspace" : "New workspace"),
+    var blocks = [
+      h("div", {
+        key: "status",
+        style: { display: "flex", alignItems: "baseline", gap: "12px" },
+      },
+        h("span", {
+          "aria-hidden": "true",
+          style: {
+            width: "8px", height: "8px", borderRadius: "50%",
+            background: running ? "var(--primary, currentColor)" : "var(--destructive, currentColor)",
+          },
+        }),
+        h("span", { className: "text-text-primary", style: { fontWeight: 500 } },
+          running ? "Live workspace #" + data.live_workspace_id : "No live workspace"),
+        h("span", { className: "text-text-secondary", style: { fontSize: "12px" } },
+          data.halted ? "halted" : "trading enabled")),
+
+      h("div", { key: "actions", style: { display: "flex", gap: "20px", flexWrap: "wrap" } },
+        actionButton(showDraft[0] ? "Close new workspace" : "New workspace",
+          function () { setShowDraft(!showDraft[0]); }, "new"),
+        actionButton("Live trading: " + (settings.data && settings.data.allow_live ? "on" : "off"),
+          toggleLive, "live")),
+
+      notice[0] ? h("div", { key: "notice", className: "text-text-secondary", style: { fontSize: "12px" } }, notice[0]) : null,
+
       showDraft[0] ? h("div", {
-        key: "draft-form",
-        style: { marginBottom: "16px", padding: "12px 16px", border: frame.border,
-                 borderRadius: frame.borderRadius, display: "grid",
-                 gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "10px" },
+        key: "draft",
+        style: { display: "flex", flexWrap: "wrap", gap: "16px", alignItems: "flex-end" },
       }, [
         h(Field, { key: "name", label: "Name", value: draft[0].name, onChange: edit("name") }),
         h(Field, { key: "inst", label: "Instrument", value: draft[0].instrument, onChange: edit("instrument") }),
@@ -214,116 +222,82 @@
         h(Field, { key: "end", label: "Session end UTC", value: draft[0].end, onChange: edit("end") }),
         h(Field, { key: "wr", label: "Target win rate %", value: draft[0].wr, onChange: edit("wr") }),
         h(Field, { key: "rr", label: "Target R:R", value: draft[0].rr, onChange: edit("rr") }),
-        h("button", {
-          key: "create", type: "button", onClick: submitDraft,
-          className: "text-text-primary",
-          style: { alignSelf: "end", padding: "8px 14px", cursor: "pointer", border: frame.border,
-                   borderRadius: "6px", background: "transparent", fontSize: "13px" },
-        }, "Create draft"),
+        actionButton("Create draft", submitDraft, "create"),
       ]) : null,
-      notice[0] ? h("div", { key: "notice", className: "text-text-secondary", style: { marginBottom: "12px" } }, notice[0]) : null,
-      h("button", {
-        key: "live",
-        type: "button",
-        onClick: toggleLive,
-        className: "text-text-primary",
-        style: {
-          marginBottom: "16px", padding: "8px 14px", cursor: "pointer",
-          border: frame.border, borderRadius: "6px", background: "transparent",
-          fontSize: "13px",
-        },
-      }, "Live trading: " + (settings.data && settings.data.allow_live ? "ON" : "OFF")),
-      h("div", {
-        key: "metrics",
-        style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "12px" },
-      }, [
-        h(Metric, { key: "eq", label: "Equity", value: data.equity.toFixed(2) }),
-        h(Metric, { key: "pnl", label: "Day PnL", value: data.day_pnl.toFixed(2),
+
+      h("div", { key: "metrics-row", style: { display: "flex", flexWrap: "wrap", gap: "32px" } }, [
+        h(Metric, { key: "equity", label: "Equity", value: data.equity.toFixed(2) }),
+        h(Metric, { key: "day", label: "Day PnL", value: data.day_pnl.toFixed(2),
           hint: data.day_pnl < 0 ? "loss" : "gain" }),
-        h(Metric, { key: "pos", label: "Open positions", value: String(data.open_positions) }),
-        h(Metric, { key: "trades", label: "Gate progress",
-          value: data.trades + "/" + data.gate_target, hint: progress + "% of the sample window" }),
+        h(Metric, { key: "open", label: "Open positions", value: String(data.open_positions) }),
+        h(Metric, { key: "gate", label: "Gate progress", value: data.trades + "/" + data.gate_target,
+          hint: progress + "% of the sample window" }),
       ]),
+
       metrics.data ? h("div", {
-        key: "metrics",
+        key: "meta",
         className: "text-text-secondary",
-        style: { marginTop: "12px", fontSize: "12px" },
+        style: { fontSize: "12px" },
       }, "trades 24h " + metrics.data.trades_24h +
          " · last bar " + barAge(metrics.data.last_bar_at) +
          " · migrations " + metrics.data.migrations_applied +
          " · postmortems " + metrics.data.postmortems) : null,
-      gate.data ? h("div", {
-        key: "gate",
-        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
-                 borderRadius: frame.borderRadius, fontSize: "13px" },
-      }, [
-        h("div", { key: "verdict", className: "text-text-primary", style: { fontWeight: 600 } },
-          "Gate: " + (gate.data.pass ? "PASS" : "collecting") +
-          " (" + gate.data.progress + "/" + gate.data.target + ")"),
-        h("div", { key: "metrics", className: "text-text-secondary" },
+
+      gate.data ? h("div", { key: "gate-block" }, [
+        h(SectionTitle, { key: "title" }, "Gate"),
+        h("div", { key: "verdict", className: "text-text-primary", style: { fontSize: "14px", marginBottom: "4px" } },
+          (gate.data.pass ? "PASS" : "collecting") + " · " + gate.data.progress + "/" + gate.data.target),
+        h("div", { key: "metrics", className: "text-text-secondary", style: { fontSize: "12px" } },
           "expectancy " + gate.data.metrics.expectancy_r.toFixed(3) + "R · PF " +
           (isFinite(gate.data.metrics.profit_factor) ? gate.data.metrics.profit_factor.toFixed(2) : "inf") +
           " · max DD " + gate.data.metrics.max_drawdown_r.toFixed(1) + "R · last50 " +
           gate.data.metrics.last50_expectancy_r.toFixed(3) + "R"),
       ]) : null,
-      workspaces.data && workspaces.data.workspaces.length > 1 ? h("div", {
-        key: "workspaces",
-        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
-                 borderRadius: frame.borderRadius, fontSize: "13px" },
-      }, [
-        h("div", { key: "title", className: "text-text-primary", style: { fontWeight: 600, marginBottom: "8px" } },
-          "Workspaces"),
-      ].concat(workspaces.data.workspaces.map(function (w) {
-        return h("div", { key: w.id, style: { display: "flex", alignItems: "center", gap: "10px", padding: "3px 0" } }, [
-          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1 } },
-            "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · " + w.status),
-          w.status === "live" ? h("span", { key: "live", className: "text-text-primary" }, "live")
-            : h("button", { key: "activate", type: "button", className: "text-text-primary",
-              onClick: function () { activate(w.id); },
-              style: { padding: "4px 10px", cursor: "pointer", border: frame.border, borderRadius: "6px", background: "transparent" } }, "Activate"),
-        ]);
-      }))) : null,
-      proposals.data && proposals.data.proposals.length ? h("div", {
-        key: "proposals",
-        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
-                 borderRadius: frame.borderRadius, fontSize: "13px" },
-      }, [
-        h("div", { key: "title", className: "text-text-primary", style: { fontWeight: 600, marginBottom: "8px" } },
-          "Quarantined proposals"),
+
+      proposals.data && proposals.data.proposals.length ? h("div", { key: "proposals" }, [
+        h(SectionTitle, { key: "title" }, "Quarantined proposals"),
       ].concat(proposals.data.proposals.map(function (p) {
         var params = (p.config && p.config.params) || {};
         var oos = (p.metrics && p.metrics.out_of_sample) || {};
-        return h("div", { key: p.id, style: { display: "flex", alignItems: "center", gap: "10px", padding: "4px 0" } }, [
-          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1 } },
-            "lookback " + params.lookback + " · ATR " + params.stop_atr + " · RR " + params.reward_ratio +
+        return h("div", {
+          key: "p" + p.id,
+          style: { display: "flex", alignItems: "baseline", gap: "16px", padding: "4px 0" },
+        }, [
+          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1, fontSize: "12px" } },
+            "#" + p.id + " · " + (p.config.strategy_family || "") +
+            " · lookback " + (params.lookback || params.period || "-") +
             " · OOS " + Number(oos.expectancy_r || 0).toFixed(3) + "R"),
-          h("button", { key: "promote", type: "button", className: "text-text-primary",
-            onClick: function () { decide(p.id, "promote"); },
-            style: { padding: "4px 10px", cursor: "pointer", border: frame.border, borderRadius: "6px", background: "transparent" } }, "Promote"),
-          h("button", { key: "reject", type: "button", className: "text-text-secondary",
-            onClick: function () { decide(p.id, "reject"); },
-            style: { padding: "4px 10px", cursor: "pointer", border: frame.border, borderRadius: "6px", background: "transparent" } }, "Reject"),
+          actionButton("Promote", function () { decide(p.id, "promote"); }, "promote" + p.id),
+          actionButton("Reject", function () { decide(p.id, "reject"); }, "reject" + p.id),
         ]);
       }))) : null,
-      trades.data && trades.data.trades.length ? h("div", {
-        key: "trades",
-        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
-                 borderRadius: frame.borderRadius, fontSize: "13px" },
-      }, [
-        h("div", { key: "title", className: "text-text-primary", style: { fontWeight: 600, marginBottom: "8px" } },
-          "Recent trades"),
-      ].concat(trades.data.trades.slice(0, 5).map(function (t) {
-        return h("div", { key: t.ticket, className: "text-text-secondary", style: { padding: "2px 0" } },
-          t.side + " " + t.symbol + " · " + Number(t.r_multiple).toFixed(2) + "R · " + t.exit_reason);
+
+      workspaces.data && workspaces.data.workspaces.length > 1 ? h("div", { key: "workspaces" }, [
+        h(SectionTitle, { key: "title" }, "Workspaces"),
+      ].concat(workspaces.data.workspaces.map(function (w) {
+        return h("div", {
+          key: "w" + w.id,
+          style: { display: "flex", alignItems: "baseline", gap: "16px", padding: "4px 0" },
+        }, [
+          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1, fontSize: "12px" } },
+            "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · " + w.status),
+          w.status === "live" ? h("span", { key: "live", className: "text-text-primary", style: { fontSize: "12px" } }, "live")
+            : actionButton("Activate", function () { activate(w.id); }, "act" + w.id),
+        ]);
       }))) : null,
-      summary ? h("div", {
-        key: "costs",
-        className: "text-text-secondary",
-        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
-                 borderRadius: frame.borderRadius, fontSize: "13px" },
-      }, "Fills " + summary.trades + " · volume " + summary.volume +
-         " · commission " + summary.commission + " · swap " + summary.swap) : null,
-    ]);
+
+      trades.data && trades.data.trades.length ? h("div", { key: "trades" }, [
+        h(SectionTitle, { key: "title" }, "Recent trades"),
+      ].concat(trades.data.trades.slice(0, 5).map(function (t) {
+        return h("div", {
+          key: "t" + t.ticket,
+          className: "text-text-secondary",
+          style: { padding: "3px 0", fontSize: "12px" },
+        }, t.side + " " + t.symbol + " · " + Number(t.r_multiple).toFixed(2) + "R · " + t.exit_reason);
+      }))) : null,
+    ];
+
+    return shell(blocks);
   }
 
   function HeaderPeek() {
