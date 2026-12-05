@@ -18,6 +18,7 @@ from strategy import make_strategy
 
 INTERVAL_SECONDS = float(os.environ.get("RUNNER_INTERVAL", "30"))
 RISK_PCT = 0.25
+TIMEFRAME_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
 
 
 def to_bars(rows: list[dict]) -> list[Bar]:
@@ -32,6 +33,12 @@ def signal_for(rows: list[dict], strategy) -> int:
     if len(rows) < 50:
         return 0
     return strategy.signal(to_bars(rows))
+
+
+def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 1.5) -> bool:
+    """A dead feed must never look like a tradable bar."""
+    span = TIMEFRAME_SECONDS.get(timeframe, 900)
+    return now_ts - last_ts <= span * grace + 60
 
 
 def position_size(equity: float, risk_pct: float, stop_distance: float,
@@ -89,6 +96,10 @@ def main() -> int:
                 continue
             strategy = make_strategy(workspace.get("params"), workspace.get("strategy_family") or "donchian-breakout")
             last_ts = int(snapshot[-1]["ts"])
+            if not bars_fresh(last_ts, int(time.time()), workspace["timeframe"]):
+                print(f"runner: stale bars last={last_ts}, skipping", flush=True)
+                time.sleep(INTERVAL_SECONDS)
+                continue
             signal = signal_for(snapshot, strategy)
             if should_act(current, last_ts, last_acted, signal):
                 symbol = core_client.symbol(workspace["symbol"])

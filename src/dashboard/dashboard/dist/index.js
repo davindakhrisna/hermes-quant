@@ -113,6 +113,12 @@
     var gate = useJson("/api/plugins/pnl/gate");
     var trades = useJson("/api/plugins/pnl/trades");
     var proposals = useJson("/api/plugins/pnl/proposals");
+    var workspaces = useJson("/api/plugins/pnl/workspace-list");
+
+    function activate(id) {
+      SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
+        .then(function () { setBump(bump[0] + 1); }).catch(function () {});
+    }
 
     function decide(id, action) {
       SDK.fetchJSON("/api/plugins/pnl/proposals/" + id + "/" + action, { method: "POST" })
@@ -244,6 +250,23 @@
           " · max DD " + gate.data.metrics.max_drawdown_r.toFixed(1) + "R · last50 " +
           gate.data.metrics.last50_expectancy_r.toFixed(3) + "R"),
       ]) : null,
+      workspaces.data && workspaces.data.workspaces.length > 1 ? h("div", {
+        key: "workspaces",
+        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
+                 borderRadius: frame.borderRadius, fontSize: "13px" },
+      }, [
+        h("div", { key: "title", className: "text-text-primary", style: { fontWeight: 600, marginBottom: "8px" } },
+          "Workspaces"),
+      ].concat(workspaces.data.workspaces.map(function (w) {
+        return h("div", { key: w.id, style: { display: "flex", alignItems: "center", gap: "10px", padding: "3px 0" } }, [
+          h("span", { key: "text", className: "text-text-secondary", style: { flex: 1 } },
+            "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · " + w.status),
+          w.status === "live" ? h("span", { key: "live", className: "text-text-primary" }, "live")
+            : h("button", { key: "activate", type: "button", className: "text-text-primary",
+              onClick: function () { activate(w.id); },
+              style: { padding: "4px 10px", cursor: "pointer", border: frame.border, borderRadius: "6px", background: "transparent" } }, "Activate"),
+        ]);
+      }))) : null,
       proposals.data && proposals.data.proposals.length ? h("div", {
         key: "proposals",
         style: { marginTop: "16px", padding: "12px 16px", border: frame.border,

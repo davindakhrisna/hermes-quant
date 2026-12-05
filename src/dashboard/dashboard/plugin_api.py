@@ -40,6 +40,16 @@ def summary() -> dict:
     return _get("/api/pnl")
 
 
+@router.get("/workspace-list")
+def workspace_list() -> dict:
+    return _get("/api/workspaces")
+
+
+@router.post("/workspaces/{workspace_id}/activate")
+def activate_workspace(workspace_id: int) -> dict:
+    return _post(f"/api/workspaces/{workspace_id}/activate", {})
+
+
 @router.post("/workspaces")
 def create_workspace(payload: dict) -> dict:
     return _post("/api/workspaces", payload)
