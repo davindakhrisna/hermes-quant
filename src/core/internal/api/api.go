@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hermes-quant/core/internal/account"
+	"hermes-quant/core/internal/gate"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/recon"
@@ -30,6 +31,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) h
 	mux.HandleFunc("GET /api/pnl", s.pnl)
 	mux.HandleFunc("GET /api/bars", s.bars)
 	mux.HandleFunc("GET /api/trades", s.trades)
+	mux.HandleFunc("GET /api/gate", s.gateVerdict)
 	mux.HandleFunc("GET /api/settings", s.settings)
 	mux.HandleFunc("POST /api/settings/live", s.setLive)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
@@ -378,6 +380,29 @@ func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT t.r_multiple FROM trades t
+		JOIN workspaces w ON w.id = t.workspace_id
+		WHERE w.status = 'live'
+		ORDER BY t.closed_at`)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	rs := make([]float64, 0, 256)
+	for rows.Next() {
+		var rMultiple float64
+		if err := rows.Scan(&rMultiple); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		rs = append(rs, rMultiple)
+	}
+	writeJSON(w, http.StatusOK, gate.Evaluate(rs))
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

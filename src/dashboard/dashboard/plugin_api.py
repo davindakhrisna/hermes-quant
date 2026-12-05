@@ -37,6 +37,11 @@ def summary() -> dict:
     return _get("/api/pnl")
 
 
+@router.get("/gate")
+def gate() -> dict:
+    return _get("/api/gate")
+
+
 @router.get("/settings")
 def settings() -> dict:
     return _get("/api/settings")

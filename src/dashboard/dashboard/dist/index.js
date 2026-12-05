@@ -90,6 +90,7 @@
     var state = useJson("/api/plugins/pnl/state");
     var pnl = useJson("/api/plugins/pnl/summary");
     var settings = useJson("/api/plugins/pnl/settings");
+    var gate = useJson("/api/plugins/pnl/gate");
     var bump = React.useState(0);
     var setBump = bump[1];
 
@@ -140,6 +141,20 @@
         h(Metric, { key: "trades", label: "Gate progress",
           value: data.trades + "/" + data.gate_target, hint: progress + "% of the sample window" }),
       ]),
+      gate.data ? h("div", {
+        key: "gate",
+        style: { marginTop: "16px", padding: "12px 16px", border: frame.border,
+                 borderRadius: frame.borderRadius, fontSize: "13px" },
+      }, [
+        h("div", { key: "verdict", className: "text-text-primary", style: { fontWeight: 600 } },
+          "Gate: " + (gate.data.pass ? "PASS" : "collecting") +
+          " (" + gate.data.progress + "/" + gate.data.target + ")"),
+        h("div", { key: "metrics", className: "text-text-secondary" },
+          "expectancy " + gate.data.metrics.expectancy_r.toFixed(3) + "R · PF " +
+          (isFinite(gate.data.metrics.profit_factor) ? gate.data.metrics.profit_factor.toFixed(2) : "inf") +
+          " · max DD " + gate.data.metrics.max_drawdown_r.toFixed(1) + "R · last50 " +
+          gate.data.metrics.last50_expectancy_r.toFixed(3) + "R"),
+      ]) : null,
       summary ? h("div", {
         key: "costs",
         className: "text-text-secondary",

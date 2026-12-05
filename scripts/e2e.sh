@@ -117,6 +117,10 @@ pass "position closed and trade recorded (pnl=$(jq -r .pnl <<< "$closed"), R=$(j
 [[ "$(req GET /api/pnl | jq -r .trades)" == "1" ]] || fail 'pnl summary did not pick up the trade'
 pass 'ledger, positions and pnl agree'
 
+gate=$(req GET /api/gate)
+jq -e '.pass == false and .progress == 1 and (.reasons | index("not enough trades"))' <<< "$gate" >/dev/null || fail "gate verdict wrong: $gate"
+pass 'gate refuses an unproven sample'
+
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "200" ]] || fail 'activation after flatten failed'
 pass 'workspace B promoted after flatten'
 
