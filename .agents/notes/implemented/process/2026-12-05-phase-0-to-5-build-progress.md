@@ -54,3 +54,24 @@ Run and observed green on 2026-12-05:
 
 Waiting for a full schema before writing the gateway was rejected: the invariant
 is the risky part and it is now proven by a database constraint, not by prose.
+
+## Later increments (same day)
+
+- MT5 HTTP bridge (`src/bridge`) is the only RPyC client; core reaches it over the
+  compose network.
+- Recorder writes real M15 bars from the bridge into Postgres; `GET /api/bars`
+  serves them and `scripts/verify.sh` asserts at least one bar exists.
+- Account sync mirrors broker equity every 30s, resets the day baseline, and trips
+  a hard kill (halt + flatten) at the configured drawdown.
+- `POST /api/halt` and `POST /api/resume` are the kill switch; intents are rejected
+  while halted.
+- Dry runs never reach the broker: they record a synthetic receipt and no position.
+- Brain gained a runner (bar-close signal to intent), an evaluation gate
+  (expectancy/PF/drawdown, 200-trade minimum), an outcome classifier for the
+  self-improvement loop, and a deterministic news blackout calendar service.
+- Hermes gained a `mt5-tools` plugin (state, bars, gated order, halt) and it is
+  enabled; the handlers were exercised against the live control plane.
+
+Verification on 2026-12-05: core tests pass, 30 Python tests pass, e2e passes 15
+assertions, verify.sh passes every check including bridge health, recorded bars,
+dashboard plugin registration and proxied state.

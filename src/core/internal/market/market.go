@@ -1,0 +1,142 @@
+// Package market is the HTTP client for the MT5 bridge. It is the only seam
+// through which the control plane reaches the execution engine.
+package market
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+type Bar struct {
+	TS     int64   `json:"ts"`
+	Open   float64 `json:"open"`
+	High   float64 `json:"high"`
+	Low    float64 `json:"low"`
+	Close  float64 `json:"close"`
+	Volume int64   `json:"volume"`
+}
+
+type Account struct {
+	Login    int64   `json:"login"`
+	Server   string  `json:"server"`
+	Currency string  `json:"currency"`
+	Balance  float64 `json:"balance"`
+	Equity   float64 `json:"equity"`
+	Leverage int64   `json:"leverage"`
+}
+
+type Position struct {
+	Ticket  int64   `json:"ticket"`
+	Symbol  string  `json:"symbol"`
+	Type    int     `json:"type"`
+	Volume  float64 `json:"volume"`
+	Profit  float64 `json:"profit"`
+}
+
+type Client struct {
+	base string
+	http *http.Client
+}
+
+func New(baseURL string) *Client {
+	return &Client{base: baseURL, http: &http.Client{Timeout: 10 * time.Second}}
+}
+
+func (c *Client) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("market: %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("market: %s: status %d: %s", path, resp.StatusCode, body)
+	}
+	return json.Unmarshal(body, out)
+}
+
+func (c *Client) post(ctx context.Context, path string, in, out any) error {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("market: %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("market: %s: status %d: %s", path, resp.StatusCode, body)
+	}
+	return json.Unmarshal(body, out)
+}
+
+func (c *Client) Account(ctx context.Context) (Account, error) {
+	var out Account
+	err := c.get(ctx, "/account", &out)
+	return out, err
+}
+
+func (c *Client) Bars(ctx context.Context, symbol, timeframe string, count int) ([]Bar, error) {
+	var out struct {
+		Bars []Bar `json:"bars"`
+	}
+	path := fmt.Sprintf("/bars?symbol=%s&timeframe=%s&count=%d",
+		url.QueryEscape(symbol), url.QueryEscape(timeframe), count)
+	err := c.get(ctx, path, &out)
+	return out.Bars, err
+}
+
+func (c *Client) Positions(ctx context.Context) ([]Position, error) {
+	var out struct {
+		Positions []Position `json:"positions"`
+	}
+	err := c.get(ctx, "/positions", &out)
+	return out.Positions, err
+}
+
+type OrderRequest struct {
+	Symbol  string  `json:"symbol"`
+	Side    string  `json:"side"`
+	Volume  float64 `json:"volume"`
+	SL      float64 `json:"sl,omitempty"`
+	TP      float64 `json:"tp,omitempty"`
+	Magic   int64   `json:"magic,omitempty"`
+	Comment string  `json:"comment,omitempty"`
+}
+
+type OrderResult struct {
+	Retcode int64   `json:"retcode"`
+	Ticket  int64   `json:"ticket"`
+	Price   float64 `json:"price"`
+}
+
+func (c *Client) Place(ctx context.Context, req OrderRequest) (OrderResult, error) {
+	var out OrderResult
+	err := c.post(ctx, "/order", req, &out)
+	return out, err
+}
+
+func (c *Client) Close(ctx context.Context, ticket int64) (float64, error) {
+	var out struct {
+		Price float64 `json:"price"`
+	}
+	err := c.post(ctx, "/close", map[string]any{"ticket": ticket}, &out)
+	return out.Price, err
+}

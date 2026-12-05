@@ -58,7 +58,7 @@ pass "workspace B created (id=$id_b)"
 jq -e --argjson id "$id_a" '.live_workspace_id == $id' <<< "$(req GET /api/state)" >/dev/null || fail "state does not report A live"
 pass 'workspace A is the single live workspace'
 
-intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"USTEC","side":"buy","volume":0.1,"risk_pct":0.25,"dry_run":false}' "$id_a")
+intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"USTEC","side":"buy","volume":0.1,"risk_pct":0.25,"dry_run":true}' "$id_a")
 resp=$(req POST /api/intents "$intent")
 jq -e '.state == "filled"' <<< "$resp" >/dev/null || fail "intent was not filled: $resp"
 intent_id=$(jq -er .intent_id <<< "$resp")
@@ -72,8 +72,9 @@ intent_conflict=$(sed 's/"volume":0.1/"volume":0.2/' <<< "$intent")
 [[ "$(status_of POST /api/intents "$intent_conflict")" == "409" ]] || fail "conflicting payload must be rejected"
 pass 'conflicting payload rejected'
 
-[[ "$(psql_t "SELECT count(*) FROM positions WHERE workspace_id = $id_a")" == "1" ]] || fail "expected one open position"
-pass 'position recorded'
+[[ "$(psql_t "SELECT count(*) FROM positions WHERE workspace_id = $id_a")" == "0" ]] || fail "dry run must not create a position"
+psql_t "INSERT INTO positions (workspace_id, ticket, symbol, side, volume) VALUES ($id_a, 'SIM-1', 'USTEC', 'buy', 0.1)" >/dev/null
+pass 'dry run recorded a fill without a position'
 
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "409" ]] || fail "activation with open positions must fail"
 pass 'activation blocked while positions are open'

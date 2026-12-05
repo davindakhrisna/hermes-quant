@@ -1,0 +1,8 @@
+name: mt5-tools
+version: "0.1.0"
+description: "Trading control-plane tools: read state and bars, place a gated order, halt."
+provides_tools:
+  - mt5_state
+  - mt5_bars
+  - mt5_place_order
+  - mt5_halt

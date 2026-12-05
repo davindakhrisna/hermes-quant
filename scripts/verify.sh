@@ -43,6 +43,15 @@ docker compose --env-file "$ENV_FILE" exec -T brain python -c \
   "import urllib.request,sys; sys.exit(0 if b'\"status\": \"ok\"' in urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=3).read() else 1)"
 ok 'brain /healthz'
 
+if docker compose --env-file "$ENV_FILE" ps --status running --services | grep -qx bridge; then
+  docker compose --env-file "$ENV_FILE" exec -T bridge python -c \
+    "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3).status == 200 else 1)"
+  ok 'bridge /healthz'
+  bars=$(docker compose --env-file "$ENV_FILE" exec -T core curl -sS 'http://127.0.0.1:8080/api/bars?symbol=USTECm&timeframe=M15&limit=1' | jq '.bars | length')
+  [[ "$bars" == "1" ]] || fail 'recorder has no bars yet'
+  ok 'recorder has bars'
+fi
+
 # The single-live invariant needs the phase 3 schema; until then it is absent
 # by design, not silently skipped.
 if docker compose --env-file "$ENV_FILE" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d "${POSTGRES_DB:-cloudquant}" -tAc "select to_regclass('public.workspaces')" | grep -q workspaces; then

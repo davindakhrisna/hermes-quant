@@ -6,23 +6,34 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/gateway"
+	"hermes-quant/core/internal/market"
 )
 
 type Server struct {
-	gw *gateway.Gateway
+	gw     *gateway.Gateway
+	pool   *pgxpool.Pool
+	market *market.Client
 }
 
-func New(gw *gateway.Gateway) http.Handler {
-	s := &Server{gw: gw}
+func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client) http.Handler {
+	s := &Server{gw: gw, pool: pool, market: marketClient}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /api/state", s.state)
 	mux.HandleFunc("GET /api/pnl", s.pnl)
+	mux.HandleFunc("GET /api/bars", s.bars)
+	mux.HandleFunc("GET /api/trades", s.trades)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
 	mux.HandleFunc("POST /api/intents", s.intent)
+	mux.HandleFunc("POST /api/halt", s.halt)
+	mux.HandleFunc("POST /api/resume", s.resume)
 	return mux
 }
 
@@ -42,10 +53,12 @@ func statusFor(err error) int {
 	switch {
 	case errors.Is(err, gateway.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, gateway.ErrNoLiveWorkspace), errors.Is(err, gateway.ErrWorkspaceNotLive):
-		return http.StatusConflict
-	case errors.Is(err, gateway.ErrNotFlat), errors.Is(err, gateway.ErrIntentConflict),
-		errors.Is(err, gateway.ErrDuplicateConfig), errors.Is(err, gateway.ErrWorkspaceStatus):
+	case errors.Is(err, gateway.ErrNoLiveWorkspace),
+		errors.Is(err, gateway.ErrWorkspaceNotLive),
+		errors.Is(err, gateway.ErrNotFlat),
+		errors.Is(err, gateway.ErrIntentConflict),
+		errors.Is(err, gateway.ErrDuplicateConfig),
+		errors.Is(err, gateway.ErrWorkspaceStatus):
 		return http.StatusConflict
 	default:
 		return http.StatusBadRequest
@@ -72,6 +85,116 @@ func (s *Server) pnl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
+	symbol := r.URL.Query().Get("symbol")
+	timeframe := r.URL.Query().Get("timeframe")
+	if symbol == "" || timeframe == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: symbol and timeframe are required"))
+		return
+	}
+	limit := 500
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 || parsed > 5000 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..5000"))
+			return
+		}
+		limit = parsed
+	}
+	query := "SELECT ts, open, high, low, close, volume FROM (SELECT ts, open, high, low, close, volume FROM bars WHERE symbol = $1 AND timeframe = $2 ORDER BY ts DESC LIMIT $3) recent ORDER BY ts ASC"
+	rows, err := s.pool.Query(r.Context(), query, symbol, timeframe, limit)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var ts time.Time
+		var open, high, low, closePrice float64
+		var volume int64
+		if err := rows.Scan(&ts, &open, &high, &low, &closePrice, &volume); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"ts": ts.Unix(), "open": open, "high": high, "low": low,
+			"close": closePrice, "volume": volume,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"symbol": symbol, "timeframe": timeframe, "bars": out})
+}
+
+func (s *Server) trades(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 || parsed > 1000 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..1000"))
+			return
+		}
+		limit = parsed
+	}
+	query := "SELECT f.ticket, f.price, f.volume, i.workspace_id, i.idem_key, f.created_at FROM fills f JOIN intents i ON i.id = f.intent_id ORDER BY f.created_at DESC LIMIT $1"
+	rows, err := s.pool.Query(r.Context(), query, limit)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var ticket, idemKey string
+		var price, volume float64
+		var workspaceID int64
+		var created time.Time
+		if err := rows.Scan(&ticket, &price, &volume, &workspaceID, &idemKey, &created); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"ticket": ticket, "price": price, "volume": volume,
+			"workspace_id": workspaceID, "idem_key": idemKey,
+			"created_at": created.UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"trades": out})
+}
+
+func (s *Server) halt(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.Reason == "" {
+		body.Reason = "manual halt"
+	}
+	if err := account.HaltNow(r.Context(), s.pool, body.Reason, "api"); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if s.market != nil {
+		if err := account.CloseAll(r.Context(), s.market); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "halted", "reason": body.Reason})
+}
+
+func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
+	if err := account.ResumeNow(r.Context(), s.pool); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

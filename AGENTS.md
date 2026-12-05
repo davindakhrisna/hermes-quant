@@ -44,8 +44,9 @@ trade-off.
 | Layer | Tech | Responsibility |
 |---|---|---|
 | Engine | MT5 + Wine (`src/engine/`) + mt5linux | terminal, execution, market data |
-| Control plane | Go (`src/core/`) | gateway, risk, store, HTTP API |
-| Brain | Python (`src/brain/`) | backtest engine, strategy, evaluator |
+| Control plane | Go (`src/core/`) | gateway, risk, store, recorder, account sync, HTTP API |
+| Bridge | Python (`src/bridge/`) | HTTP to RPyC; the only MT5 client |
+| Brain | Python (`src/brain/`) | backtest, strategy runner, evaluator, self-improvement, news |
 | Agent | Hermes (BYOK) | agent loop, tool calls, chat UI |
 | Data | Postgres | orders, fills, samples, configs, audit |
 | Dashboard | Hermes dashboard plugin (`src/dashboard/`) | PnL tab; proxies to core via `/api/plugins/pnl/*` |
@@ -53,11 +54,13 @@ trade-off.
 ## Layout
 
 ```
-compose.yaml          one stack: mt5, postgres, core, brain, hermes, hermes-dashboard
+compose.yaml          one stack: postgres, mt5, bridge, core, brain, runner, news, hermes, hermes-dashboard
 src/engine/           MT5/Wine bootstrap (start.sh, healthcheck.sh)
-src/core/             Go: cmd/, internal/{gateway,risk,store,api}
-src/brain/            Python: backtest engine, strategy, CLI, tests
+src/bridge/           MT5 HTTP bridge; the only RPyC client
+src/core/             Go: gateway, risk, store, recorder, account sync, API
+src/brain/            Python: backtest, strategy, runner, evaluator, SIL, news, tests
 src/dashboard/        Hermes dashboard plugin: manifest.json, dist/, plugin_api.py
+src/tools-plugin/     Hermes agent tools: mt5_state, mt5_bars, mt5_place_order, mt5_halt
 data/                 Hermes home, host artifacts
 .agents/notes/        decision records (see conventions below)
 ```

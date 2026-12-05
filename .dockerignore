@@ -7,6 +7,8 @@ vendor
 src/core
 src/brain
 src/dashboard
+src/bridge
+src/tools-plugin
 scripts
 compose.yaml
 README.md
