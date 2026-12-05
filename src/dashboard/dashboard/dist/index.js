@@ -288,7 +288,7 @@
 
       trades.data && trades.data.trades.length ? h("div", { key: "trades" }, [
         h(SectionTitle, { key: "title" }, "Recent trades"),
-      ].concat(trades.data.trades.slice(0, 5).map(function (t) {
+      ].concat(trades.data.trades.slice(0, 10).map(function (t) {
         return h("div", {
           key: "t" + t.ticket,
           className: "text-text-secondary",
