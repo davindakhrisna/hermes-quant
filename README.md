@@ -194,6 +194,7 @@ scripts/loadtest.sh 50000                             # time SQL on a scratch DB
 scripts/loadtest-api.sh 200000                        # time API endpoints against a scratch DB
 scripts/loadtest-orders.sh 200                         # stress the order path with the fake broker
 scripts/daily-summary.sh                               # one-line status, also sent via the webhook
+scripts/agent-smoke.sh                                 # agent loads the skill and calls quant_backtest
 CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
 ```
 

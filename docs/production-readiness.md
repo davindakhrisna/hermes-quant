@@ -44,7 +44,7 @@ re-run; nothing here is a claim without a probe.
 - [x] RSI: Qdrant memory, grid search, sandbox vs live config, automatic
       promotion without human approval
 - [x] Agent: `quant_backtest` tool and `strategy-improver` skill verified through
-      Hermes itself (skill=yes, out-of-sample metrics returned, no trade)
+      Hermes itself; `scripts/agent-smoke.sh` re-runs that check
 
 ## E2E coverage
 
