@@ -168,6 +168,11 @@ pass 'draft workspace can be deleted'
 [[ "$(status_of DELETE "/api/workspaces/$id_a")" == "409" ]] || fail 'live workspace was deleted'
 pass 'live workspace cannot be deleted'
 
+dd_high="${cfg_a/\"target_wr\":55/\"target_wr\":55,\"daily_dd_pct\":50}"
+dd_body=$(printf '{"name":"dd-high","created_by":"operator","config":%s}' "$dd_high")
+[[ "$(status_of POST /api/workspaces "$dd_body")" == "400" ]] || fail 'workspace above the account DD ceiling was accepted'
+pass 'daily DD above the account ceiling is rejected'
+
 no_sl=$(printf '{"workspace_id":%s,"idem_key":"e2e-nosl","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25}' "$id_a")
 [[ "$(status_of POST /api/intents "$no_sl")" == "400" ]] || fail 'order without a stop was accepted'
 pass 'order without a stop is rejected'

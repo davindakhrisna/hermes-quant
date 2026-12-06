@@ -157,6 +157,7 @@ def run(client, rag_module=rag) -> int:
         "session_end_utc": workspace["session_end_utc"],
         "target_wr": workspace["target_wr"],
         "target_rr": workspace["target_rr"],
+        "daily_dd_pct": workspace.get("daily_dd_pct") or 20,
         "strategy_family": chosen["family"],
         "params": chosen["params"],
     }

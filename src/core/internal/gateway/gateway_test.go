@@ -40,6 +40,30 @@ func TestValidateRejectsWinRateBelowBreakeven(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsExcessiveDailyDD(t *testing.T) {
+	c := validConfig()
+	c.DailyDDPct = 101
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected rejection above 100%")
+	}
+}
+
+func TestValidateRejectsNegativeDailyDD(t *testing.T) {
+	c := validConfig()
+	c.DailyDDPct = -1
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected rejection for negative daily DD")
+	}
+}
+
+func TestValidateAcceptsDailyDD(t *testing.T) {
+	c := validConfig()
+	c.DailyDDPct = 15
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected daily DD 15 to be valid, got %v", err)
+	}
+}
+
 func TestValidateRejectsUnknownTimeframe(t *testing.T) {
 	c := validConfig()
 	c.Timeframe = "M3"

@@ -282,10 +282,10 @@ func (s *Server) setLive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	var id int64
 	var instrument, symbol, timeframe, start, end, family string
-	var targetWR, targetRR float64
+	var targetWR, targetRR, dailyDD float64
 	var params []byte
-	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.strategy_family, c.params FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
-		Scan(&id, &instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &family, &params)
+	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
+		Scan(&id, &instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &dailyDD, &family, &params)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, errors.New("api: no live workspace"))
 		return
@@ -293,7 +293,7 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id, "instrument": instrument, "symbol": symbol, "timeframe": timeframe,
 		"session_start_utc": start, "session_end_utc": end,
-		"target_wr": targetWR, "target_rr": targetRR,
+		"target_wr": targetWR, "target_rr": targetRR, "daily_dd_pct": dailyDD,
 		"strategy_family": family, "params": json.RawMessage(params),
 	})
 }

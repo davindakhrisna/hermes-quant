@@ -179,6 +179,13 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 	if cfg.DailyDDPct == 0 {
 		cfg.DailyDDPct = 20
 	}
+	var ceiling float64
+	if err := g.pool.QueryRow(ctx, `SELECT daily_dd_pct FROM account_guardrails WHERE account_id = 1`).Scan(&ceiling); err != nil {
+		return 0, fmt.Errorf("gateway: load daily drawdown ceiling: %w", err)
+	}
+	if ceiling > 0 && cfg.DailyDDPct > ceiling {
+		return 0, fmt.Errorf("gateway: daily_dd_pct %.2f%% exceeds the account ceiling %.2f%%", cfg.DailyDDPct, ceiling)
+	}
 	if cfg.Params == nil {
 		cfg.Params = map[string]float64{}
 	}
