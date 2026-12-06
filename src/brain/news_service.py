@@ -1,14 +1,26 @@
 """News service: applies calendar blackouts to the control plane."""
+
 from __future__ import annotations
 
 import json
 import os
 import time
-from datetime import datetime, timezone
+import urllib.error
+from datetime import UTC, datetime
 
 import core_client
+from engine import Bar
 from headlines import bias as headline_bias
 from headlines import fetch as fetch_headlines
+from indicators.common import atr_last
+from indicators.dv_zscore import compute_dv_zscore
+from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
+from macro import (
+    SUPPORTED_INSTRUMENTS,
+    build_macro_bias,
+    fetch_btc_derivatives,
+    fetch_fomc_odds,
+)
 from news import Event, halt_state
 from news_feed import fetch as fetch_feed
 
@@ -21,58 +33,235 @@ def load() -> list[Event]:
     with open(CALENDAR) as handle:
         rows = json.load(handle)
     return [
-        Event(name=row["name"], at=datetime.fromisoformat(row["at"]).astimezone(timezone.utc), tier=int(row["tier"]))
+        Event(
+            name=row["name"],
+            at=datetime.fromisoformat(row["at"]).astimezone(UTC),
+            tier=int(row["tier"]),
+        )
         for row in rows
     ]
 
 
 CACHE_SECONDS = 900.0
-_cache: dict[str, object] = {"at": 0.0, "events": []}
+_cache_at: float = 0.0
+_cache_events: list[Event] = []
 
 
 def events_now() -> list[Event]:
+    global _cache_at, _cache_events
     if SOURCE != "forexfactory":
         return load()
     now = time.time()
-    cached = _cache["events"]
-    if cached and now - float(_cache["at"]) < CACHE_SECONDS:
-        return cached  # type: ignore[return-value]
+    if _cache_events and now - _cache_at < CACHE_SECONDS:
+        return _cache_events
     try:
         events = fetch_feed()
-        _cache["events"] = events
-        _cache["at"] = now
+        _cache_events = events
+        _cache_at = now
         return events
-    except Exception as exc:  # noqa: BLE001 - fall back to the last good snapshot
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"news: feed unavailable ({exc}), keeping the last calendar", flush=True)
-        _cache["at"] = now  # back off before retrying, the feed rate-limits
-        if cached:
-            return cached  # type: ignore[return-value]
+        _cache_at = now  # back off before retrying, the feed rate-limits
+        if _cache_events:
+            return _cache_events
     return load()
+
+
+def current_atr_ratio(client) -> float:
+    """Compute live ATR5 / ATR20 ratio from the active workspace's recent closed bars."""
+    try:
+        ws = client.workspace()
+        rows = client.bars(ws["symbol"], ws["timeframe"], 40)
+        if len(rows) < 22:
+            return 1.0
+        bars = [
+            Bar(
+                ts=int(r["ts"]),
+                open=float(r["open"]),
+                high=float(r["high"]),
+                low=float(r["low"]),
+                close=float(r["close"]),
+                volume=int(r.get("volume", 0)),
+            )
+            for r in rows
+        ]
+        fast = atr_last(bars, 5)
+        slow = atr_last(bars, 20)
+        return (fast / slow) if slow > 0 else 1.0
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return 1.0
+
+
+def current_vsi_regime(client) -> tuple[str, str]:
+    """Return (instrument, vsi_regime) for the live workspace when bars suffice."""
+    try:
+        ws = client.workspace()
+        inst = str(ws.get("instrument") or "").upper()
+        rows = client.bars(ws["symbol"], ws["timeframe"], 160)
+        if len(rows) < 70:
+            return inst, "normal"
+        bars = [
+            Bar(
+                ts=int(r["ts"]),
+                open=float(r["open"]),
+                high=float(r["high"]),
+                low=float(r["low"]),
+                close=float(r["close"]),
+                volume=int(r.get("volume", 0)),
+            )
+            for r in rows
+        ]
+        snap = compute_dv_zscore(bars)
+        return inst, (snap.regime if snap is not None else "normal")
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return "", "normal"
+
+
+def publish_macro_snapshots(
+    client,
+    prev_fomc: dict | None = None,
+    now_utc: datetime | None = None,
+) -> dict | None:
+    """Ingest Polymarket FOMC + BTC derivatives + RSS and persist MacroBiasSnapshots."""
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    fomc: dict | None = None
+    derivatives: dict | None = None
+    h_bias: float | None = None
+    evidence_ids: list[str] = []
+
+    try:
+        fomc = fetch_fomc_odds(prev_snapshot=prev_fomc)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"news: polymarket unavailable ({exc})", flush=True)
+
+    try:
+        derivatives = fetch_btc_derivatives()
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"news: btc derivatives unavailable ({exc})", flush=True)
+
+    try:
+        items = fetch_headlines()
+        h_bias = headline_bias(items)
+        print(f"news: headlines={len(items)} bias={h_bias}", flush=True)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"news: headlines unavailable ({exc})", flush=True)
+
+    if fomc and fomc.get("available"):
+        try:
+            day_key = now.strftime("%Y-%m-%d")
+            card = KnowledgeCard(
+                card_id=make_card_id(
+                    "fomc", f"{fomc.get('event_title', '')}:{day_key}"
+                ),
+                card_type="macro_event",
+                title=f"Polymarket FOMC odds: {fomc.get('event_title', 'next meeting')}",
+                summary=(
+                    f"Implied hold={fomc.get('hold_prob', 0):.2f}, "
+                    f"dovish={fomc.get('dovish_prob', 0):.2f}, "
+                    f"hawkish={fomc.get('hawkish_prob', 0):.2f}, "
+                    f"rate_tilt={fomc.get('rate_tilt', 0):+.2f}"
+                ),
+                tickers=["BTCUSD", "USTEC", "XAUUSD", "USD"],
+                tags=["macro/fomc", "macro/liquidity"],
+                source_url="https://gamma-api.polymarket.com/events",
+                source_grade="A",
+                verdict="supported",
+                core_claims=[f"FOMC rate tilt {fomc.get('rate_tilt', 0):+.2f}"],
+                fact_check={
+                    "verified": [
+                        f"Polymarket Gamma observed {fomc.get('observed_at', '')}"
+                    ],
+                    "discrepancies": [],
+                    "unverifiable": [],
+                },
+                takeaways=[
+                    "Market-implied Fed rate path coordinate for USD risk assets."
+                ],
+                boundaries=[
+                    "Prediction market odds reflect pricing, not Fed commitment."
+                ],
+                published_at=now.isoformat().replace("+00:00", "Z"),
+                expires_at=datetime.fromtimestamp(now.timestamp() + 86400, tz=UTC)
+                .isoformat()
+                .replace("+00:00", "Z"),
+            )
+            HybridKnowledgeStore(client).ingest(card)
+            evidence_ids.append(card.card_id)
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"news: fomc card ingest skipped ({exc})", flush=True)
+
+    live_inst, live_vsi = current_vsi_regime(client)
+    for inst in SUPPORTED_INSTRUMENTS:
+        vsi = live_vsi if inst == live_inst else "normal"
+        snap = build_macro_bias(
+            instrument=inst,
+            fomc=fomc,
+            derivatives=derivatives if inst == "BTCUSD" else None,
+            vsi_regime=vsi,
+            headline_bias=h_bias,
+            evidence_card_ids=evidence_ids,
+            now_utc=now,
+        )
+        try:
+            client.record_macro_bias(snap)
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"news: record_macro_bias({inst}) failed ({exc})", flush=True)
+    return fomc if (fomc and fomc.get("available")) else prev_fomc
+
+
+def sync_news_halt(
+    client,
+    now: datetime,
+    events: list[Event],
+    halted_by_news: bool,
+    atr_ratio: float = 1.0,
+) -> bool:
+    """Apply or release a news blackout, surviving container restarts safely.
+
+    If the control plane reports halted=True while the blackout window is clear,
+    attempting resume(source='news') is safe because core rejects resume with
+    HTTP 409 if any other source (human, weekly, kill) owns the active halt.
+    """
+    halted, reason = halt_state(now, events, atr_ratio=atr_ratio)
+    if halted and not halted_by_news:
+        client.halt(reason)
+        print(f"news: halt {reason}", flush=True)
+        return True
+    if not halted:
+        if halted_by_news:
+            client.resume()
+            print("news: resume", flush=True)
+            return False
+        # Recovery after container restart during an active blackout.
+        try:
+            current = client.state()
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return False
+        if current.get("halted"):
+            try:
+                client.resume()
+                print("news: recovered stale news halt after restart", flush=True)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 409:
+                    raise
+    return halted_by_news
 
 
 def main() -> int:
     halted_by_news = False
-    last_headlines = 0.0
+    last_macro = 0.0
+    prev_fomc: dict | None = None
     while True:
         try:
-            if time.time() - last_headlines >= 300:
-                last_headlines = time.time()
-                try:
-                    items = fetch_headlines()
-                    print(f"news: headlines={len(items)} bias={headline_bias(items)}", flush=True)
-                except Exception as exc:  # noqa: BLE001 - advisory only
-                    print(f"news: headlines unavailable ({exc})", flush=True)
+            if time.time() - last_macro >= 900:
+                last_macro = time.time()
+                prev_fomc = publish_macro_snapshots(core_client, prev_fomc=prev_fomc)
             events = events_now()
-            halted, reason = halt_state(datetime.now(timezone.utc), events)
-            if halted and not halted_by_news:
-                core_client.halt(reason)
-                halted_by_news = True
-                print(f"news: halt {reason}", flush=True)
-            elif not halted and halted_by_news:
-                core_client.resume()
-                halted_by_news = False
-                print("news: resume", flush=True)
-        except Exception as exc:  # noqa: BLE001 - keep the service alive
+            ratio = current_atr_ratio(core_client)
+            halted_by_news = sync_news_halt(
+                core_client, datetime.now(UTC), events, halted_by_news, atr_ratio=ratio
+            )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
             print(f"news: {exc}", flush=True)
         time.sleep(INTERVAL)
     return 0

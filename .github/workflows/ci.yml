@@ -14,7 +14,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: shell scripts
-        run: nix develop --command shellcheck scripts/*.sh
+        run: nix develop --command find scripts -name '*.sh' -exec shellcheck {} +
       - name: go vet and test
         run: nix develop --command bash -c 'cd src/core && go vet ./... && go test ./...'
       - name: python tests

@@ -33,3 +33,14 @@ func Volume(equity, riskPct, entry, stop, tickSize, tickValue, volumeStep, volum
 	}
 	return math.Round(volume*1e8) / 1e8, nil
 }
+
+// ActualRiskPct returns the real percentage of account equity at risk for a
+// given final lot volume and stop distance. Callers pass this to the risk gate
+// so clamping up to broker volume_min cannot silently breach the risk budget.
+func ActualRiskPct(equity, volume, entry, stop, tickSize, tickValue float64) float64 {
+	if equity <= 0 || volume <= 0 || entry <= 0 || stop <= 0 || tickSize <= 0 || tickValue <= 0 {
+		return 0
+	}
+	riskMoney := math.Abs(entry-stop) / tickSize * tickValue * volume
+	return riskMoney / equity * 100.0
+}

@@ -10,9 +10,9 @@ user that owns the repository and can run `docker`.
 ## cron
 
 ```cron
-*/5 * * * * cd /opt/hermes-quant && scripts/watchdog.sh >> backups/watchdog.cron.log 2>&1
-0 1 * * *   cd /opt/hermes-quant && scripts/daily-summary.sh >> backups/summary.cron.log 2>&1
-0 4 * * 0   cd /opt/hermes-quant && scripts/security-check.sh >> backups/security.cron.log 2>&1
+*/5 * * * * cd /opt/hermes-quant && scripts/ops/watchdog.sh >> backups/watchdog.cron.log 2>&1
+0 1 * * *   cd /opt/hermes-quant && scripts/ops/daily-summary.sh >> backups/summary.cron.log 2>&1
+0 4 * * 0   cd /opt/hermes-quant && scripts/verify/security-check.sh >> backups/security.cron.log 2>&1
 ```
 
 `watchdog.sh` takes its own `flock`, so a slow run never overlaps the next one.

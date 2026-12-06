@@ -80,10 +80,10 @@ cd src/core && go test ./... && go vet ./   # Go: unit + integration-lite
 cd src/brain && python -m unittest discover -s tests -t .   # Python tests
 cd src/brain && ruff check .            # lint
 
-scripts/verify.sh                       # stack smoke: config, fail-loud, ports, health
-E2E_CONFIRM=yes scripts/e2e.sh          # phase 3 e2e (RESETS the local database)
-scripts/check-theme.sh                  # dashboard plugin carries no palette
-scripts/backup.sh                       # pg_dump into backups/ (keeps 7)
+scripts/verify/verify.sh                       # stack smoke: config, fail-loud, ports, health
+E2E_CONFIRM=yes scripts/test/e2e.sh          # phase 3 e2e (RESETS the local database)
+scripts/verify/check-theme.sh                  # dashboard plugin carries no palette
+scripts/ops/backup.sh                       # pg_dump into backups/ (keeps 7)
 ```
 
 Integration tests that need the broker run against a **demo account** and are

@@ -1,0 +1,382 @@
+"""Pull-based Autonomous RSI Orchestrator & Deterministic Promotion Gate.
+
+Replaces the legacy 3-6 combo win-rate grid search with:
+1. R-based deterministic triggering scoped strictly to live_workspace_id
+   (evaluator.py + enriched postmortem clusters + anti-spam cooldown).
+2. Compact Stage-2 Context Packet served at GET /rsi/pending for Hermes cron.
+3. Hard code-enforced Stage-4 + Stage-6 promotion gate at POST /rsi/propose-draft:
+   - Requires explicit risk_audit_verdict == 'PASS', hypothesis, and evidence anchors
+   - Runs 5-fixture synthetic validator (validate_strategy)
+   - Runs Walk-Forward (WFO) + live workspace parity + Multiple-Testing Hurdle
+   - Creates immutable `draft` workspace (created_by='rsi-agent') ONLY on pass
+   - Stores strategy_hypothesis KnowledgeCard in HybridKnowledgeStore
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict
+from datetime import UTC, datetime
+
+from backtest.wfo import evaluate_wfo_gate, walk_forward
+from engine import Bar, Costs
+from evaluator import (
+    MIN_PROFIT_FACTOR,
+    REVIEW_DRAWDOWN_PCT,
+    TARGET_EXPECTANCY_R,
+    from_rs,
+)
+from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
+from rsi.market_snapshot import build_market_snapshot
+from strategies.families import ALL_FAMILIES
+from strategies.validator import validate_strategy
+from strategy import make_strategy
+
+DEFAULT_MIN_SAMPLE = 30  # Fast-test tier; production M15 workspaces override to 200
+COOLDOWN_NEW_TRADES = 10
+
+
+def _live_trades(client, limit: int = 500) -> list[dict]:
+    try:
+        return client.trades(limit, scope="live")
+    except TypeError:
+        return client.trades(limit)
+
+
+def _in_cooldown(cycles: list[dict], live_id: int, sample_size: int) -> bool:
+    for row in cycles:
+        if int(row.get("live_workspace_id") or 0) == live_id:
+            prev_n = int(row.get("sample_size") or 0)
+            if sample_size - prev_n < COOLDOWN_NEW_TRADES:
+                return True
+    return False
+
+
+def evaluate_rsi_trigger(
+    client,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
+) -> dict:
+    """Determine deterministically whether Hermes should run an RSI cycle now."""
+    state = client.state()
+    live_id = int(state.get("live_workspace_id") or 0)
+    if not live_id:
+        return {"pending": False, "reason": "no_live_workspace"}
+
+    workspace = client.workspace()
+    trades = _live_trades(client, 500)
+    rs = [float(t.get("r_multiple") or 0.0) for t in trades]
+    metrics = from_rs(rs)
+
+    try:
+        cycles = client.rsi_cycles()
+    except (OSError, ValueError, KeyError, RuntimeError):
+        cycles = []
+
+    if _in_cooldown(cycles, live_id, metrics.n):
+        return {
+            "pending": False,
+            "reason": "cooldown_active",
+            "live_workspace_id": live_id,
+            "sample_size": metrics.n,
+        }
+
+    postmortems = client.postmortems(50)
+    recent_pm = postmortems[:10]
+    pm_counts = dict(Counter(str(p.get("category") or "unknown") for p in postmortems))
+    rewrite_cluster = sum(
+        1 for p in recent_pm if p.get("category") in ("regime_shift", "logic_bug")
+    )
+
+    trigger_reasons: list[str] = []
+    if (
+        metrics.n >= min_sample
+        and metrics.expectancy_r < TARGET_EXPECTANCY_R
+        and metrics.profit_factor < MIN_PROFIT_FACTOR
+        and (
+            metrics.max_drawdown_pct > REVIEW_DRAWDOWN_PCT
+            or metrics.last_50_expectancy_r < 0
+        )
+    ):
+        trigger_reasons.append(
+            f"r_gate_degraded(E={metrics.expectancy_r:.3f}R, PF={metrics.profit_factor:.2f}, last50={metrics.last_50_expectancy_r:.3f}R)"
+        )
+    if rewrite_cluster >= 3:
+        trigger_reasons.append(f"postmortem_rewrite_cluster({rewrite_cluster}/10)")
+
+    if not trigger_reasons:
+        return {
+            "pending": False,
+            "reason": "healthy_or_collecting",
+            "live_workspace_id": live_id,
+            "metrics": asdict(metrics),
+            "postmortem_counts": pm_counts,
+        }
+
+    instrument = str(workspace.get("instrument") or "BTCUSD").upper()
+    try:
+        macro = client.macro_bias(instrument)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        macro = {"instrument": instrument, "stale": True, "directional_bias": 0.0}
+
+    try:
+        snapshot = build_market_snapshot(
+            client, workspace["symbol"], workspace["timeframe"], limit=200
+        )
+    except (OSError, ValueError, KeyError, RuntimeError):
+        snapshot = {}
+
+    try:
+        lessons = HybridKnowledgeStore(client).search(
+            query=f"{instrument} {workspace.get('strategy_family', '')} failure falsified",
+            tickers=[instrument],
+            card_types=["falsification_lesson"],
+            limit=5,
+            detail="summary",
+        )["cards"]
+    except (OSError, ValueError, KeyError, RuntimeError):
+        lessons = []
+
+    return {
+        "pending": True,
+        "live_workspace_id": live_id,
+        "trigger_reasons": trigger_reasons,
+        "trials_so_far": sum(
+            1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
+        ),
+        "workspace": workspace,
+        "metrics": asdict(metrics),
+        "postmortem_counts": pm_counts,
+        "macro_bias": macro,
+        "market_snapshot": snapshot,
+        "falsification_lessons": lessons,
+    }
+
+
+def propose_draft_via_gate(client, payload: dict) -> dict:
+    """Enforce Evidence Contract, Risk-Audit PASS, 5-fixture validator, and WFO gate.
+
+    Creates a draft workspace (never live!) ONLY when every code check passes.
+    """
+    family = str(payload.get("family") or "")
+    params = payload.get("params") or {}
+    hypothesis = str(payload.get("hypothesis") or "").strip()
+    invalidation = str(payload.get("invalidation") or "").strip()
+    counter_scenario = str(payload.get("counter_scenario") or "").strip()
+    anchors = list(payload.get("evidence_anchors") or [])
+    audit_verdict = str(payload.get("risk_audit_verdict") or "").upper()
+    audit_notes = str(payload.get("risk_audit_notes") or "").strip()
+    folds = int(payload.get("folds") or 4)
+    min_oos_trades = int(payload.get("min_oos_trades") or 10)
+    limit = min(int(payload.get("limit") or 1500), 3000)
+
+    if family not in ALL_FAMILIES:
+        raise ValueError(f"rsi: unknown strategy family {family!r}")
+    if not isinstance(params, dict):
+        raise TypeError("rsi: params must be an object")
+    if not hypothesis or not invalidation:
+        return {
+            "promoted": False,
+            "reasons": ["hypothesis and invalidation condition are mandatory"],
+        }
+    if not anchors:
+        return {
+            "promoted": False,
+            "reasons": ["evidence_anchors required by Evidence Contract"],
+        }
+    if audit_verdict != "PASS":
+        return {
+            "promoted": False,
+            "reasons": [
+                f"independent risk_audit_verdict must be PASS (got {audit_verdict!r})"
+            ],
+        }
+
+    # Stage 4a: 5-fixture synthetic sandbox validator
+    candidate_strat = make_strategy(params, family)
+    report = validate_strategy(candidate_strat)
+    if not report.passed:
+        return {
+            "promoted": False,
+            "validation": asdict(report),
+            "reasons": ["synthetic_validation_failed", *report.errors],
+        }
+
+    workspace = client.workspace()
+    symbol = workspace["symbol"]
+    timeframe = workspace["timeframe"]
+    instrument = str(workspace.get("instrument") or "BTCUSD").upper()
+    live_id = int(workspace.get("id") or client.state().get("live_workspace_id") or 0)
+
+    rows = client.bars(symbol, timeframe, limit)
+    if len(rows) < folds * 40:
+        return {
+            "promoted": False,
+            "reasons": [f"insufficient bars ({len(rows)} < {folds * 40})"],
+        }
+    bars = [
+        Bar(
+            ts=int(r["ts"]),
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+            volume=int(r.get("volume", 0)),
+        )
+        for r in rows
+    ]
+
+    spread = 0.0
+    tick_size = 0.0
+    tick_value = 0.0
+    try:
+        tick = client.price(symbol)
+        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
+    except (OSError, ValueError, KeyError, RuntimeError):
+        spread = 0.0
+    try:
+        sym_info = client.symbol(symbol)
+        tick_size = float(sym_info.get("tick_size") or 0.0)
+        tick_value = float(sym_info.get("tick_value") or 0.0)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        pass
+    costs = Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+
+    # Stage 4b: Walk-Forward + live parity + multiple-testing hurdle
+    cand_wfo = walk_forward(
+        bars,
+        lambda: make_strategy(params, family),
+        costs,
+        family=family,
+        params=params,
+        folds=folds,
+    )
+    live_family = workspace.get("strategy_family") or "donchian-breakout"
+    live_params = workspace.get("params") or {}
+    live_wfo = walk_forward(
+        bars,
+        lambda: make_strategy(live_params, live_family),
+        costs,
+        family=live_family,
+        params=live_params,
+        folds=folds,
+    )
+
+    try:
+        cycles = client.rsi_cycles()
+    except (OSError, ValueError, KeyError, RuntimeError):
+        cycles = []
+    n_trials = max(
+        1,
+        int(payload.get("n_trials") or 0)
+        or (
+            sum(1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id)
+            + 1
+        ),
+    )
+
+    passed, reasons = evaluate_wfo_gate(
+        cand_wfo,
+        live=live_wfo,
+        n_trials=n_trials,
+        min_oos_trades=min_oos_trades,
+    )
+    if not passed:
+        return {
+            "promoted": False,
+            "validation": asdict(report),
+            "candidate_wfo": asdict(cand_wfo),
+            "live_wfo": asdict(live_wfo),
+            "n_trials": n_trials,
+            "reasons": reasons,
+        }
+
+    # Stage 6: Create immutable draft workspace (human activates when flat!)
+    name = str(payload.get("name") or f"RSI {family} {symbol} {timeframe}")
+    draft_cfg = {
+        "instrument": workspace["instrument"],
+        "broker_symbol": symbol,
+        "timeframe": timeframe,
+        "session_start_utc": workspace["session_start_utc"],
+        "session_end_utc": workspace["session_end_utc"],
+        "target_wr": float(payload.get("target_wr") or workspace["target_wr"]),
+        "target_rr": float(payload.get("target_rr") or workspace["target_rr"]),
+        "daily_dd_pct": float(workspace.get("daily_dd_pct") or 20),
+        "strategy_family": family,
+        "params": params,
+    }
+    created = client.create_workspace(name, draft_cfg, created_by="rsi-agent")
+    new_ws_id = int(created.get("id") or 0)
+
+    # Record RSI cycle & strategy_hypothesis Knowledge Card
+    trades = _live_trades(client, 500)
+    rs = [float(t.get("r_multiple") or 0.0) for t in trades]
+    live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
+    try:
+        client.record_rsi_cycle(
+            {
+                "live_workspace_id": live_id,
+                "win_rate": round(live_wr, 2),
+                "target_wr": float(workspace["target_wr"]),
+                "sample_size": len(rs),
+                "rag_hits": len(anchors),
+                "rag_error": "",
+                "created_workspace_id": new_ws_id,
+                "sandbox": {
+                    "candidate_wfo": asdict(cand_wfo),
+                    "live_wfo": asdict(live_wfo),
+                    "n_trials": n_trials,
+                    "hypothesis": hypothesis,
+                    "invalidation": invalidation,
+                    "risk_audit_notes": audit_notes,
+                },
+            }
+        )
+    except (OSError, ValueError, KeyError, RuntimeError):
+        pass
+
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    card_id = make_card_id("hyp", f"{new_ws_id}:{cand_wfo.config_hash}")
+    try:
+        HybridKnowledgeStore(client).ingest(
+            KnowledgeCard(
+                card_id=card_id,
+                card_type="strategy_hypothesis",
+                title=f"Draft #{new_ws_id}: {name}",
+                summary=hypothesis,
+                source_grade="A",
+                verdict="supported",
+                tickers=[instrument],
+                tags=["strategy/hypothesis", f"family/{family}"],
+                core_claims=[
+                    hypothesis,
+                    f"WFO OOS E={cand_wfo.oos_expectancy_r:.3f}R (live={live_wfo.oos_expectancy_r:.3f}R) across {cand_wfo.positive_folds}/{len(cand_wfo.folds)} folds",
+                ],
+                fact_check={
+                    "verified": [
+                        f"5-fixture synthetic validation passed ({report.elapsed_ms}ms)",
+                        f"WFO data_hash={cand_wfo.data_hash} config_hash={cand_wfo.config_hash}",
+                        f"Independent risk-auditor verdict: PASS ({audit_notes})",
+                    ],
+                    "discrepancies": [],
+                    "unverifiable": [],
+                },
+                takeaways=[f"Invalidation: {invalidation}"],
+                boundaries=[
+                    counter_scenario
+                    or "Pending human activation and live R-sample verification."
+                ],
+                related_ids=[str(a) for a in anchors if str(a).startswith("kc_")],
+                published_at=now_iso,
+            )
+        )
+    except (OSError, ValueError, KeyError, RuntimeError):
+        pass
+
+    return {
+        "promoted": True,
+        "draft_workspace_id": new_ws_id,
+        "hypothesis_card_id": card_id,
+        "candidate_wfo": asdict(cand_wfo),
+        "live_wfo": asdict(live_wfo),
+        "n_trials": n_trials,
+    }

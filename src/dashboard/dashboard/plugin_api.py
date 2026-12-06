@@ -4,6 +4,7 @@ Mounted by the Hermes dashboard at /api/plugins/pnl/. The browser never talks
 to the control plane: this module proxies over the internal compose network so
 there is one origin, one session and no CORS surface.
 """
+
 from __future__ import annotations
 
 import json
@@ -27,7 +28,9 @@ def _get(path: str) -> dict:
         detail = exc.read().decode(errors="replace")
         raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
+        raise HTTPException(
+            status_code=503, detail=f"control plane unavailable: {exc}"
+        ) from exc
 
 
 @router.get("/state")
@@ -87,7 +90,25 @@ def reject_proposal(proposal_id: int) -> dict:
 
 @router.get("/trades")
 def trades() -> dict:
-    return _get("/api/trades?limit=10")
+    return _get("/api/trades?limit=15&scope=live")
+
+
+@router.get("/positions")
+def positions() -> dict:
+    return _get("/api/positions")
+
+
+@router.get("/postmortems")
+def postmortems() -> dict:
+    return _get("/api/postmortems?limit=15")
+
+
+@router.get("/macro-bias")
+def macro_bias(instrument: str = "BTCUSD") -> dict:
+    inst = instrument.upper()
+    if inst not in ("BTCUSD", "USTEC", "XAUUSD"):
+        inst = "BTCUSD"
+    return _get(f"/api/macro/bias?instrument={inst}")
 
 
 @router.get("/gate")
@@ -115,13 +136,17 @@ def _delete(path: str) -> dict:
         detail = exc.read().decode(errors="replace")
         raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
+        raise HTTPException(
+            status_code=503, detail=f"control plane unavailable: {exc}"
+        ) from exc
 
 
 def _post(path: str, payload: dict) -> dict:
     url = CORE_URL.rstrip("/") + path
     request = urllib.request.Request(
-        url, data=json.dumps(payload).encode(), method="POST",
+        url,
+        data=json.dumps(payload).encode(),
+        method="POST",
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -131,9 +156,22 @@ def _post(path: str, payload: dict) -> dict:
         detail = exc.read().decode(errors="replace")
         raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail=f"control plane unavailable: {exc}") from exc
+        raise HTTPException(
+            status_code=503, detail=f"control plane unavailable: {exc}"
+        ) from exc
 
 
 @router.post("/settings/live")
 def set_live(payload: dict) -> dict:
     return _post("/api/settings/live", {"allow": bool(payload.get("allow"))})
+
+
+@router.post("/halt")
+def halt(payload: dict) -> dict:
+    reason = str(payload.get("reason") or "manual dashboard halt")
+    return _post("/api/halt", {"reason": reason, "source": "human"})
+
+
+@router.post("/resume")
+def resume() -> dict:
+    return _post("/api/resume", {"source": ""})

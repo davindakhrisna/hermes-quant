@@ -81,23 +81,27 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	exitByPosition := make(map[string]float64)
+	exitByPosition := make(map[string]market.Deal)
 	for _, deal := range deals {
 		// entry 1 = deal closing an existing position
 		if deal.Entry == 1 && deal.Position != 0 {
-			exitByPosition[strconv.FormatInt(deal.Position, 10)] = deal.Price
+			exitByPosition[strconv.FormatInt(deal.Position, 10)] = deal
 		}
 	}
 	for _, ticket := range missing {
-		price, ok := exitByPosition[ticket]
+		deal, ok := exitByPosition[ticket]
 		if !ok {
 			log.Printf("monitor: position %s gone at broker without a closing deal", ticket)
 			continue
 		}
-		if _, err := m.gw.RecordClose(ctx, ticket, price, "sl/tp"); err != nil {
+		if _, err := m.gw.RecordCloseWithCosts(
+			ctx, ticket, deal.Price, "sl/tp",
+			deal.Profit, deal.Commission, deal.Swap, true,
+		); err != nil {
 			return err
 		}
-		log.Printf("monitor: recorded exit for %s at %v", ticket, price)
+		log.Printf("monitor: recorded exit for %s at %v (net profit=%.2f comm=%.2f swap=%.2f)",
+			ticket, deal.Price, deal.Profit, deal.Commission, deal.Swap)
 	}
 	return nil
 }

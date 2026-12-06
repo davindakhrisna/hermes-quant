@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +16,26 @@ import (
 	"hermes-quant/core/internal/breakers"
 	"hermes-quant/core/internal/market"
 )
+
+// TradingDayStart computes the UTC start timestamp of the current trading day
+// anchored to sessionStartUTC ("HH:MM"), per Invariant #5 (trading-day boundary
+// = session start, not midnight). Invalid/empty inputs fall back to 00:00 UTC.
+func TradingDayStart(sessionStartUTC string, now time.Time) time.Time {
+	u := now.UTC()
+	h, m := 0, 0
+	if parts := strings.Split(sessionStartUTC, ":"); len(parts) == 2 {
+		if ph, err1 := strconv.Atoi(parts[0]); err1 == nil && ph >= 0 && ph <= 23 {
+			if pm, err2 := strconv.Atoi(parts[1]); err2 == nil && pm >= 0 && pm <= 59 {
+				h, m = ph, pm
+			}
+		}
+	}
+	boundary := time.Date(u.Year(), u.Month(), u.Day(), h, m, 0, 0, time.UTC)
+	if u.Before(boundary) {
+		boundary = boundary.Add(-24 * time.Hour)
+	}
+	return boundary
+}
 
 type Syncer struct {
 	pool   *pgxpool.Pool
@@ -53,17 +75,25 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	now := time.Now().UTC()
 
 	var halted bool
-	var dayStart, weekStart, peak float64
+	var dayStart, weekStart, peak, dayPnL float64
 	var dayAt, weekAt *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity
+	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at, day_pnl, week_start_equity, week_start_at, peak_equity
 		FROM accounts WHERE id = 1`).
-		Scan(&halted, &dayStart, &dayAt, &weekStart, &weekAt, &peak); err != nil {
+		Scan(&halted, &dayStart, &dayAt, &dayPnL, &weekStart, &weekAt, &peak); err != nil {
 		return err
 	}
 
-	if dayAt == nil || dayAt.UTC().YearDay() != now.YearDay() {
+	var sessionStart string
+	_ = s.pool.QueryRow(ctx, `
+		SELECT wc.session_start_utc
+		FROM workspaces w JOIN workspace_configs wc ON wc.workspace_id = w.id
+		WHERE w.status = 'live' LIMIT 1`).Scan(&sessionStart)
+
+	dayBoundary := TradingDayStart(sessionStart, now)
+	if dayAt == nil || dayAt.UTC().Before(dayBoundary) {
 		dayStart = acc.Equity
 		dayAt = &now
+		dayPnL = 0
 	}
 	if weekAt == nil || now.Sub(*weekAt) >= 7*24*time.Hour {
 		weekStart = acc.Equity
@@ -77,14 +107,25 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		peak = acc.Equity
 	}
 	if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2, day_start_equity = $3,
-		day_start_at = $4, week_start_equity = $5, week_start_at = $6, peak_equity = $7 WHERE id = 1`,
-		acc.Equity, acc.Balance, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
+		day_start_at = $4, day_pnl = $5, week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
+		acc.Equity, acc.Balance, dayStart, dayAt, dayPnL, weekStart, weekAt, peak); err != nil {
 		return err
 	}
 
-	result := breakers.Evaluate(breakers.State{
+	var weeklyDD, killDD float64
+	_ = s.pool.QueryRow(ctx, `SELECT weekly_dd_pct, kill_dd_pct FROM account_guardrails WHERE account_id = 1`).
+		Scan(&weeklyDD, &killDD)
+	if killDD <= 0 {
+		killDD = s.killDD
+	}
+
+	result := breakers.EvaluateWithLimits(breakers.State{
 		Equity: acc.Equity, DayStart: dayStart, WeekStart: weekStart, Peak: peak,
-	}, s.killDD)
+	}, breakers.Limits{
+		WeeklyPct: weeklyDD,
+		ReviewPct: breakers.ReviewPct,
+		KillPct:   killDD,
+	})
 	if result.Review {
 		log.Printf("account: drawdown review band, peak %.2f%% week %.2f%%", result.PeakPct, result.WeekPct)
 	}

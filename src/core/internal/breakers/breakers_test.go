@@ -29,3 +29,14 @@ func TestReviewBand(t *testing.T) {
 		t.Fatalf("expected review only: %+v", r)
 	}
 }
+
+func TestEvaluateWithCustomLimits(t *testing.T) {
+	// Custom tighter 5% weekly limit triggers even though default 8% would not.
+	r := EvaluateWithLimits(
+		State{Equity: 940, DayStart: 940, WeekStart: 1000, Peak: 1000},
+		Limits{WeeklyPct: 5, ReviewPct: 10, KillPct: 15},
+	)
+	if !r.Halt || r.Source != "account-weekly" {
+		t.Fatalf("expected custom weekly halt: %+v", r)
+	}
+}

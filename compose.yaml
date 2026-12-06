@@ -145,6 +145,7 @@ services:
       retries: 3
     environment:
       - CORE_URL=http://core:8080
+      - QDRANT_URL=http://qdrant:6333
     depends_on:
       core:
         condition: service_healthy
@@ -163,6 +164,7 @@ services:
       retries: 3
     environment:
       - CORE_URL=http://core:8080
+      - QDRANT_URL=http://qdrant:6333
       - NEWS_CALENDAR=/app/news/calendar.json
       - NEWS_SOURCE=${NEWS_SOURCE:-forexfactory}
     depends_on:
@@ -190,7 +192,11 @@ services:
       - ./data/hermes:/opt/data
       - ./src/dashboard:/opt/data/plugins/pnl:ro
       - ./src/tools-plugin:/opt/data/plugins/mt5-tools:ro
-      - ./src/skills/strategy-improver:/opt/data/skills/strategy-improver:ro
+      - ./src/skills/quant-doctrine:/opt/data/skills/quant-doctrine:ro
+      - ./src/skills/macro-regime-analyst:/opt/data/skills/macro-regime-analyst:ro
+      - ./src/skills/strategy-architect:/opt/data/skills/strategy-architect:ro
+      - ./src/skills/risk-auditor:/opt/data/skills/risk-auditor:ro
+      - ./src/skills/usd-instrument-playbooks:/opt/data/skills/usd-instrument-playbooks:ro
     ports:
       - "127.0.0.1:9119:9119"
       - "[::1]:9119:9119"
@@ -221,7 +227,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    command: ["/bin/sh", "/scripts/backup-loop.sh"]
+    command: ["/bin/sh", "/scripts/ops/backup-loop.sh"]
     healthcheck:
       test: ["CMD-SHELL", "ls -1t /backups/hermes-quant-*.sql.gz >/dev/null 2>&1 && find /backups -name 'hermes-quant-*.sql.gz' -mmin -1500 | head -1 | grep -q ."]
       interval: 60s

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Register idempotent Hermes native cron jobs for autonomous pull-based RSI
+# and USD macro/RAG curation.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
+HERMES_BIN="/opt/hermes/.venv/bin/hermes"
+
+run_hermes() {
+	docker compose --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
+		"$HERMES_BIN" "$@"
+}
+
+existing=$(run_hermes cron list 2>/dev/null || true)
+
+if ! grep -q "quant-rsi-cycle" <<<"$existing"; then
+	run_hermes cron create "30m" \
+		--name "quant-rsi-cycle" \
+		--deliver local \
+		--catch-up off \
+		--timezone UTC \
+		--skill quant-doctrine \
+		--skill strategy-architect \
+		--skill risk-auditor \
+		--skill usd-instrument-playbooks \
+		"Call quant_rsi_pending with min_sample=30. If pending is false, stop immediately and reply 'NOOP: <reason>'. If pending is true, execute the full strategy-architect workflow (diagnosis, falsification recall, StrategySpec v2 hypothesis, quant_backtest_wfo + 15% perturbation check), then audit with risk-auditor, and call quant_propose_draft ONLY when risk-auditor returns PASS. Never activate workspaces or place orders."
+	echo "setup-cron: created quant-rsi-cycle"
+else
+	echo "setup-cron: quant-rsi-cycle already exists"
+fi
+
+if ! grep -q "quant-macro-curation" <<<"$existing"; then
+	run_hermes cron create "every 4h" \
+		--name "quant-macro-curation" \
+		--deliver local \
+		--catch-up off \
+		--continuity \
+		--timezone UTC \
+		--skill quant-doctrine \
+		--skill macro-regime-analyst \
+		--skill usd-instrument-playbooks \
+		"Run macro-regime-analyst for BTCUSD, USTEC, and XAUUSD. Call quant_macro_bias for each instrument, quant_workspace_live + quant_market_snapshot for the live symbol, and quant_rag_search with a 7-day published_after cutoff. Ingest Grade S/A/B macro_event or market_regime Knowledge Cards via quant_rag_ingest only for material shifts, retract contradicted cards via quant_rag_retract, and report coverage gaps concisely."
+	echo "setup-cron: created quant-macro-curation"
+else
+	echo "setup-cron: quant-macro-curation already exists"
+fi
+
+run_hermes cron list

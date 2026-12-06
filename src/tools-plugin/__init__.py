@@ -1,224 +1,478 @@
-"""Trading tools for the Hermes agent.
+"""Autonomous quant research & RSI tools plugin for the Hermes agent.
 
-Every tool goes through the Go control plane, never to MT5 directly, so risk
-checks, the single-live-workspace invariant and the idempotency ledger apply to
-agent actions exactly as they do to the strategy runner.
-
-There is deliberately no resume tool: an agent can stop trading, only a human
-can start it again.
+Authority ceiling (enforced by omission and by the Go control plane):
+- READ all account state, live workspace config, compact market/VSI snapshots,
+  live-scoped trades, postmortems, macro bias, and Hybrid RAG Knowledge Cards.
+- COMPUTE 5-fixture synthetic validation + Walk-Forward (WFO) backtests.
+- WRITE structured Knowledge Cards (Evidence Contract enforced in code),
+  validated draft workspaces (WFO + Risk-Auditor gate enforced in brain),
+  and emergency account halts.
+- NEVER places discretionary orders, NEVER closes positions, NEVER resumes halts,
+  NEVER edits guardrails, and NEVER activates workspaces.
 """
+
 from __future__ import annotations
 
 import json
 import os
-import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CORE_URL = os.environ.get("HERMES_QUANT_CORE_URL", "http://core:8080")
 BRAIN_URL = os.environ.get("QUANT_BRAIN_URL", "http://brain:8081")
-SESSION_ID = str(int(time.time()))
+
+ALL_FAMILIES = [
+    "donchian-breakout",
+    "mean-reversion",
+    "scalp-momentum",
+    "dv-zscore-regime",
+    "htf-trend-pullback",
+]
+ALL_TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
+USD_INSTRUMENTS = ["BTCUSD", "USTEC", "XAUUSD"]
 
 
-def _request(method: str, path: str, body: dict | None = None) -> dict:
+def _http_json(
+    base: str,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    timeout: float = 10.0,
+) -> dict:
     data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(CORE_URL + path, data=data, method=method)
+    request = urllib.request.Request(base.rstrip("/") + path, data=data, method=method)
     if data is not None:
         request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
         return {"error": exc.read().decode(errors="replace"), "status": exc.code}
-    except Exception as exc:  # noqa: BLE001 - tool output must stay a string
+    except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
         return {"error": str(exc)}
 
 
-def mt5_state(params: dict | None = None) -> str:
-    return json.dumps(_request("GET", "/api/state"))
+def _core(method: str, path: str, body: dict | None = None) -> dict:
+    return _http_json(CORE_URL, method, path, body=body, timeout=10.0)
 
 
-def mt5_bars(params: dict) -> str:
-    symbol = str(params.get("symbol", ""))
-    timeframe = str(params.get("timeframe", "M15"))
-    limit = int(params.get("limit", 10))
-    payload = _request("GET", f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}")
-    bars = payload.get("bars", [])
-    return json.dumps({"count": len(bars), "last": bars[-1] if bars else None, "error": payload.get("error")})
+def _brain(
+    method: str, path: str, body: dict | None = None, timeout: float = 120.0
+) -> dict:
+    return _http_json(BRAIN_URL, method, path, body=body, timeout=timeout)
 
 
-def mt5_place_order(params: dict) -> str:
-    symbol = str(params.get("symbol", ""))
-    side = str(params.get("side", ""))
-    volume = float(params.get("volume", 0))
-    risk_pct = float(params.get("risk_pct", 0.25))
-    sl = float(params.get("sl", 0))
-    tp = float(params.get("tp", 0))
-    state = _request("GET", "/api/state")
-    workspace = state.get("live_workspace_id", 0)
-    if not workspace:
-        return json.dumps({"error": "no live workspace"})
-    if state.get("halted"):
-        return json.dumps({"error": "account halted"})
-    intent = {
-        "workspace_id": workspace,
-        "idem_key": f"agent-{SESSION_ID}-{int(time.time() * 1000)}",
-        "symbol": symbol,
-        "side": side,
-        "volume": volume,
-        "risk_pct": risk_pct,
-        "sl": sl,
-        "tp": tp,
-    }
-    return json.dumps(_request("POST", "/api/intents", intent))
+def quant_state(params: dict | None = None) -> str:
+    return json.dumps(_core("GET", "/api/state"))
 
 
-def _brain_request(payload: dict) -> dict:
-    request = urllib.request.Request(
-        BRAIN_URL + "/backtest",
-        data=json.dumps(payload).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json"},
+def quant_workspace_live(params: dict | None = None) -> str:
+    return json.dumps(_core("GET", "/api/workspace"))
+
+
+def quant_workspaces(params: dict | None = None) -> str:
+    return json.dumps(_core("GET", "/api/workspaces"))
+
+
+def quant_market_snapshot(params: dict) -> str:
+    symbol = urllib.parse.quote(str(params.get("symbol", "")))
+    timeframe = urllib.parse.quote(str(params.get("timeframe", "M15")))
+    limit = min(max(int(params.get("limit", 200)), 50), 500)
+    return json.dumps(
+        _brain(
+            "GET",
+            f"/market/snapshot?symbol={symbol}&timeframe={timeframe}&limit={limit}",
+            timeout=20.0,
+        )
     )
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            return json.loads(response.read() or b"{}")
-    except urllib.error.HTTPError as exc:
-        return {"error": exc.read().decode(errors="replace"), "status": exc.code}
-    except Exception as exc:  # noqa: BLE001 - tool output must stay a string
-        return {"error": str(exc)}
 
 
-def quant_backtest(params: dict) -> str:
+def quant_gate(params: dict | None = None) -> str:
+    return json.dumps(_core("GET", "/api/gate"))
+
+
+def quant_trades(params: dict | None = None) -> str:
+    p = params or {}
+    limit = min(max(int(p.get("limit", 50)), 1), 500)
+    scope = str(p.get("scope", "live"))
+    suffix = f"&scope={urllib.parse.quote(scope)}" if scope else ""
+    return json.dumps(_core("GET", f"/api/trades?limit={limit}{suffix}"))
+
+
+def quant_postmortems(params: dict | None = None) -> str:
+    limit = min(max(int((params or {}).get("limit", 50)), 1), 200)
+    return json.dumps(_core("GET", f"/api/postmortems?limit={limit}"))
+
+
+def quant_macro_bias(params: dict | None = None) -> str:
+    instrument = urllib.parse.quote(
+        str((params or {}).get("instrument", "BTCUSD")).upper()
+    )
+    return json.dumps(
+        _brain("GET", f"/macro/bias?instrument={instrument}", timeout=10.0)
+    )
+
+
+def quant_rag_search(params: dict) -> str:
+    payload = {
+        "query": str(params.get("query", "")),
+        "tickers": params.get("tickers") or [],
+        "card_types": params.get("card_types") or [],
+        "published_after": params.get("published_after") or "",
+        "limit": min(max(int(params.get("limit", 8)), 1), 20),
+        "detail": str(params.get("detail", "summary")),
+    }
+    return json.dumps(_brain("POST", "/rag/search", payload, timeout=15.0))
+
+
+def quant_rag_get(params: dict) -> str:
+    card_id = urllib.parse.quote(str(params.get("card_id", "")), safe="")
+    return json.dumps(_brain("GET", f"/rag/card?id={card_id}", timeout=10.0))
+
+
+def quant_rag_ingest(params: dict) -> str:
+    return json.dumps(_brain("POST", "/rag/ingest", dict(params or {}), timeout=15.0))
+
+
+def quant_rag_retract(params: dict) -> str:
+    return json.dumps(_brain("POST", "/rag/retract", dict(params or {}), timeout=15.0))
+
+
+def quant_backtest_wfo(params: dict) -> str:
     payload = {
         "symbol": str(params.get("symbol", "")),
         "timeframe": str(params.get("timeframe", "M15")),
         "family": str(params.get("family", "donchian-breakout")),
         "params": params.get("params") or {},
-        "limit": int(params.get("limit", 1000)),
+        "folds": int(params.get("folds", 4)),
+        "n_trials": int(params.get("n_trials", 1)),
+        "limit": min(max(int(params.get("limit", 1500)), 160), 3000),
     }
-    return json.dumps(_brain_request(payload))
+    return json.dumps(_brain("POST", "/backtest/wfo", payload, timeout=120.0))
+
+
+def quant_rsi_pending(params: dict | None = None) -> str:
+    min_sample = int((params or {}).get("min_sample", 30))
+    return json.dumps(
+        _brain("GET", f"/rsi/pending?min_sample={min_sample}", timeout=20.0)
+    )
+
+
+def quant_propose_draft(params: dict) -> str:
+    return json.dumps(
+        _brain("POST", "/rsi/propose-draft", dict(params or {}), timeout=120.0)
+    )
 
 
 def mt5_positions(params: dict | None = None) -> str:
-    return json.dumps(_request("GET", "/api/positions"))
-
-
-def mt5_gate(params: dict | None = None) -> str:
-    return json.dumps(_request("GET", "/api/gate"))
-
-
-def mt5_close(params: dict) -> str:
-    ticket = str(params.get("ticket", ""))
-    return json.dumps(_request("POST", f"/api/positions/{ticket}/close", {}))
+    return json.dumps(_core("GET", "/api/positions"))
 
 
 def mt5_halt(params: dict | None = None) -> str:
-    reason = str((params or {}).get("reason", "agent halt"))
-    return json.dumps(_request("POST", "/api/halt", {"reason": reason}))
+    reason = str((params or {}).get("reason", "hermes-agent emergency halt"))
+    return json.dumps(
+        _core("POST", "/api/halt", {"reason": reason, "source": "hermes-agent"})
+    )
 
 
-STATE_SCHEMA = {
-    "name": "mt5_state",
-    "description": "Read the trading control plane state: halted flag, live workspace, equity, open positions and gate progress.",
-    "parameters": {"type": "object", "properties": {}},
-}
-
-BARS_SCHEMA = {
-    "name": "mt5_bars",
-    "description": "Read the most recent recorded bars for a broker symbol from the control plane.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "symbol": {"type": "string", "description": "Broker symbol, e.g. USTECm"},
-            "timeframe": {"type": "string", "enum": ["M1", "M5", "M15", "H1", "H4"]},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+TOOL_SPECS = [
+    (
+        "quant_state",
+        quant_state,
+        {
+            "name": "quant_state",
+            "description": "Read trading control-plane state: halted flag, live_workspace_id, equity, day_pnl, open_positions, and gate progress.",
+            "parameters": {"type": "object", "properties": {}},
         },
-        "required": ["symbol"],
-    },
-}
-
-ORDER_SCHEMA = {
-    "name": "mt5_place_order",
-    "description": (
-        "Place an order through the control plane. Volume is computed from risk_pct and the "
-        "stop distance, never taken from the caller. Rejected when live trading is disabled, "
-        "the account is halted, a position is open, or the session is closed."
     ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "symbol": {"type": "string"},
-            "side": {"type": "string", "enum": ["buy", "sell"]},
-            "volume": {"type": "number", "minimum": 0.01, "description": "Ignored: the control plane derives volume from risk and the stop."},
-            "risk_pct": {"type": "number", "minimum": 0.01, "maximum": 2.0},
-            "sl": {"type": "number", "description": "Absolute stop-loss price; required."},
-            "tp": {"type": "number", "description": "Absolute take-profit price."},
+    (
+        "quant_workspace_live",
+        quant_workspace_live,
+        {
+            "name": "quant_workspace_live",
+            "description": "Read the immutable configuration of the active live workspace (instrument, symbol, timeframe, session UTC, strategy_family, StrategySpec params, targets, daily_dd_pct).",
+            "parameters": {"type": "object", "properties": {}},
         },
-        "required": ["symbol", "side", "volume", "sl"],
-    },
-}
-
-POSITIONS_SCHEMA = {
-    "name": "mt5_positions",
-    "description": "List open positions as the broker reports them, including ticket, symbol, volume and profit.",
-    "parameters": {"type": "object", "properties": {}},
-}
-
-GATE_SCHEMA = {
-    "name": "mt5_gate",
-    "description": "Read the promotion-gate verdict: sample size, expectancy R, profit factor, drawdown and the reasons it fails.",
-    "parameters": {"type": "object", "properties": {}},
-}
-
-CLOSE_SCHEMA = {
-    "name": "mt5_close",
-    "description": (
-        "Close one open position by ticket and record the trade with its R multiple. "
-        "Rejected when live trading is disabled or the ticket is unknown."
     ),
-    "parameters": {
-        "type": "object",
-        "properties": {"ticket": {"type": "string", "description": "Broker position ticket"}},
-        "required": ["ticket"],
-    },
-}
-
-BACKTEST_SCHEMA = {
-    "name": "quant_backtest",
-    "description": (
-        "Run an offline backtest on recorded bars and return full, in-sample and "
-        "out-of-sample metrics. Read-only: it never places orders or creates workspaces."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "symbol": {"type": "string"},
-            "timeframe": {"type": "string", "enum": ["M1", "M5", "M15", "H1", "H4"]},
-            "family": {"type": "string", "enum": ["donchian-breakout", "mean-reversion", "scalp-momentum"]},
-            "params": {"type": "object", "additionalProperties": {"type": "number"}},
-            "limit": {"type": "integer", "minimum": 50, "maximum": 3000},
+    (
+        "quant_workspaces",
+        quant_workspaces,
+        {
+            "name": "quant_workspaces",
+            "description": "List all draft, live, and archived workspaces with status, family, symbol, timeframe, and creator.",
+            "parameters": {"type": "object", "properties": {}},
         },
-        "required": ["symbol"],
-    },
-}
-
-HALT_SCHEMA = {
-    "name": "mt5_halt",
-    "description": "Halt trading immediately and flatten open positions. There is no resume tool; a human resumes from the dashboard.",
-    "parameters": {
-        "type": "object",
-        "properties": {"reason": {"type": "string"}},
-    },
-}
+    ),
+    (
+        "quant_market_snapshot",
+        quant_market_snapshot,
+        {
+            "name": "quant_market_snapshot",
+            "description": "Read a compact market & regime snapshot: live bid/ask/spread, spread_to_atr, symbol_info, latest 5 closed candles, ATR, EMA20/50/200, DV-ZScore + VSI 4-regime, and KDAS Anchored VWAP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {
+                        "type": "string",
+                        "description": "Broker symbol, e.g. BTCUSDm",
+                    },
+                    "timeframe": {"type": "string", "enum": ALL_TIMEFRAMES},
+                    "limit": {"type": "integer", "minimum": 50, "maximum": 500},
+                },
+                "required": ["symbol"],
+            },
+        },
+    ),
+    (
+        "quant_gate",
+        quant_gate,
+        {
+            "name": "quant_gate",
+            "description": "Read the R-multiple evaluation gate verdict for the live workspace (sample size, expectancy R, profit factor, max DD in R, last-50 R).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ),
+    (
+        "quant_trades",
+        quant_trades,
+        {
+            "name": "quant_trades",
+            "description": "Read recent closed trades (default scoped to live workspace) with net R-multiple, commission, swap, and exit_reason.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "scope": {"type": "string", "enum": ["live", ""]},
+                },
+            },
+        },
+    ),
+    (
+        "quant_postmortems",
+        quant_postmortems,
+        {
+            "name": "quant_postmortems",
+            "description": "Read recent 6-class SIL trade postmortems (normal_variance, news_shock, liquidity_slippage, execution_error, regime_shift, logic_bug).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                },
+            },
+        },
+    ),
+    (
+        "quant_macro_bias",
+        quant_macro_bias,
+        {
+            "name": "quant_macro_bias",
+            "description": "Read latest MacroBiasSnapshot for BTCUSD, USTEC, or XAUUSD (Polymarket FOMC odds, BTC derivatives crowding, VSI regime, confidence, stale flag).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "instrument": {"type": "string", "enum": USD_INSTRUMENTS}
+                },
+            },
+        },
+    ),
+    (
+        "quant_rag_search",
+        quant_rag_search,
+        {
+            "name": "quant_rag_search",
+            "description": "Search Hybrid RAG Knowledge Cards (Postgres + Qdrant) with fail-closed published_after freshness filtering. Use summary detail first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "tickers": {"type": "array", "items": {"type": "string"}},
+                    "card_types": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "macro_event",
+                                "market_regime",
+                                "trade_postmortem",
+                                "strategy_hypothesis",
+                                "falsification_lesson",
+                            ],
+                        },
+                    },
+                    "published_after": {
+                        "type": "string",
+                        "description": "ISO-8601 UTC cutoff",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                    "detail": {"type": "string", "enum": ["summary", "full"]},
+                },
+                "required": ["query"],
+            },
+        },
+    ),
+    (
+        "quant_rag_get",
+        quant_rag_get,
+        {
+            "name": "quant_rag_get",
+            "description": "Fetch full structured Knowledge Card details by card_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"card_id": {"type": "string"}},
+                "required": ["card_id"],
+            },
+        },
+    ),
+    (
+        "quant_rag_ingest",
+        quant_rag_ingest,
+        {
+            "name": "quant_rag_ingest",
+            "description": "Ingest a fact-checked structured Knowledge Card. Enforces Evidence Contract (C/D/E sources cannot yield verdict=supported; macro_event requires published_at).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "card_id": {"type": "string"},
+                    "card_type": {"type": "string"},
+                    "title": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "source_grade": {
+                        "type": "string",
+                        "enum": ["S", "A", "B", "C", "D", "E"],
+                    },
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["supported", "contradicted", "mixed", "insufficient"],
+                    },
+                    "tickers": {"type": "array", "items": {"type": "string"}},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "source_url": {"type": "string"},
+                    "core_claims": {"type": "array", "items": {"type": "string"}},
+                    "fact_check": {"type": "object"},
+                    "takeaways": {"type": "array", "items": {"type": "string"}},
+                    "boundaries": {"type": "array", "items": {"type": "string"}},
+                    "published_at": {"type": "string"},
+                    "expires_at": {"type": "string"},
+                },
+                "required": [
+                    "card_type",
+                    "title",
+                    "summary",
+                    "source_grade",
+                    "verdict",
+                ],
+            },
+        },
+    ),
+    (
+        "quant_rag_retract",
+        quant_rag_retract,
+        {
+            "name": "quant_rag_retract",
+            "description": "Retract a falsified Knowledge Card (strips dangling references) and optionally ingest a linked falsification_lesson meta-card.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "card_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "lesson_card": {"type": "object"},
+                },
+                "required": ["card_id", "reason"],
+            },
+        },
+    ),
+    (
+        "quant_backtest_wfo",
+        quant_backtest_wfo,
+        {
+            "name": "quant_backtest_wfo",
+            "description": "Run 5-fixture synthetic validation + rolling Walk-Forward (WFO) R-based backtest + multiple-testing hurdle on recorded bars. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string"},
+                    "timeframe": {"type": "string", "enum": ALL_TIMEFRAMES},
+                    "family": {"type": "string", "enum": ALL_FAMILIES},
+                    "params": {"type": "object"},
+                    "folds": {"type": "integer", "minimum": 2, "maximum": 8},
+                    "n_trials": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "limit": {"type": "integer", "minimum": 160, "maximum": 3000},
+                },
+                "required": ["symbol", "family"],
+            },
+        },
+    ),
+    (
+        "quant_rsi_pending",
+        quant_rsi_pending,
+        {
+            "name": "quant_rsi_pending",
+            "description": "Check deterministic R-based RSI trigger status and pull the Stage-2 diagnostic context packet when an improvement cycle is warranted.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "min_sample": {"type": "integer", "minimum": 10, "maximum": 500}
+                },
+            },
+        },
+    ),
+    (
+        "quant_propose_draft",
+        quant_propose_draft,
+        {
+            "name": "quant_propose_draft",
+            "description": "Submit a StrategySpec v2 candidate to brain's deterministic Stage-4 WFO & synthetic validator gate. Requires explicit risk_audit_verdict='PASS', falsifiable hypothesis, invalidation, and evidence_anchors. Creates a DRAFT workspace only (human activates).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "family": {"type": "string", "enum": ALL_FAMILIES},
+                    "params": {"type": "object"},
+                    "hypothesis": {"type": "string"},
+                    "invalidation": {"type": "string"},
+                    "counter_scenario": {"type": "string"},
+                    "evidence_anchors": {"type": "array", "items": {"type": "string"}},
+                    "risk_audit_verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+                    "risk_audit_notes": {"type": "string"},
+                    "target_wr": {"type": "number"},
+                    "target_rr": {"type": "number"},
+                },
+                "required": [
+                    "family",
+                    "params",
+                    "hypothesis",
+                    "invalidation",
+                    "evidence_anchors",
+                    "risk_audit_verdict",
+                ],
+            },
+        },
+    ),
+    (
+        "mt5_positions",
+        mt5_positions,
+        {
+            "name": "mt5_positions",
+            "description": "Read-only list of open MT5 broker positions including ticket, symbol, volume, SL, TP, and profit.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ),
+    (
+        "mt5_halt",
+        mt5_halt,
+        {
+            "name": "mt5_halt",
+            "description": "Emergency account halt and flatten (source='hermes-agent'). There is no resume tool; only a human resumes from the dashboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string"}},
+            },
+        },
+    ),
+]
 
 
 def register(ctx) -> None:
-    ctx.register_tool(name="mt5_state", toolset="trading", schema=STATE_SCHEMA, handler=mt5_state)
-    ctx.register_tool(name="mt5_bars", toolset="trading", schema=BARS_SCHEMA, handler=mt5_bars)
-    ctx.register_tool(name="mt5_place_order", toolset="trading", schema=ORDER_SCHEMA, handler=mt5_place_order)
-    ctx.register_tool(name="mt5_positions", toolset="trading", schema=POSITIONS_SCHEMA, handler=mt5_positions)
-    ctx.register_tool(name="quant_backtest", toolset="trading", schema=BACKTEST_SCHEMA, handler=quant_backtest)
-    ctx.register_tool(name="mt5_gate", toolset="trading", schema=GATE_SCHEMA, handler=mt5_gate)
-    ctx.register_tool(name="mt5_close", toolset="trading", schema=CLOSE_SCHEMA, handler=mt5_close)
-    ctx.register_tool(name="mt5_halt", toolset="trading", schema=HALT_SCHEMA, handler=mt5_halt)
+    for name, handler, schema in TOOL_SPECS:
+        ctx.register_tool(name=name, toolset="trading", schema=schema, handler=handler)

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hermes-quant/core/internal/account"
@@ -55,6 +57,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
 	mux.HandleFunc("POST /api/intents", s.intent)
 	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
+	mux.HandleFunc("POST /api/positions/{ticket}/modify", s.modifyPosition)
 	mux.HandleFunc("POST /api/positions/close-all", s.closeAllPositions)
 	mux.HandleFunc("POST /api/halt", s.halt)
 	mux.HandleFunc("POST /api/resume", s.resume)
@@ -63,6 +66,12 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/proposals", s.createProposal)
 	mux.HandleFunc("POST /api/proposals/{id}/promote", s.promoteProposal)
 	mux.HandleFunc("POST /api/proposals/{id}/reject", s.rejectProposal)
+	mux.HandleFunc("GET /api/macro/bias", s.getMacroBias)
+	mux.HandleFunc("POST /api/macro/bias", s.recordMacroBias)
+	mux.HandleFunc("GET /api/knowledge/cards", s.listKnowledgeCards)
+	mux.HandleFunc("POST /api/knowledge/cards", s.upsertKnowledgeCard)
+	mux.HandleFunc("GET /api/knowledge/cards/{id}", s.getKnowledgeCard)
+	mux.HandleFunc("POST /api/knowledge/cards/{id}/retract", s.retractKnowledgeCard)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -189,8 +198,32 @@ func (s *Server) trades(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	query := "SELECT ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, closed_at FROM trades ORDER BY closed_at DESC LIMIT $1"
-	rows, err := s.pool.Query(r.Context(), query, limit)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	scope := r.URL.Query().Get("scope")
+	wsRaw := r.URL.Query().Get("workspace_id")
+	switch {
+	case wsRaw != "":
+		wsID, parseErr := strconv.ParseInt(wsRaw, 10, 64)
+		if parseErr != nil || wsID <= 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: invalid workspace_id"))
+			return
+		}
+		rows, err = s.pool.Query(r.Context(), `
+			SELECT ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, commission, swap, closed_at
+			FROM trades WHERE workspace_id = $1 ORDER BY closed_at DESC LIMIT $2`, wsID, limit)
+	case scope == "live":
+		rows, err = s.pool.Query(r.Context(), `
+			SELECT t.ticket, t.symbol, t.side, t.volume, t.open_price, t.close_price, t.pnl, t.r_multiple, t.exit_reason, t.commission, t.swap, t.closed_at
+			FROM trades t JOIN workspaces w ON w.id = t.workspace_id
+			WHERE w.status = 'live' ORDER BY t.closed_at DESC LIMIT $1`, limit)
+	default:
+		rows, err = s.pool.Query(r.Context(), `
+			SELECT ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, commission, swap, closed_at
+			FROM trades ORDER BY closed_at DESC LIMIT $1`, limit)
+	}
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -200,16 +233,17 @@ func (s *Server) trades(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, limit)
 	for rows.Next() {
 		var ticket, symbol, side, reason string
-		var volume, openPrice, closePrice, pnl, r float64
+		var volume, openPrice, closePrice, pnl, rMult, commission, swap float64
 		var closed time.Time
-		if err := rows.Scan(&ticket, &symbol, &side, &volume, &openPrice, &closePrice, &pnl, &r, &reason, &closed); err != nil {
+		if err := rows.Scan(&ticket, &symbol, &side, &volume, &openPrice, &closePrice, &pnl, &rMult, &reason, &commission, &swap, &closed); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		out = append(out, map[string]any{
 			"ticket": ticket, "symbol": symbol, "side": side, "volume": volume,
 			"open_price": openPrice, "close_price": closePrice,
-			"pnl": pnl, "r_multiple": r, "exit_reason": reason,
+			"pnl": pnl, "r_multiple": rMult, "exit_reason": reason,
+			"commission": commission, "swap": swap,
 			"closed_at": closed.UTC().Format(time.RFC3339),
 		})
 	}
@@ -441,6 +475,97 @@ func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	ticket := r.PathValue("ticket")
+	id, err := strconv.ParseInt(ticket, 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var body struct {
+		SL *float64 `json:"sl"`
+		TP *float64 `json:"tp"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.SL == nil && body.TP == nil {
+		writeErr(w, http.StatusBadRequest, errors.New("api: sl or tp required"))
+		return
+	}
+	var symbol, side string
+	var curSL, curTP float64
+	err = s.pool.QueryRow(r.Context(),
+		"SELECT symbol, side, sl, tp FROM positions WHERE ticket = $1", ticket).
+		Scan(&symbol, &side, &curSL, &curTP)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, errors.New("api: position not found"))
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	newSL, newTP := curSL, curTP
+	if body.SL != nil {
+		if *body.SL <= 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: stop loss must be positive"))
+			return
+		}
+		newSL = *body.SL
+	}
+	if body.TP != nil {
+		if *body.TP < 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: take profit must be non-negative"))
+			return
+		}
+		newTP = *body.TP
+	}
+	tick, err := s.market.Price(r.Context(), symbol)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if side == "buy" {
+		if newSL >= tick.Bid {
+			writeErr(w, http.StatusBadRequest, errors.New("api: buy stop loss must be below current bid"))
+			return
+		}
+		if newTP > 0 && newTP <= tick.Bid {
+			writeErr(w, http.StatusBadRequest, errors.New("api: buy take profit must be above current bid"))
+			return
+		}
+	} else {
+		if newSL <= tick.Ask {
+			writeErr(w, http.StatusBadRequest, errors.New("api: sell stop loss must be above current ask"))
+			return
+		}
+		if newTP > 0 && newTP >= tick.Ask {
+			writeErr(w, http.StatusBadRequest, errors.New("api: sell take profit must be below current ask"))
+			return
+		}
+	}
+	res, err := s.market.Modify(r.Context(), id, newSL, newTP)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if res.Retcode != 0 && res.Retcode != 10009 {
+		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("api: broker rejected modify, retcode %d (%s)", res.Retcode, res.Comment))
+		return
+	}
+	if _, err := s.pool.Exec(r.Context(), "UPDATE positions SET sl = $1, tp = $2 WHERE ticket = $3", newSL, newTP, ticket); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "sl": newSL, "tp": newTP})
 }
 
 func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
@@ -949,6 +1074,25 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		if req.Side == "sell" {
 			entry = tick.Bid
 		}
+		if req.Side == "buy" {
+			if req.SL >= entry {
+				writeErr(w, http.StatusBadRequest, errors.New("api: buy stop loss must be below entry"))
+				return
+			}
+			if req.TP > 0 && req.TP <= entry {
+				writeErr(w, http.StatusBadRequest, errors.New("api: buy take profit must be above entry"))
+				return
+			}
+		} else if req.Side == "sell" {
+			if req.SL <= entry {
+				writeErr(w, http.StatusBadRequest, errors.New("api: sell stop loss must be above entry"))
+				return
+			}
+			if req.TP > 0 && req.TP >= entry {
+				writeErr(w, http.StatusBadRequest, errors.New("api: sell take profit must be below entry"))
+				return
+			}
+		}
 		volume, err := sizing.Volume(equity, req.RiskPct, entry, req.SL,
 			info.TickSize, info.TickValue, info.VolumeStep, info.VolumeMin, info.VolumeMax)
 		if err != nil {
@@ -959,6 +1103,7 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		req.TickSize = info.TickSize
 		req.TickValue = info.TickValue
 		req.Volume = volume
+		req.EffectiveRiskPct = sizing.ActualRiskPct(equity, volume, entry, req.SL, info.TickSize, info.TickValue)
 	}
 	res, err := s.gw.PlaceIntent(r.Context(), req)
 	if err != nil {

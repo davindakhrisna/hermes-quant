@@ -1,8 +1,21 @@
 name: mt5-tools
-version: "0.1.0"
-description: "Trading control-plane tools: read state and bars, place a gated order, halt."
+version: "0.2.0"
+description: "Autonomous quant research, macro/RAG, WFO validation, RSI draft proposal, and emergency halt tools. Never places discretionary orders, never activates workspaces, never resumes halts."
 provides_tools:
-  - mt5_state
-  - mt5_bars
-  - mt5_place_order
+  - quant_state
+  - quant_workspace_live
+  - quant_workspaces
+  - quant_market_snapshot
+  - quant_gate
+  - quant_trades
+  - quant_postmortems
+  - quant_macro_bias
+  - quant_rag_search
+  - quant_rag_get
+  - quant_rag_ingest
+  - quant_rag_retract
+  - quant_backtest_wfo
+  - quant_rsi_pending
+  - quant_propose_draft
+  - mt5_positions
   - mt5_halt

@@ -97,7 +97,7 @@ is never edited in place.
 
 ## Agent tools
 
-`scripts/agent.sh "use mt5_state and report the equity"` runs a one-shot query as
+`scripts/agent/agent.sh "use mt5_state and report the equity"` runs a one-shot query as
 the runtime user. Tools: `mt5_state`, `mt5_bars`, `mt5_place_order` (stop loss
 required), `mt5_positions`, `mt5_close`, `mt5_gate`, `mt5_halt`, and
 `quant_backtest` (read-only metrics from recorded bars). There is no resume tool.
@@ -118,11 +118,11 @@ No paid feed and no personal API key is required for either lane.
 ## Scripts
 
 ```bash
-scripts/verify.sh        # config, fail-loud env, loopback ports, health, theme
-E2E_CONFIRM=yes scripts/e2e-isolated.sh   # full lifecycle on a scratch database
-scripts/backup.sh        # pg_dump into backups/, keeps seven dumps
-scripts/agent.sh "..."   # one-shot Hermes query
-scripts/check-theme.sh   # dashboard plugin carries no palette
+scripts/verify/verify.sh        # config, fail-loud env, loopback ports, health, theme
+E2E_CONFIRM=yes scripts/test/e2e-isolated.sh   # full lifecycle on a scratch database
+scripts/ops/backup.sh        # pg_dump into backups/, keeps seven dumps
+scripts/agent/agent.sh "..."   # one-shot Hermes query
+scripts/verify/check-theme.sh   # dashboard plugin carries no palette
 ```
 
 Tests:
@@ -172,8 +172,8 @@ executes on the MT5 account (demo or live).
 - Backups: the `backup` service dumps the database daily into `backups/` and keeps
   seven files only after `gzip -t` confirms the dump is readable; it is healthy
   only while a dump newer than 25 hours exists
-- `scripts/backup.sh` does the same on demand
-- Restore: `scripts/restore.sh <dump> <db_with_restore_in_name>` rebuilds a scratch
+- `scripts/ops/backup.sh` does the same on demand
+- Restore: `scripts/ops/restore.sh <dump> <db_with_restore_in_name>` rebuilds a scratch
   database and reports its table count
 - Migrations: recorded in `schema_migrations`; each file runs once, in a transaction
 - Bars: 5,000 most recent per symbol/timeframe, pruned every 30 minutes
@@ -186,16 +186,16 @@ executes on the MT5 account (demo or live).
 ## Production checks
 
 ```bash
-scripts/health.sh           # every container healthy, core metrics fresh, bars recent
-scripts/watchdog.sh         # cron-friendly: restart the services that are down
-scripts/security-check.sh   # secrets untracked, loopback only, images pinned
-scripts/restore.sh <dump> <scratch_db>                # verify a dump safely
-scripts/loadtest.sh 50000                             # time SQL on a scratch DB
-scripts/loadtest-api.sh 200000                        # time API endpoints against a scratch DB
-scripts/loadtest-orders.sh 200                         # stress the order path with the fake broker
-scripts/daily-summary.sh                               # one-line status, also sent via the webhook
-scripts/agent-smoke.sh                                 # agent loads the skill and calls quant_backtest
-CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
+scripts/ops/health.sh           # every container healthy, core metrics fresh, bars recent
+scripts/ops/watchdog.sh         # cron-friendly: restart the services that are down
+scripts/verify/security-check.sh   # secrets untracked, loopback only, images pinned
+scripts/ops/restore.sh <dump> <scratch_db>                # verify a dump safely
+scripts/test/loadtest.sh 50000                             # time SQL on a scratch DB
+scripts/test/loadtest-api.sh 200000                        # time API endpoints against a scratch DB
+scripts/test/loadtest-orders.sh 200                         # stress the order path with the fake broker
+scripts/ops/daily-summary.sh                               # one-line status, also sent via the webhook
+scripts/verify/agent-smoke.sh                                 # agent loads the skill and calls quant_backtest
+CONFIRM_RESTORE=yes scripts/ops/restore-live.sh <dump>    # destructive emergency restore
 ```
 
 CI runs shellcheck, `go vet`/`go test`, both Python test suites and

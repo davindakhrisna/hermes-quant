@@ -83,3 +83,27 @@ func TestInvalidLimitsFailClosed(t *testing.T) {
 		t.Fatal("expected denial with invalid limits")
 	}
 }
+
+func TestDeniesMinVolumeOvershoot(t *testing.T) {
+	s := baseState()
+	// MaxRiskPct = 0.5 -> 15% overshoot ceiling is 0.575%.
+	if d := Check(s, Order{RiskPct: 0.25, EffectiveRiskPct: 0.55}); !d.Allow {
+		t.Fatalf("expected allow within 15%% tolerance, got %q", d.Reason)
+	}
+	if d := Check(s, Order{RiskPct: 0.25, EffectiveRiskPct: 1.05}); d.Allow {
+		t.Fatal("expected denial when min-volume risk exceeds budget")
+	}
+}
+
+func TestDeniesConsecutiveLosses(t *testing.T) {
+	s := baseState()
+	s.Limits.MaxConsecLosses = 3
+	s.ConsecLosses = 2
+	if d := Check(s, Order{RiskPct: 0.25}); !d.Allow {
+		t.Fatalf("expected allow at 2/3 consecutive losses, got %q", d.Reason)
+	}
+	s.ConsecLosses = 3
+	if d := Check(s, Order{RiskPct: 0.25}); d.Allow {
+		t.Fatal("expected denial at 3/3 consecutive losses")
+	}
+}

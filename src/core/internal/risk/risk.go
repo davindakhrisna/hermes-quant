@@ -19,9 +19,10 @@ func Deny(reason string) Decision { return Decision{Allow: false, Reason: reason
 // Limits are the configured guardrails. Zero values are invalid on purpose:
 // a missing limit must be an explicit configuration error, not a silent allow.
 type Limits struct {
-	MaxRiskPct   float64
-	DailyDDPct   float64
-	MaxPositions int
+	MaxRiskPct      float64
+	DailyDDPct      float64
+	MaxPositions    int
+	MaxConsecLosses int
 }
 
 func (l Limits) Validate() error {
@@ -56,18 +57,24 @@ func (s Session) Contains(t time.Time) bool {
 
 // Order is the subset of the intent the risk engine needs.
 type Order struct {
-	RiskPct float64
+	RiskPct          float64
+	EffectiveRiskPct float64
 }
 
 // State is the account snapshot the checks run against.
 type State struct {
-	Equity       float64
-	DayPnL       float64
+	Equity        float64
+	DayPnL        float64
 	OpenPositions int
-	Now          time.Time
-	Session      Session
-	Limits       Limits
+	ConsecLosses  int
+	Now           time.Time
+	Session       Session
+	Limits        Limits
 }
+
+// MaxMinVolumeOvershoot is the maximum allowed ratio of realized risk (after
+// clamping to broker volume_min) over MaxRiskPct before the order is denied.
+const MaxMinVolumeOvershoot = 1.15
 
 // Check runs every gate in a fixed order. The first denial wins and the reason
 // is machine-readable.
@@ -91,11 +98,17 @@ func Check(state State, order Order) Decision {
 			return Deny(fmt.Sprintf("risk:daily-dd %.2f%% >= %.2f%%", dayLossPct, state.Limits.DailyDDPct))
 		}
 	}
+	if state.Limits.MaxConsecLosses > 0 && state.ConsecLosses >= state.Limits.MaxConsecLosses {
+		return Deny(fmt.Sprintf("risk:consec-losses %d >= %d", state.ConsecLosses, state.Limits.MaxConsecLosses))
+	}
 	if order.RiskPct <= 0 {
 		return Deny("risk:risk-pct-missing")
 	}
 	if order.RiskPct > state.Limits.MaxRiskPct {
 		return Deny(fmt.Sprintf("risk:risk-pct %.3f%% > %.3f%%", order.RiskPct, state.Limits.MaxRiskPct))
+	}
+	if order.EffectiveRiskPct > 0 && order.EffectiveRiskPct > state.Limits.MaxRiskPct*MaxMinVolumeOvershoot {
+		return Deny(fmt.Sprintf("risk:min-volume-exceeds-budget %.3f%% > %.3f%%", order.EffectiveRiskPct, state.Limits.MaxRiskPct*MaxMinVolumeOvershoot))
 	}
 	return Allow()
 }

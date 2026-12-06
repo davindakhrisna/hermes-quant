@@ -1,9 +1,11 @@
 """Minimal client for the control plane API (stdlib only)."""
+
 from __future__ import annotations
 
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
@@ -23,8 +25,29 @@ def state() -> dict:
     return _request("GET", "/api/state")
 
 
+def settings() -> dict:
+    return _request("GET", "/api/settings")
+
+
+def positions() -> list[dict]:
+    return _request("GET", "/api/positions")["positions"]
+
+
+def modify_position(
+    ticket: str | int, sl: float | None = None, tp: float | None = None
+) -> dict:
+    body: dict[str, float] = {}
+    if sl is not None:
+        body["sl"] = sl
+    if tp is not None:
+        body["tp"] = tp
+    return _request("POST", f"/api/positions/{ticket}/modify", body)
+
+
 def bars(symbol: str, timeframe: str, limit: int = 300) -> list[dict]:
-    return _request("GET", f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}")["bars"]
+    return _request(
+        "GET", f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}"
+    )["bars"]
 
 
 def symbol(name: str) -> dict:
@@ -40,9 +63,15 @@ def price(name: str) -> dict:
 
 
 def create_workspace(name: str, config: dict, created_by: str = "rsi-agent") -> dict:
-    return _request("POST", "/api/workspaces", {
-        "name": name, "created_by": created_by, "config": config,
-    })
+    return _request(
+        "POST",
+        "/api/workspaces",
+        {
+            "name": name,
+            "created_by": created_by,
+            "config": config,
+        },
+    )
 
 
 def delete_workspace(workspace_id: int) -> dict:
@@ -58,13 +87,20 @@ def record_rsi_cycle(row: dict) -> dict:
 
 
 def create_proposal(workspace_id: int, config: dict, metrics: dict) -> dict:
-    return _request("POST", "/api/proposals", {
-        "workspace_id": workspace_id, "config": config, "metrics": metrics,
-    })
+    return _request(
+        "POST",
+        "/api/proposals",
+        {
+            "workspace_id": workspace_id,
+            "config": config,
+            "metrics": metrics,
+        },
+    )
 
 
-def trades(limit: int = 200) -> list[dict]:
-    return _request("GET", f"/api/trades?limit={limit}")["trades"]
+def trades(limit: int = 200, scope: str = "") -> list[dict]:
+    suffix = f"&scope={scope}" if scope else ""
+    return _request("GET", f"/api/trades?limit={limit}{suffix}")["trades"]
 
 
 def postmortems(limit: int = 200) -> list[dict]:
@@ -85,3 +121,44 @@ def halt(reason: str, source: str = "news") -> dict:
 
 def resume(source: str = "news") -> dict:
     return _request("POST", "/api/resume", {"source": source})
+
+
+def macro_bias(instrument: str = "BTCUSD") -> dict:
+    q = urllib.parse.quote(instrument.upper())
+    return _request("GET", f"/api/macro/bias?instrument={q}")
+
+
+def record_macro_bias(snapshot: dict) -> dict:
+    return _request("POST", "/api/macro/bias", snapshot)
+
+
+def knowledge_cards(
+    status: str = "active",
+    card_type: str = "",
+    ticker: str = "",
+    published_after: str = "",
+    limit: int = 100,
+) -> list[dict]:
+    params: dict[str, str | int] = {"status": status, "limit": limit}
+    if card_type:
+        params["card_type"] = card_type
+    if ticker:
+        params["ticker"] = ticker
+    if published_after:
+        params["published_after"] = published_after
+    qs = urllib.parse.urlencode(params)
+    return _request("GET", f"/api/knowledge/cards?{qs}")["cards"]
+
+
+def knowledge_card(card_id: str) -> dict:
+    q = urllib.parse.quote(card_id, safe="")
+    return _request("GET", f"/api/knowledge/cards/{q}")
+
+
+def upsert_knowledge_card(card: dict) -> dict:
+    return _request("POST", "/api/knowledge/cards", card)
+
+
+def retract_knowledge_card(card_id: str, reason: str) -> dict:
+    q = urllib.parse.quote(card_id, safe="")
+    return _request("POST", f"/api/knowledge/cards/{q}/retract", {"reason": reason})

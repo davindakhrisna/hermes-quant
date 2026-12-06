@@ -1,32 +1,48 @@
-"""Strategy runner: turns recorded bars into dry-run intents.
+"""Strategy runner: turns closed recorded bars into risk-sized intents.
 
-It never places a live order unless PAPER=0 is set explicitly, and it refuses to
-act while a position is open or the account is halted.
+Execution is gated by account_guardrails.allow_live in the control plane;
+the runner refuses to act while a position is open or the account is halted.
 """
+
 from __future__ import annotations
 
+import math
 import os
 import time
-
-import math
 
 import core_client
 import postmortem
 import propose
 import rsi
-from engine import Bar
+from engine import Bar, compute_managed_sl
+from indicators.common import atr_last
+from strategies.spec import parse_strategy_spec
 from strategy import make_strategy
 
 INTERVAL_SECONDS = float(os.environ.get("RUNNER_INTERVAL", "30"))
 RISK_PCT = 0.25
-TIMEFRAME_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
+TIMEFRAME_SECONDS = {
+    "M1": 60,
+    "M5": 300,
+    "M15": 900,
+    "M30": 1800,
+    "H1": 3600,
+    "H4": 14400,
+    "D1": 86400,
+}
 POLL_BY_TIMEFRAME = {"M1": 5.0, "M5": 10.0}
 
 
 def to_bars(rows: list[dict]) -> list[Bar]:
     return [
-        Bar(ts=int(r["ts"]), open=float(r["open"]), high=float(r["high"]),
-            low=float(r["low"]), close=float(r["close"]))
+        Bar(
+            ts=int(r["ts"]),
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+            volume=int(r.get("volume", 0)),
+        )
         for r in rows
     ]
 
@@ -55,9 +71,15 @@ def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 1.5) ->
     return now_ts - last_ts <= span * grace + 60
 
 
-def position_size(equity: float, risk_pct: float, stop_distance: float,
-                  tick_size: float, tick_value: float, volume_step: float,
-                  volume_min: float) -> float:
+def position_size(
+    equity: float,
+    risk_pct: float,
+    stop_distance: float,
+    tick_size: float,
+    tick_value: float,
+    volume_step: float,
+    volume_min: float,
+) -> float:
     """Lots that risk exactly risk_pct of equity at the given stop distance."""
     if min(equity, risk_pct, stop_distance, tick_size, tick_value, volume_step) <= 0:
         return 0.0
@@ -68,7 +90,9 @@ def position_size(equity: float, risk_pct: float, stop_distance: float,
     return round(max(stepped, volume_min), 8)
 
 
-def should_act(state: dict, last_bar_ts: int, last_acted_ts: int | None, signal: int) -> bool:
+def should_act(
+    state: dict, last_bar_ts: int, last_acted_ts: int | None, signal: int
+) -> bool:
     if state.get("halted"):
         return False
     if not state.get("live_workspace_id"):
@@ -80,12 +104,154 @@ def should_act(state: dict, last_bar_ts: int, last_acted_ts: int | None, signal:
     return last_acted_ts != last_bar_ts
 
 
+def effective_risk_pct(workspace: dict, guardrails: dict | None = None) -> float:
+    """Resolve per-trade risk_pct bounded by account_guardrails.max_risk_pct."""
+    params = workspace.get("params") or {}
+    requested = RISK_PCT
+    try:
+        if float(params.get("risk_pct", 0)) > 0:
+            requested = float(params["risk_pct"])
+    except (TypeError, ValueError):
+        requested = RISK_PCT
+    if guardrails and float(guardrails.get("max_risk_pct", 0)) > 0:
+        cap = float(guardrails["max_risk_pct"])
+        return min(requested, cap)
+    return requested
+
+
+def build_intent(
+    workspace: dict,
+    current: dict,
+    symbol: dict,
+    tick: dict | None,
+    strategy,
+    stop_distance: float,
+    last_ts: int,
+    signal: int,
+    fallback_close: float,
+    risk_pct: float,
+) -> dict | None:
+    """Build an order intent using live broker tick and configured reward_ratio."""
+    volume = position_size(
+        current["equity"],
+        risk_pct,
+        stop_distance,
+        symbol["tick_size"],
+        symbol["tick_value"],
+        symbol["volume_step"],
+        symbol["volume_min"],
+    )
+    if volume <= 0:
+        return None
+    side = "buy" if signal > 0 else "sell"
+    direction = 1 if side == "buy" else -1
+    if tick is not None:
+        entry = float(tick["ask"]) if side == "buy" else float(tick["bid"])
+    else:
+        entry = fallback_close
+    if entry <= 0:
+        return None
+    rr = float(
+        getattr(strategy, "reward_ratio", 0.0) or workspace.get("target_rr", 2.0)
+    )
+    if rr <= 0:
+        rr = 2.0
+    digits = int(symbol["digits"])
+    return {
+        "workspace_id": current["live_workspace_id"],
+        "idem_key": f"runner-{last_ts}-{side}",
+        "symbol": workspace["symbol"],
+        "side": side,
+        "volume": volume,
+        "risk_pct": risk_pct,
+        "sl": round(entry - direction * stop_distance, digits),
+        "tp": round(entry + direction * rr * stop_distance, digits),
+    }
+
+
+def apply_macro_bias_filter(
+    signal: int,
+    macro_snapshot: dict | None,
+    mode: str = "none",
+    threshold: float = 0.45,
+    min_confidence: float = 0.30,
+) -> tuple[int, str]:
+    """Gate opposing entries when fresh, high-confidence macro bias contradicts signal.
+
+    Fail-safe: if macro_snapshot is missing, stale, or low-confidence, returns
+    the original signal unchanged so an upstream outage never paralyzes trading.
+    """
+    if signal == 0 or mode != "filter_opposing" or not macro_snapshot:
+        return signal, ""
+    if macro_snapshot.get("stale"):
+        return signal, ""
+    conf = float(macro_snapshot.get("confidence") or 0.0)
+    if conf < min_confidence:
+        return signal, ""
+    bias = float(macro_snapshot.get("directional_bias") or 0.0)
+    if signal == 1 and bias <= -abs(threshold):
+        return 0, f"macro_filter_blocked_long(bias={bias:+.2f}, conf={conf:.2f})"
+    if signal == -1 and bias >= abs(threshold):
+        return 0, f"macro_filter_blocked_short(bias={bias:+.2f}, conf={conf:.2f})"
+    return signal, ""
+
+
+def manage_open_positions(
+    client,
+    workspace: dict,
+    strategy,
+    bars: list[Bar],
+    initial_stops: dict[str, float],
+) -> int:
+    """Apply BE & ATR trailing stop updates to open positions matching workspace symbol."""
+    be_trigger_r = float(getattr(strategy, "be_trigger_r", 0.0) or 0.0)
+    trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
+    if be_trigger_r <= 0 and trail_atr <= 0:
+        return 0
+    positions = client.positions()
+    if not positions:
+        return 0
+    symbol_info = client.symbol(workspace["symbol"])
+    digits = int(symbol_info["digits"])
+    atr_period = int(getattr(strategy, "atr_period", 14) or 14)
+    curr_atr = atr_last(bars, atr_period) if trail_atr > 0 else 0.0
+    ref_close = bars[-1].close
+    updated = 0
+    for pos in positions:
+        if pos.get("symbol") != workspace["symbol"]:
+            continue
+        ticket = str(pos["ticket"])
+        side = 1 if int(pos.get("type", 0)) == 0 else -1
+        entry = float(pos.get("price_open", 0.0) or 0.0)
+        cur_sl = float(pos.get("sl", 0.0) or 0.0)
+        if entry <= 0 or cur_sl <= 0:
+            continue
+        init_stop = initial_stops.setdefault(ticket, cur_sl)
+        new_sl = compute_managed_sl(
+            side=side,
+            entry=entry,
+            initial_stop=init_stop,
+            current_sl=cur_sl,
+            reference_price=ref_close,
+            current_atr=curr_atr,
+            be_trigger_r=be_trigger_r,
+            trail_atr=trail_atr,
+        )
+        if new_sl is not None:
+            rounded = round(new_sl, digits)
+            if abs(rounded - cur_sl) >= float(symbol_info["tick_size"]):
+                client.modify_position(ticket, sl=rounded)
+                updated += 1
+    return updated
+
+
 def main() -> int:
     last_acted: int | None = None
     last_review = 0.0
     last_proposal = 0.0
     last_rsi = 0.0
     interval = INTERVAL_SECONDS
+    initial_stops: dict[str, float] = {}
     while True:
         try:
             if time.time() - last_proposal >= 21600:
@@ -94,7 +260,7 @@ def main() -> int:
                     selected = propose.generate(core_client)
                     if selected:
                         print(f"runner: proposals quarantined={selected}", flush=True)
-                except Exception as exc:  # noqa: BLE001 - research side-job
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
                     print(f"runner: proposal skipped ({exc})", flush=True)
             if time.time() - last_review >= 300:
                 last_review = time.time()
@@ -102,58 +268,109 @@ def main() -> int:
                     new_rows = postmortem.review(core_client)
                     if new_rows:
                         print(f"runner: postmortems recorded={new_rows}", flush=True)
-                except Exception as exc:  # noqa: BLE001 - research side-job
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
                     print(f"runner: postmortem skipped ({exc})", flush=True)
             if time.time() - last_rsi >= 300:
                 last_rsi = time.time()
                 try:
-                    promoted = rsi.run(core_client)
-                    if promoted:
-                        print(f"runner: rsi promoted workspace {promoted}", flush=True)
-                except Exception as exc:  # noqa: BLE001 - research side-job
-                    print(f"runner: rsi skipped ({exc})", flush=True)
+                    pending = rsi.evaluate_rsi_trigger(core_client)
+                    if pending.get("pending"):
+                        print(
+                            f"runner: rsi pending for hermes ({pending.get('trigger_reasons')})",
+                            flush=True,
+                        )
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                    print(f"runner: rsi check skipped ({exc})", flush=True)
             current = core_client.state()
             workspace = core_client.workspace()
             interval = poll_seconds(workspace)
-            snapshot = core_client.bars(workspace["symbol"], workspace["timeframe"], 300)
+            snapshot = core_client.bars(
+                workspace["symbol"], workspace["timeframe"], 300
+            )
             if not snapshot:
                 time.sleep(interval)
                 continue
-            strategy = make_strategy(workspace.get("params"), workspace.get("strategy_family") or "donchian-breakout")
+            strategy = make_strategy(
+                workspace.get("params"),
+                workspace.get("strategy_family") or "donchian-breakout",
+            )
             last_ts = int(snapshot[-1]["ts"])
             if not bars_fresh(last_ts, int(time.time()), workspace["timeframe"]):
                 print(f"runner: stale bars last={last_ts}, skipping", flush=True)
                 time.sleep(interval)
                 continue
+            if current.get("open_positions", 0) > 0:
+                try:
+                    moved = manage_open_positions(
+                        core_client,
+                        workspace,
+                        strategy,
+                        to_bars(snapshot),
+                        initial_stops,
+                    )
+                    if moved:
+                        print(
+                            f"runner: tightened SL on {moved} position(s)", flush=True
+                        )
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                    print(f"runner: manage positions skipped ({exc})", flush=True)
+            else:
+                initial_stops.clear()
             signal = signal_for(snapshot, strategy)
+            if signal != 0:
+                spec = parse_strategy_spec(
+                    workspace.get("params"),
+                    workspace.get("strategy_family") or "donchian-breakout",
+                )
+                if spec.regime_filter.macro_bias_mode == "filter_opposing":
+                    try:
+                        macro_snap = core_client.macro_bias(
+                            str(workspace.get("instrument") or "BTCUSD")
+                        )
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        macro_snap = None
+                    signal, macro_note = apply_macro_bias_filter(
+                        signal,
+                        macro_snap,
+                        mode=spec.regime_filter.macro_bias_mode,
+                        threshold=spec.regime_filter.macro_bias_threshold,
+                    )
+                    if macro_note:
+                        print(f"runner: {macro_note}", flush=True)
             if should_act(current, last_ts, last_acted, signal):
                 symbol = core_client.symbol(workspace["symbol"])
                 stop_distance = strategy.stop_distance(to_bars(snapshot))
-                volume = position_size(
-                    current["equity"], RISK_PCT, stop_distance,
-                    symbol["tick_size"], symbol["tick_value"],
-                    symbol["volume_step"], symbol["volume_min"],
+                try:
+                    guardrails = core_client.settings()
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    guardrails = None
+                try:
+                    tick = core_client.price(workspace["symbol"])
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    tick = None
+                risk_pct = effective_risk_pct(workspace, guardrails)
+                intent = build_intent(
+                    workspace,
+                    current,
+                    symbol,
+                    tick,
+                    strategy,
+                    stop_distance,
+                    last_ts,
+                    signal,
+                    float(snapshot[-1]["close"]),
+                    risk_pct,
                 )
-                if volume > 0:
-                    side = "buy" if signal > 0 else "sell"
-                    price = float(snapshot[-1]["close"])
-                    direction = 1 if side == "buy" else -1
-                    intent = {
-                        "workspace_id": current["live_workspace_id"],
-                        "idem_key": f"runner-{last_ts}-{side}",
-                        "symbol": workspace["symbol"],
-                        "side": side,
-                        "volume": volume,
-                        "risk_pct": RISK_PCT,
-                        "sl": round(price - direction * stop_distance, symbol["digits"]),
-                        "tp": round(price + direction * 2 * stop_distance, symbol["digits"]),
-                    }
+                if intent is not None:
                     result = core_client.place(intent)
-                    print(f"runner: {side} vol={volume} bar={last_ts} -> {result.get('state')}", flush=True)
+                    print(
+                        f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> {result.get('state')}",
+                        flush=True,
+                    )
                     last_acted = last_ts
-        except Exception as exc:  # noqa: BLE001 - the runner must survive a broken call
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
             print(f"runner: {exc}", flush=True)
-        time.sleep(INTERVAL_SECONDS)
+        time.sleep(interval)
     return 0
 
 

@@ -3,6 +3,12 @@ RUN useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY *.py ./
 COPY news ./news
+COPY indicators ./indicators
+COPY strategies ./strategies
+COPY backtest ./backtest
+COPY macro ./macro
+COPY knowledge ./knowledge
+COPY rsi ./rsi
 RUN chmod -R a+rX /app
 USER app
 EXPOSE 8081

@@ -9,14 +9,21 @@ import json
 import math
 import os
 import sys
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import core_client
+from backtest.wfo import evaluate_wfo_gate, walk_forward
 from engine import Bar, Costs, run
+from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
+from rsi import build_market_snapshot, evaluate_rsi_trigger, propose_draft_via_gate
+from strategies.families import ALL_FAMILIES
+from strategies.validator import validate_strategy
 from strategy import make_strategy
 
-VERSION = "0.1.0"
-FAMILIES = ("donchian-breakout", "mean-reversion", "scalp-momentum")
+VERSION = "0.4.0"
+FAMILIES = ALL_FAMILIES
 
 
 def summarize(result) -> dict:
@@ -27,6 +34,7 @@ def summarize(result) -> dict:
         "profit_factor": 999.0 if not math.isfinite(ratio) else round(ratio, 3),
         "win_rate": round(result.win_rate, 1),
         "max_drawdown_pct": round(result.max_drawdown_pct, 2),
+        "max_drawdown_r": round(result.max_drawdown_r, 2),
     }
 
 
@@ -41,33 +49,195 @@ def backtest(payload: dict) -> dict:
     if family not in FAMILIES:
         raise ValueError(f"unknown family {family!r}")
     if not isinstance(params, dict):
-        raise ValueError("params must be an object")
+        raise TypeError("params must be an object")
     rows = core_client.bars(symbol, timeframe, limit)
     if len(rows) < 50:
         raise ValueError(f"only {len(rows)} bars recorded")
     bars = [
-        type("Bar", (), {
-            "ts": int(r["ts"]), "open": float(r["open"]), "high": float(r["high"]),
-            "low": float(r["low"]), "close": float(r["close"]),
-        })()
+        Bar(
+            ts=int(r["ts"]),
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+            volume=int(r.get("volume", 0)),
+        )
         for r in rows
     ]
     try:
         tick = core_client.price(symbol)
         spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except Exception:  # noqa: BLE001 - missing tick only zeroes costs
+    except (OSError, ValueError, KeyError, RuntimeError):
         spread = 0.0
     result = run(bars, make_strategy(params, family), Costs(spread=spread))
     split = max(50, int(len(bars) * 0.7))
     train = run(bars[:split], make_strategy(params, family), Costs(spread=spread))
     test = run(bars[split:], make_strategy(params, family), Costs(spread=spread))
     return {
-        "symbol": symbol, "timeframe": timeframe, "family": family, "params": params,
-        "bars": len(bars), "spread": round(spread, 6),
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "family": family,
+        "params": params,
+        "bars": len(bars),
+        "spread": round(spread, 6),
         "metrics": summarize(result),
         "in_sample": summarize(train),
         "out_of_sample": summarize(test),
     }
+
+
+def backtest_wfo(payload: dict) -> dict:
+    """Validate on 5 synthetic fixtures, then run Walk-Forward OOS evaluation."""
+    symbol = str(payload.get("symbol") or "")
+    timeframe = str(payload.get("timeframe") or "M15")
+    family = str(payload.get("family") or "donchian-breakout")
+    params = payload.get("params") or {}
+    folds = int(payload.get("folds") or 4)
+    n_trials = int(payload.get("n_trials") or 1)
+    limit = min(int(payload.get("limit") or 1500), 3000)
+    if not symbol:
+        raise ValueError("symbol is required")
+    if family not in FAMILIES:
+        raise ValueError(f"unknown family {family!r}")
+    if not isinstance(params, dict):
+        raise TypeError("params must be an object")
+
+    report = validate_strategy(make_strategy(params, family))
+    if not report.passed:
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "family": family,
+            "params": params,
+            "validation": asdict(report),
+            "gate_passed": False,
+            "gate_reasons": ["synthetic_validation_failed", *report.errors],
+        }
+
+    rows = core_client.bars(symbol, timeframe, limit)
+    if len(rows) < folds * 40:
+        raise ValueError(f"only {len(rows)} bars recorded (need >= {folds * 40})")
+    bars = [
+        Bar(
+            ts=int(r["ts"]),
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+            volume=int(r.get("volume", 0)),
+        )
+        for r in rows
+    ]
+    spread = 0.0
+    tick_size = 0.0
+    tick_value = 0.0
+    try:
+        tick = core_client.price(symbol)
+        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
+    except (OSError, ValueError, KeyError, RuntimeError):
+        spread = 0.0
+    try:
+        sym_info = core_client.symbol(symbol)
+        tick_size = float(sym_info.get("tick_size") or 0.0)
+        tick_value = float(sym_info.get("tick_value") or 0.0)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        pass
+
+    costs = Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+    wfo = walk_forward(
+        bars,
+        lambda: make_strategy(params, family),
+        costs,
+        family=family,
+        params=params,
+        folds=folds,
+    )
+    passed, reasons = evaluate_wfo_gate(wfo, n_trials=n_trials)
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "family": family,
+        "params": params,
+        "bars": len(bars),
+        "spread": round(spread, 6),
+        "validation": asdict(report),
+        "wfo": asdict(wfo),
+        "gate_passed": passed,
+        "gate_reasons": reasons,
+    }
+
+
+def rag_search(payload: dict) -> dict:
+    store = HybridKnowledgeStore(core_client)
+    return store.search(
+        query=str(payload.get("query") or ""),
+        tickers=payload.get("tickers"),
+        card_types=payload.get("card_types"),
+        published_after=payload.get("published_after"),
+        limit=int(payload.get("limit") or 8),
+        detail=str(payload.get("detail") or "summary"),
+    )
+
+
+def rag_ingest(payload: dict) -> dict:
+    card_id = str(payload.get("card_id") or "")
+    if not card_id:
+        card_id = make_card_id(
+            str(payload.get("card_type") or "card"),
+            f"{payload.get('title', '')}:{payload.get('source_url', '')}:{payload.get('published_at', '')}",
+        )
+    card = KnowledgeCard(
+        card_id=card_id,
+        card_type=str(payload.get("card_type") or ""),
+        title=str(payload.get("title") or ""),
+        summary=str(payload.get("summary") or ""),
+        source_grade=str(payload.get("source_grade") or ""),
+        verdict=str(payload.get("verdict") or ""),
+        tickers=list(payload.get("tickers") or []),
+        tags=list(payload.get("tags") or []),
+        source_url=str(payload.get("source_url") or ""),
+        core_claims=list(payload.get("core_claims") or []),
+        fact_check=dict(
+            payload.get("fact_check")
+            or {"verified": [], "discrepancies": [], "unverifiable": []}
+        ),
+        takeaways=list(payload.get("takeaways") or []),
+        boundaries=list(payload.get("boundaries") or []),
+        related_ids=list(payload.get("related_ids") or []),
+        published_at=str(payload.get("published_at") or ""),
+        expires_at=str(payload.get("expires_at") or ""),
+    )
+    return HybridKnowledgeStore(core_client).ingest(card)
+
+
+def rag_retract(payload: dict) -> dict:
+    card_id = str(payload.get("card_id") or "")
+    reason = str(payload.get("reason") or "")
+    if not card_id:
+        raise ValueError("card_id is required")
+    lesson_raw = payload.get("lesson_card")
+    lesson: KnowledgeCard | None = None
+    if isinstance(lesson_raw, dict):
+        lesson = KnowledgeCard(
+            card_id=str(
+                lesson_raw.get("card_id")
+                or make_card_id("lesson", f"{card_id}:{lesson_raw.get('title', '')}")
+            ),
+            card_type="falsification_lesson",
+            title=str(lesson_raw.get("title") or f"Falsification lesson for {card_id}"),
+            summary=str(lesson_raw.get("summary") or reason),
+            source_grade=str(lesson_raw.get("source_grade") or "A"),
+            verdict=str(lesson_raw.get("verdict") or "contradicted"),
+            tickers=list(lesson_raw.get("tickers") or []),
+            tags=list(lesson_raw.get("tags") or ["strategy/failure"]),
+            core_claims=list(lesson_raw.get("core_claims") or []),
+            takeaways=list(lesson_raw.get("takeaways") or []),
+            boundaries=list(lesson_raw.get("boundaries") or []),
+            published_at=str(lesson_raw.get("published_at") or ""),
+        )
+    return HybridKnowledgeStore(core_client).retract(
+        card_id, reason, lesson_card=lesson
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -81,23 +251,63 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
-        if self.path != "/healthz":
-            self.send_error(404)
-            return
-        self._json(200, {"status": "ok", "service": "brain", "version": VERSION})
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        try:
+            if parsed.path == "/healthz":
+                self._json(
+                    200, {"status": "ok", "service": "brain", "version": VERSION}
+                )
+            elif parsed.path == "/macro/bias":
+                inst = query.get("instrument", "BTCUSD")
+                self._json(200, core_client.macro_bias(inst))
+            elif parsed.path == "/rag/card":
+                card_id = query.get("id", "")
+                if not card_id:
+                    self._json(400, {"error": "id is required"})
+                    return
+                self._json(200, core_client.knowledge_card(card_id))
+            elif parsed.path == "/market/snapshot":
+                symbol = query.get("symbol", "")
+                if not symbol:
+                    self._json(400, {"error": "symbol is required"})
+                    return
+                tf = query.get("timeframe", "M15")
+                limit = int(query.get("limit", "200"))
+                self._json(200, build_market_snapshot(core_client, symbol, tf, limit))
+            elif parsed.path == "/rsi/pending":
+                min_sample = int(query.get("min_sample", "30"))
+                self._json(
+                    200, evaluate_rsi_trigger(core_client, min_sample=min_sample)
+                )
+            else:
+                self.send_error(404)
+        except (ValueError, TypeError, KeyError) as exc:
+            self._json(400, {"error": str(exc)})
+        except (OSError, RuntimeError) as exc:
+            self._json(502, {"error": str(exc)})
 
-    def do_POST(self) -> None:  # noqa: N802 - stdlib naming
-        if self.path != "/backtest":
+    def do_POST(self) -> None:
+        routes = {
+            "/backtest": backtest,
+            "/backtest/wfo": backtest_wfo,
+            "/rag/search": rag_search,
+            "/rag/ingest": rag_ingest,
+            "/rag/retract": rag_retract,
+            "/rsi/propose-draft": lambda p: propose_draft_via_gate(core_client, p),
+        }
+        handler = routes.get(self.path)
+        if handler is None:
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length") or 0)
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
-            self._json(200, backtest(payload))
+            self._json(200, handler(payload))
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             self._json(400, {"error": str(exc)})
-        except Exception as exc:  # noqa: BLE001 - surface upstream failures
+        except (OSError, RuntimeError) as exc:
             self._json(502, {"error": str(exc)})
 
     def log_message(self, *args: object) -> None:

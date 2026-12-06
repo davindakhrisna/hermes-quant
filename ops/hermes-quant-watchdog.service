@@ -7,4 +7,4 @@ Requires=docker.service
 Type=oneshot
 User=REPLACE_ME
 WorkingDirectory=/opt/hermes-quant
-ExecStart=/bin/bash scripts/watchdog.sh
+ExecStart=/bin/bash scripts/ops/watchdog.sh

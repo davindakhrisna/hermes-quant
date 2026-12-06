@@ -30,23 +30,47 @@ func pctLoss(start, equity float64) float64 {
 	return (start - equity) / start * 100
 }
 
-// Evaluate applies the ladder: kill from peak, then weekly halt, then review.
+type Limits struct {
+	WeeklyPct float64
+	ReviewPct float64
+	KillPct   float64
+}
+
+// Evaluate applies the ladder with default weekly/review bands.
 func Evaluate(state State, killPct float64) Result {
+	return EvaluateWithLimits(state, Limits{
+		WeeklyPct: WeeklyHaltPct,
+		ReviewPct: ReviewPct,
+		KillPct:   killPct,
+	})
+}
+
+// EvaluateWithLimits applies the ladder using database-configured thresholds:
+// kill from peak, then weekly halt, then review band.
+func EvaluateWithLimits(state State, limits Limits) Result {
+	weekly := limits.WeeklyPct
+	if weekly <= 0 {
+		weekly = WeeklyHaltPct
+	}
+	review := limits.ReviewPct
+	if review <= 0 {
+		review = ReviewPct
+	}
 	result := Result{
 		DayPct:  pctLoss(state.DayStart, state.Equity),
 		WeekPct: pctLoss(state.WeekStart, state.Equity),
 		PeakPct: pctLoss(state.Peak, state.Equity),
 	}
 	switch {
-	case killPct > 0 && result.PeakPct >= killPct:
+	case limits.KillPct > 0 && result.PeakPct >= limits.KillPct:
 		result.Halt = true
 		result.Source = "account-sync"
 		result.Reason = "peak drawdown kill"
-	case result.WeekPct >= WeeklyHaltPct:
+	case result.WeekPct >= weekly:
 		result.Halt = true
 		result.Source = "account-weekly"
 		result.Reason = "weekly drawdown halt"
-	case result.PeakPct >= ReviewPct:
+	case result.PeakPct >= review:
 		result.Review = true
 	}
 	return result

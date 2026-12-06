@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -34,16 +35,96 @@ var (
 const GateTargetTrades = 200
 
 type WorkspaceConfig struct {
-	Instrument      string  `json:"instrument"`
-	BrokerSymbol    string  `json:"broker_symbol"`
-	Timeframe       string  `json:"timeframe"`
-	SessionStartUTC string  `json:"session_start_utc"`
-	SessionEndUTC   string  `json:"session_end_utc"`
-	TargetWR        float64 `json:"target_wr"`
-	TargetRR        float64 `json:"target_rr"`
-	DailyDDPct      float64 `json:"daily_dd_pct"`
-	StrategyFamily  string             `json:"strategy_family"`
-	Params          map[string]float64 `json:"params,omitempty"`
+	Instrument      string         `json:"instrument"`
+	BrokerSymbol    string         `json:"broker_symbol"`
+	Timeframe       string         `json:"timeframe"`
+	SessionStartUTC string         `json:"session_start_utc"`
+	SessionEndUTC   string         `json:"session_end_utc"`
+	TargetWR        float64        `json:"target_wr"`
+	TargetRR        float64        `json:"target_rr"`
+	DailyDDPct      float64        `json:"daily_dd_pct"`
+	StrategyFamily  string         `json:"strategy_family"`
+	Params          map[string]any `json:"params,omitempty"`
+}
+
+const (
+	maxParamsBytes = 16 * 1024
+	maxParamsDepth = 4
+	maxParamsKeys  = 48
+	maxParamsArray = 32
+	maxParamNum    = 100000.0
+)
+
+func validateParamValue(key string, value any, depth int) error {
+	if depth > maxParamsDepth {
+		return fmt.Errorf("gateway: strategy parameter %q exceeds max nesting depth", key)
+	}
+	switch v := value.(type) {
+	case nil, bool:
+		return nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < -maxParamNum || v > maxParamNum {
+			return fmt.Errorf("gateway: invalid numeric strategy parameter %q", key)
+		}
+		return nil
+	case int:
+		if float64(v) < -maxParamNum || float64(v) > maxParamNum {
+			return fmt.Errorf("gateway: invalid numeric strategy parameter %q", key)
+		}
+		return nil
+	case int64:
+		if float64(v) < -maxParamNum || float64(v) > maxParamNum {
+			return fmt.Errorf("gateway: invalid numeric strategy parameter %q", key)
+		}
+		return nil
+	case string:
+		if len(v) > 128 {
+			return fmt.Errorf("gateway: string strategy parameter %q too long", key)
+		}
+		return nil
+	case []any:
+		if len(v) > maxParamsArray {
+			return fmt.Errorf("gateway: array strategy parameter %q too long", key)
+		}
+		for _, elem := range v {
+			if err := validateParamValue(key, elem, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	case []string:
+		if len(v) > maxParamsArray {
+			return fmt.Errorf("gateway: array strategy parameter %q too long", key)
+		}
+		for _, elem := range v {
+			if len(elem) > 128 {
+				return fmt.Errorf("gateway: string element in %q too long", key)
+			}
+		}
+		return nil
+	case map[string]any:
+		return validateParamsMap(v, depth+1)
+	default:
+		return fmt.Errorf("gateway: unsupported strategy parameter type for %q", key)
+	}
+}
+
+func validateParamsMap(params map[string]any, depth int) error {
+	if depth >= maxParamsDepth {
+		return errors.New("gateway: strategy params exceed max nesting depth")
+	}
+	if len(params) > maxParamsKeys {
+		return errors.New("gateway: strategy params exceed max key count")
+	}
+	for key, value := range params {
+		if key == "" || len(key) > 64 {
+			return fmt.Errorf("gateway: invalid strategy parameter key %q", key)
+		}
+		if err := validateParamValue(key, value, depth); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Validate is the deterministic half of the WR x RR consistency checker.
@@ -52,7 +133,7 @@ func (c WorkspaceConfig) Validate() error {
 		return errors.New("gateway: instrument and broker_symbol are required")
 	}
 	switch c.Timeframe {
-	case "M1", "M5", "M15", "H1", "H4":
+	case "M1", "M5", "M15", "M30", "H1", "H4", "D1":
 	default:
 		return fmt.Errorf("gateway: unsupported timeframe %q", c.Timeframe)
 	}
@@ -69,7 +150,7 @@ func (c WorkspaceConfig) Validate() error {
 		return errors.New("gateway: target_rr must be > 0")
 	}
 	switch c.StrategyFamily {
-	case "donchian-breakout", "mean-reversion", "scalp-momentum":
+	case "donchian-breakout", "mean-reversion", "scalp-momentum", "dv-zscore-regime", "htf-trend-pullback":
 	default:
 		return fmt.Errorf("gateway: unknown strategy_family %q", c.StrategyFamily)
 	}
@@ -83,9 +164,16 @@ func (c WorkspaceConfig) Validate() error {
 	if c.TargetWR < breakeven {
 		return fmt.Errorf("gateway: target_wr %.1f%% is below break-even %.1f%% at R:%.2f", c.TargetWR, breakeven, c.TargetRR)
 	}
-	for key, value := range c.Params {
-		if key == "" || value < 0 || value > 1000 {
-			return fmt.Errorf("gateway: invalid strategy parameter %q", key)
+	if err := validateParamsMap(c.Params, 0); err != nil {
+		return err
+	}
+	if len(c.Params) > 0 {
+		encoded, err := json.Marshal(c.Params)
+		if err != nil {
+			return fmt.Errorf("gateway: invalid strategy params: %w", err)
+		}
+		if len(encoded) > maxParamsBytes {
+			return fmt.Errorf("gateway: strategy params exceed %d bytes", maxParamsBytes)
 		}
 	}
 	if c.TargetWR >= 65 && c.TargetRR >= 1.5 {
@@ -105,17 +193,18 @@ func (c WorkspaceConfig) Hash() (string, error) {
 }
 
 type IntentRequest struct {
-	WorkspaceID int64   `json:"workspace_id"`
-	IdemKey     string  `json:"idem_key"`
-	Symbol      string  `json:"symbol"`
-	Side        string  `json:"side"`
-	Volume      float64 `json:"volume"`
-	RiskPct     float64 `json:"risk_pct"`
-	SL          float64 `json:"sl"`
-	TP          float64 `json:"tp"`
-	ContractSize float64 `json:"contract_size"`
-	TickSize    float64 `json:"tick_size"`
-	TickValue   float64 `json:"tick_value"`
+	WorkspaceID      int64   `json:"workspace_id"`
+	IdemKey          string  `json:"idem_key"`
+	Symbol           string  `json:"symbol"`
+	Side             string  `json:"side"`
+	Volume           float64 `json:"volume"`
+	RiskPct          float64 `json:"risk_pct"`
+	EffectiveRiskPct float64 `json:"-"`
+	SL               float64 `json:"sl"`
+	TP               float64 `json:"tp"`
+	ContractSize     float64 `json:"contract_size"`
+	TickSize         float64 `json:"tick_size"`
+	TickValue        float64 `json:"tick_value"`
 }
 
 type IntentResult struct {
@@ -192,7 +281,7 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 		return 0, fmt.Errorf("gateway: daily_dd_pct %.2f%% exceeds the account ceiling %.2f%%", cfg.DailyDDPct, ceiling)
 	}
 	if cfg.Params == nil {
-		cfg.Params = map[string]float64{}
+		cfg.Params = map[string]any{}
 	}
 	paramsJSON, err := json.Marshal(cfg.Params)
 	if err != nil {
@@ -350,7 +439,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 
-	cfg, limits, equity, dayPnL, open, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID)
+	cfg, limits, equity, dayPnL, open, consecLosses, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID)
 	if err != nil {
 		return IntentResult{}, err
 	}
@@ -374,6 +463,19 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		}
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: "live trading disabled (enable it in the dashboard)"}, nil
 	}
+	if req.Symbol != cfg.BrokerSymbol {
+		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
+			return IntentResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return IntentResult{}, err
+		}
+		return IntentResult{
+			IntentID: intentID,
+			State:    "rejected",
+			Reason:   fmt.Sprintf("symbol:mismatch %q != workspace %q", req.Symbol, cfg.BrokerSymbol),
+		}, nil
+	}
 
 	session, err := buildSession(cfg, g.now())
 	if err != nil {
@@ -383,10 +485,11 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		Equity:        equity,
 		DayPnL:        dayPnL,
 		OpenPositions: open,
-		Now:           g.now(),
+		ConsecLosses:  consecLosses,
+		Now:           g.now().UTC(),
 		Session:       session,
 		Limits:        limits,
-	}, risk.Order{RiskPct: req.RiskPct})
+	}, risk.Order{RiskPct: req.RiskPct, EffectiveRiskPct: req.EffectiveRiskPct})
 	if !decision.Allow {
 		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
 			return IntentResult{}, err
@@ -440,6 +543,19 @@ type CloseResult struct {
 // RecordClose turns an open position into a closed trade. It is idempotent:
 // a ticket that already has a trade row is not double counted.
 func (g *Gateway) RecordClose(ctx context.Context, ticket string, closePrice float64, reason string) (CloseResult, error) {
+	return g.RecordCloseWithCosts(ctx, ticket, closePrice, reason, 0, 0, 0, false)
+}
+
+// RecordCloseWithCosts closes an open position and persists actual broker
+// commission, swap, and net PnL when supplied by a broker closing deal.
+func (g *Gateway) RecordCloseWithCosts(
+	ctx context.Context,
+	ticket string,
+	closePrice float64,
+	reason string,
+	brokerProfit, commission, swap float64,
+	hasBrokerProfit bool,
+) (CloseResult, error) {
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {
 		return CloseResult{}, err
@@ -460,12 +576,15 @@ func (g *Gateway) RecordClose(ctx context.Context, ticket string, closePrice flo
 		return CloseResult{}, err
 	}
 
-	pnl, r := trade.Compute(side, openPrice, closePrice, stop, volume, tickSize, tickValue)
+	pnl, r := trade.ComputeNet(side, openPrice, closePrice, stop, volume, tickSize, tickValue, brokerProfit, commission, swap, hasBrokerProfit)
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, commission, swap)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (ticket) DO NOTHING`,
-		workspaceID, ticket, symbol, side, volume, openPrice, closePrice, pnl, r, reason); err != nil {
+		workspaceID, ticket, symbol, side, volume, openPrice, closePrice, pnl, r, reason, commission, swap); err != nil {
+		return CloseResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE fills SET commission = $1, swap = $2 WHERE ticket = $3`, commission, swap, ticket); err != nil {
 		return CloseResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM positions WHERE id = $1`, id); err != nil {
@@ -524,12 +643,13 @@ func (g *Gateway) Pnl(ctx context.Context) (PnlView, error) {
 	return v, err
 }
 
-func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, bool, bool, error) {
+func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, int, bool, bool, error) {
 	var cfg WorkspaceConfig
 	var limits risk.Limits
 	var equity, dayPnL float64
-	var open int
+	var open, consecLosses int
 	var halted, allowLive bool
+	var dayStartAt *time.Time
 
 	if err := tx.QueryRow(ctx, `
 		SELECT instrument, broker_symbol, timeframe, session_start_utc, session_end_utc,
@@ -538,21 +658,48 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		&cfg.Instrument, &cfg.BrokerSymbol, &cfg.Timeframe, &cfg.SessionStartUTC,
 		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.DailyDDPct, &cfg.StrategyFamily,
 	); err != nil {
-		return cfg, limits, 0, 0, 0, false, false, err
+		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	if err := tx.QueryRow(ctx, `
-		SELECT max_risk_pct, daily_dd_pct, max_positions, allow_live FROM account_guardrails WHERE account_id = 1`).
-		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &allowLive); err != nil {
-		return cfg, limits, 0, 0, 0, false, false, err
+		SELECT max_risk_pct, daily_dd_pct, max_positions, max_consec_losses, allow_live FROM account_guardrails WHERE account_id = 1`).
+		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &limits.MaxConsecLosses, &allowLive); err != nil {
+		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	limits.DailyDDPct = effectiveDailyDD(limits.DailyDDPct, cfg.DailyDDPct)
-	if err := tx.QueryRow(ctx, `SELECT equity, day_pnl, halted FROM accounts WHERE id = 1`).Scan(&equity, &dayPnL, &halted); err != nil {
-		return cfg, limits, 0, 0, 0, false, false, err
+	if err := tx.QueryRow(ctx, `SELECT equity, day_pnl, day_start_at, halted FROM accounts WHERE id = 1`).
+		Scan(&equity, &dayPnL, &dayStartAt, &halted); err != nil {
+		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions WHERE workspace_id = $1`, workspaceID).Scan(&open); err != nil {
-		return cfg, limits, 0, 0, 0, false, false, err
+		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
-	return cfg, limits, equity, dayPnL, open, halted, allowLive, nil
+	if limits.MaxConsecLosses > 0 {
+		since := g.now().UTC().Truncate(24 * time.Hour)
+		if dayStartAt != nil {
+			since = dayStartAt.UTC()
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT pnl FROM trades
+			WHERE workspace_id = $1 AND closed_at >= $2
+			ORDER BY closed_at DESC LIMIT $3`, workspaceID, since, limits.MaxConsecLosses)
+		if err != nil {
+			return cfg, limits, 0, 0, 0, 0, false, false, err
+		}
+		for rows.Next() {
+			var pnl float64
+			if err := rows.Scan(&pnl); err != nil {
+				rows.Close()
+				return cfg, limits, 0, 0, 0, 0, false, false, err
+			}
+			if pnl < 0 {
+				consecLosses++
+			} else {
+				break
+			}
+		}
+		rows.Close()
+	}
+	return cfg, limits, equity, dayPnL, open, consecLosses, halted, allowLive, nil
 }
 
 // effectiveDailyDD returns the tighter of the account ceiling and the
@@ -573,13 +720,23 @@ func buildSession(cfg WorkspaceConfig, now time.Time) (risk.Session, error) {
 	if err != nil {
 		return risk.Session{}, err
 	}
-	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	u := now.UTC()
+	midnight := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
 	start := midnight.Add(startOff)
 	end := midnight.Add(endOff)
-	if !end.After(start) {
-		end = end.Add(24 * time.Hour)
+	if startOff == endOff {
+		// 24/7 continuous window (e.g. 00:00-00:00 for BTCUSD).
+		return risk.Session{Start: midnight, End: midnight.Add(24 * time.Hour)}, nil
 	}
-	return risk.Session{Start: start, End: end}, nil
+	if endOff > startOff {
+		return risk.Session{Start: start, End: end}, nil
+	}
+	// Cross-midnight window (e.g. 22:00-02:00): if now is before today's end,
+	// we are still inside the session that opened yesterday.
+	if u.Before(end) {
+		return risk.Session{Start: start.Add(-24 * time.Hour), End: end}, nil
+	}
+	return risk.Session{Start: start, End: end.Add(24 * time.Hour)}, nil
 }
 
 func parseClock(v string) (time.Duration, error) {

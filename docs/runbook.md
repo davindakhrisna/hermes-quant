@@ -6,13 +6,13 @@ root with the stack up.
 ## First response
 
 ```bash
-scripts/health.sh                 # one line if healthy, a reason if not
+scripts/ops/health.sh                 # one line if healthy, a reason if not
 docker compose ps                 # container states
 docker compose logs --tail 100 core
 curl -s localhost:9119/api/health 2>/dev/null || true
 ```
 
-`scripts/watchdog.sh` is safe to run from cron every five minutes: it restarts
+`scripts/ops/watchdog.sh` is safe to run from cron every five minutes: it restarts
 unhealthy services except MT5. It alerts only when the failure reason changes
 and sends one recovery message when the stack is healthy again.
 
@@ -66,7 +66,7 @@ runs are harmless.
 ## Daily status
 
 ```bash
-scripts/daily-summary.sh
+scripts/ops/daily-summary.sh
 ```
 
 Prints one line (equity, day PnL, halt, open positions, 24h trades, gate, RSI
@@ -99,7 +99,7 @@ If a workspace was deleted or a destructive run removed it, the configuration is
 still in the dumps.
 
 ```bash
-bash scripts/restore.sh backups/hermes-quant-<stamp>.sql.gz recover_restore
+bash scripts/ops/restore.sh backups/hermes-quant-<stamp>.sql.gz recover_restore
 docker compose exec -T postgres psql -U cloudquant -d recover_restore -c \
   "SELECT w.id, w.name, w.status, c.instrument, c.broker_symbol, c.timeframe,
           c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr,
@@ -117,24 +117,24 @@ immutable, so this is a clone, not an edit.
 
 ### Never run e2e against live data
 
-`scripts/e2e.sh` truncates every table and refuses to start without
-`E2E_CONFIRM=yes`. Prefer `scripts/e2e-isolated.sh`: it stops the live writers,
+`scripts/test/e2e.sh` truncates every table and refuses to start without
+`E2E_CONFIRM=yes`. Prefer `scripts/test/e2e-isolated.sh`: it stops the live writers,
 creates a scratch database plus a temporary core, copies the recorded bars, runs
 the suite, and removes everything afterwards. The operator database is never
 opened. The shared demo broker account still sees the test trades.
-`scripts/e2e-safe.sh` remains as a snapshot/restore alternative.
+`scripts/test/e2e-safe.sh` remains as a snapshot/restore alternative.
 
 ### Verify a backup
 ```bash
-bash scripts/restore.sh backups/hermes-quant-<stamp>.sql.gz verify_restore
+bash scripts/ops/restore.sh backups/hermes-quant-<stamp>.sql.gz verify_restore
 ```
 This builds a scratch database and prints its table count; it never touches the
 live database.
 
 ### Emergency restore of the live database
 ```bash
-CONFIRM_RESTORE=yes bash scripts/restore-live.sh backups/hermes-quant-<stamp>.sql.gz
-bash scripts/health.sh
+CONFIRM_RESTORE=yes bash scripts/ops/restore-live.sh backups/hermes-quant-<stamp>.sql.gz
+bash scripts/ops/health.sh
 ```
 The script stops writers, replaces the database and restarts them. It is
 destructive; take a fresh backup first if the current data still matters.
@@ -149,7 +149,7 @@ under `config/` grows slowly; never delete it while the terminal runs.
 
 ## Limits of this runbook
 
-- No outbound alerting is configured. Wire `scripts/health.sh` into your own
+- No outbound alerting is configured. Wire `scripts/ops/health.sh` into your own
   notification channel if you need pages.
 - MT5 restarts require a human to confirm the broker session and Algo Trading.
 - Real-money incidents (wrong account, margin) are outside automation; halt the

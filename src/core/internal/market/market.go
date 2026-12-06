@@ -32,11 +32,13 @@ type Account struct {
 }
 
 type Position struct {
-	Ticket  int64   `json:"ticket"`
-	Symbol  string  `json:"symbol"`
-	Type    int     `json:"type"`
-	Volume  float64 `json:"volume"`
-	Profit  float64 `json:"profit"`
+	Ticket int64   `json:"ticket"`
+	Symbol string  `json:"symbol"`
+	Type   int     `json:"type"`
+	Volume float64 `json:"volume"`
+	SL     float64 `json:"sl"`
+	TP     float64 `json:"tp"`
+	Profit float64 `json:"profit"`
 }
 
 type Client struct {
@@ -139,6 +141,19 @@ func (c *Client) Close(ctx context.Context, ticket int64) (float64, error) {
 	}
 	err := c.post(ctx, "/close", map[string]any{"ticket": ticket}, &out)
 	return out.Price, err
+}
+
+type ModifyResult struct {
+	Retcode int64   `json:"retcode"`
+	SL      float64 `json:"sl"`
+	TP      float64 `json:"tp"`
+	Comment string  `json:"comment"`
+}
+
+func (c *Client) Modify(ctx context.Context, ticket int64, sl, tp float64) (ModifyResult, error) {
+	var out ModifyResult
+	err := c.post(ctx, "/modify", map[string]any{"ticket": ticket, "sl": sl, "tp": tp}, &out)
+	return out, err
 }
 // Deal is one MT5 history deal. Order is the order ticket a fill refers to.
 type Deal struct {

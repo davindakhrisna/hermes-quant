@@ -6,10 +6,13 @@ Rules that keep it honest:
 - when a bar touches both stop and target, the stop wins (pessimistic);
 - no future bar is ever read to decide a signal.
 """
+
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Sequence
+
+from indicators.common import atr_last
 
 
 @dataclass(frozen=True)
@@ -19,20 +22,28 @@ class Bar:
     high: float
     low: float
     close: float
+    volume: int = 0
 
 
 @dataclass(frozen=True)
 class Costs:
-    spread: float = 0.0          # price units, charged on entry and exit
-    commission: float = 0.0      # account currency per lot per side
+    spread: float = (
+        0.0  # full bid-ask spread in price units (half on entry, half on exit)
+    )
+    commission: float = (
+        0.0  # account currency per lot per side (or price units if tick_size==0)
+    )
     lot: float = 1.0
+    swap: float = 0.0  # account currency per lot (negative = cost)
+    tick_size: float = 0.0  # optional runtime symbol_info tick_size
+    tick_value: float = 0.0  # optional runtime symbol_info tick_value
 
 
 @dataclass
 class Trade:
     entry_ts: int
     exit_ts: int
-    side: int                    # 1 long, -1 short
+    side: int  # 1 long, -1 short
     entry: float
     exit: float
     stop: float
@@ -56,7 +67,11 @@ class Result:
 
     @property
     def expectancy_r(self) -> float:
-        return sum(t.r_multiple for t in self.trades) / len(self.trades) if self.trades else 0.0
+        return (
+            sum(t.r_multiple for t in self.trades) / len(self.trades)
+            if self.trades
+            else 0.0
+        )
 
     @property
     def profit_factor(self) -> float:
@@ -76,6 +91,58 @@ class Result:
                 worst = max(worst, (peak - value) / peak * 100.0)
         return worst
 
+    @property
+    def max_drawdown_r(self) -> float:
+        cum = 0.0
+        peak = 0.0
+        worst = 0.0
+        for trade in self.trades:
+            cum += trade.r_multiple
+            peak = max(peak, cum)
+            worst = max(worst, peak - cum)
+        return worst
+
+
+def compute_managed_sl(
+    side: int,
+    entry: float,
+    initial_stop: float,
+    current_sl: float,
+    reference_price: float,
+    current_atr: float,
+    be_trigger_r: float = 0.0,
+    trail_atr: float = 0.0,
+) -> float | None:
+    """Return a strictly tighter stop-loss level, or None if no move is warranted.
+
+    Shared by both engine.py (causal bar-close check) and runner.py (live position
+    management via POST /api/positions/{ticket}/modify) for exact parity.
+    """
+    initial_risk = abs(entry - initial_stop)
+    if initial_risk <= 0 or reference_price <= 0:
+        return None
+    best = current_sl
+    moved = False
+
+    if be_trigger_r > 0:
+        excursion = (reference_price - entry) * side
+        if excursion >= be_trigger_r * initial_risk and (
+            (side == 1 and entry > best) or (side == -1 and entry < best)
+        ):
+            best = entry
+            moved = True
+
+    if trail_atr > 0 and current_atr > 0:
+        trail_dist = current_atr * trail_atr
+        candidate = reference_price - side * trail_dist
+        if (side == 1 and best < candidate < reference_price) or (
+            side == -1 and reference_price < candidate < best
+        ):
+            best = candidate
+            moved = True
+
+    return best if moved else None
+
 
 def _signal_series(bars: Sequence[Bar], strategy) -> list[int]:
     """Signals are produced with only bars[0..i] visible."""
@@ -85,57 +152,123 @@ def _signal_series(bars: Sequence[Bar], strategy) -> list[int]:
     return out
 
 
-def run(bars: Sequence[Bar], strategy, costs: Costs, initial_equity: float = 10_000.0) -> Result:
+def run(
+    bars: Sequence[Bar],
+    strategy,
+    costs: Costs,
+    initial_equity: float = 10_000.0,
+    risk_pct: float = 0.5,
+) -> Result:
     if len(bars) < 3:
         raise ValueError("engine: need at least 3 bars")
+    if initial_equity <= 0 or risk_pct <= 0:
+        raise ValueError("engine: initial_equity and risk_pct must be positive")
     signals = _signal_series(bars, strategy)
     result = Result()
     equity = initial_equity
     result.equity.append(equity)
 
+    exit_on_reverse = bool(getattr(strategy, "exit_on_reverse", True))
+    be_trigger_r = float(getattr(strategy, "be_trigger_r", 0.0) or 0.0)
+    trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
+    max_hold_bars = int(getattr(strategy, "max_hold_bars", 0) or 0)
+    atr_period = int(getattr(strategy, "atr_period", 14) or 14)
+
     position: dict | None = None
     for i in range(len(bars) - 1):
+        curr = bars[i]
         nxt = bars[i + 1]
         want = signals[i]
 
         if position is not None:
             filled = position
-            hit_stop = (nxt.low <= filled["stop"]) if filled["side"] == 1 else (nxt.high >= filled["stop"])
-            hit_target = (nxt.high >= filled["target"]) if filled["side"] == 1 else (nxt.low <= filled["target"])
+            # Causal post-entry stop management evaluated on closed bar i before bar i+1 opens
+            if (be_trigger_r > 0 or trail_atr > 0) and i > filled["entry_idx"]:
+                curr_atr = atr_last(bars[: i + 1], atr_period) if trail_atr > 0 else 0.0
+                new_sl = compute_managed_sl(
+                    side=filled["side"],
+                    entry=filled["entry"],
+                    initial_stop=filled["initial_stop"],
+                    current_sl=filled["stop"],
+                    reference_price=curr.close,
+                    current_atr=curr_atr,
+                    be_trigger_r=be_trigger_r,
+                    trail_atr=trail_atr,
+                )
+                if new_sl is not None:
+                    filled["stop"] = new_sl
+
+            hit_stop = (
+                (nxt.low <= filled["stop"])
+                if filled["side"] == 1
+                else (nxt.high >= filled["stop"])
+            )
+            hit_target = (
+                (nxt.high >= filled["target"])
+                if filled["side"] == 1
+                else (nxt.low <= filled["target"])
+            )
+            held_bars = (i + 1) - filled["entry_idx"]
+            hit_max_hold = max_hold_bars > 0 and held_bars >= max_hold_bars
+
             exit_price = None
             if hit_stop:
                 exit_price = filled["stop"]
             elif hit_target:
                 exit_price = filled["target"]
-            elif want == -filled["side"]:
+            elif hit_max_hold or (exit_on_reverse and want == -filled["side"]):
                 exit_price = nxt.open
             if exit_price is not None:
-                spread_cost = costs.spread * costs.lot
-                gross = (exit_price - filled["entry"]) * filled["side"]
-                net = gross - spread_cost - costs.commission
-                risk = abs(filled["entry"] - filled["stop"])
-                r = net / risk if risk else 0.0
-                equity += net
+                # Entry already paid half-spread; exit pays the other half (exact 1.0x total).
+                exit_spread = costs.spread / 2.0
+                gross_move = (exit_price - filled["entry"]) * filled["side"]
+                net_move = gross_move - exit_spread
+                # R is always normalized to INITIAL risk, not tightened BE/trailing stop!
+                risk_price = abs(filled["entry"] - filled["initial_stop"])
+                if risk_price > 0:
+                    if costs.tick_size > 0 and costs.tick_value > 0:
+                        risk_per_lot = (risk_price / costs.tick_size) * costs.tick_value
+                        comm_swap_r = (
+                            (2.0 * costs.commission + abs(costs.swap)) / risk_per_lot
+                            if risk_per_lot > 0
+                            else 0.0
+                        )
+                    else:
+                        comm_swap_r = (costs.commission + abs(costs.swap)) / risk_price
+                    r = (net_move / risk_price) - comm_swap_r
+                else:
+                    r = 0.0
+                risk_dollars = equity * (risk_pct / 100.0)
+                equity = max(0.0, equity + r * risk_dollars)
                 result.trades.append(
                     Trade(
-                        entry_ts=filled["ts"], exit_ts=nxt.ts, side=filled["side"],
-                        entry=filled["entry"], exit=exit_price,
-                        stop=filled["stop"], target=filled["target"],
-                        r_multiple=r, costs=spread_cost + costs.commission,
+                        entry_ts=filled["ts"],
+                        exit_ts=nxt.ts,
+                        side=filled["side"],
+                        entry=filled["entry"],
+                        exit=exit_price,
+                        stop=filled["stop"],
+                        target=filled["target"],
+                        r_multiple=r,
+                        costs=costs.spread + costs.commission + abs(costs.swap),
                     )
                 )
                 result.equity.append(equity)
                 position = None
                 continue
 
-        if position is None and want in (1, -1) and strategy.stop_distance(bars[: i + 1]) > 0:
+        if position is None and want in (1, -1):
             stop_distance = strategy.stop_distance(bars[: i + 1])
-            entry = nxt.open + costs.spread / 2 * want
-            position = {
-                "side": want,
-                "ts": nxt.ts,
-                "entry": entry,
-                "stop": entry - stop_distance * want,
-                "target": entry + strategy.reward_ratio * stop_distance * want,
-            }
+            if stop_distance > 0:
+                entry = nxt.open + costs.spread / 2.0 * want
+                init_stop = entry - stop_distance * want
+                position = {
+                    "side": want,
+                    "ts": nxt.ts,
+                    "entry_idx": i + 1,
+                    "entry": entry,
+                    "initial_stop": init_stop,
+                    "stop": init_stop,
+                    "target": entry + strategy.reward_ratio * stop_distance * want,
+                }
     return result
