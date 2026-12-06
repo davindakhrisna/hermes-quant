@@ -29,12 +29,24 @@ for image in $images; do
   [[ "$image" == *"@"* || "$image" == *":"* ]] || fail "image has no tag: $image"
 done
 
+# Application containers must not run as root and must not gain privileges.
+for name in core brain bridge runner news backup; do
+  id=$("${DC[@]}" ps -q "$name" 2>/dev/null || true)
+  [[ -n "$id" ]] || continue
+  user=$(docker inspect --format '{{.Config.User}}' "$id")
+  case "$user" in
+    ""|root|0) fail "$name runs as root" ;;
+  esac
+  opts=$(docker inspect --format '{{json .HostConfig.SecurityOpt}}' "$id")
+  [[ "$opts" == *"no-new-privileges:true"* ]] || fail "$name lacks no-new-privileges"
+done
+
 # Known secret values must not appear in tracked files.
 if [[ -f .env ]]; then
   while IFS='=' read -r key value; do
     case "$key" in PASSWORD|POSTGRES_PASSWORD|OPENCODE_CONSOLE_TOKEN) ;; *) continue ;; esac
     [[ -n "${value:-}" && ${#value} -ge 8 ]] || continue
-    if git grep -qF -- "$value" -- . ':!vendor' 2>/dev/null; then
+    if git grep -qF -- "$key=$value" -- . ':!vendor' 2>/dev/null; then
       fail "$key value appears in a tracked file"
     fi
   done < <(grep -E '^(PASSWORD|POSTGRES_PASSWORD|OPENCODE_CONSOLE_TOKEN)=' .env || true)

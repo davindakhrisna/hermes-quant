@@ -9,7 +9,8 @@ re-run; nothing here is a claim without a probe.
 - [x] Secrets are not tracked, `.env` is mode 600 — same script
 - [x] Images are tagged or pinned by digest (Qdrant by digest, Postgres by tag)
 - [x] Core, brain and bridge run as uid 10001, not root (Dockerfiles)
-- [x] App containers run with `no-new-privileges:true`
+- [x] App containers run non-root with `no-new-privileges:true` — enforced by
+      `scripts/security-check.sh`
 - [x] API body limit 1 MB, 5s header / 30s write / 60s idle timeouts
 - [x] No agent tool can flip the live switch or resume a halt
 
