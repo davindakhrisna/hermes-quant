@@ -33,6 +33,8 @@ re-run; nothing here is a claim without a probe.
 - [x] `scripts/watchdog.sh` (flock, cron-safe): restarts unhealthy services
 - [x] `scripts/daily-summary.sh`: one line, optionally POSTed to a webhook
 - [x] `scripts/alert.sh`: outbound JSON only when `ALERT_WEBHOOK_URL` is set
+- [x] Load: gate 65ms avg at 100k trades; 200 orders at 45 orders/s with a
+      fake broker; both harnesses leave the operator database untouched
 - [x] Soak harness `scripts/soak.sh`; load harnesses for SQL, API and orders
 - [ ] 24-hour soak with wall-clock time (harness ready, not yet run)
 
