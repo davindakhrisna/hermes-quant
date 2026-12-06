@@ -11,7 +11,7 @@ import os
 import threading
 import time
 import urllib.error
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import core_client
 import postmortem
@@ -34,6 +34,17 @@ TIMEFRAME_SECONDS = {
     "D1": 86400,
 }
 POLL_BY_TIMEFRAME = {"M1": 5.0, "M5": 10.0}
+WIB = timezone(timedelta(hours=7))
+
+
+def format_copilot_timestamp(epoch_utc: float) -> str:
+    """Format an epoch instant in WIB (UTC+7) and UTC for phone clock cross-check."""
+    dt_utc = datetime.fromtimestamp(int(epoch_utc), tz=UTC)
+    dt_wib = dt_utc.astimezone(WIB)
+    return (
+        f"{dt_wib.strftime('%Y-%m-%d %H:%M:%S')} WIB "
+        f"({dt_utc.strftime('%H:%M:%S')} UTC)"
+    )
 
 
 def to_bars(rows: list[dict]) -> list[Bar]:
@@ -470,9 +481,15 @@ def main() -> int:
                         }
                         core_client.record_copilot_signal(sig_payload)
                         side_tag = sig_payload["side"].upper()
+                        tf_span = TIMEFRAME_SECONDS.get(
+                            str(sig_payload["timeframe"]).upper(), 0
+                        )
+                        close_epoch = last_ts + tf_span if tf_span > 0 else last_ts
                         msg = (
                             f"[CONFIRMED ENTRY] {side_tag} {sig_payload['symbol']} "
                             f"({sig_payload['timeframe']})\n"
+                            f"Signal Time: {format_copilot_timestamp(time.time())}\n"
+                            f"Candle Close: {format_copilot_timestamp(close_epoch)}\n"
                             f"Volume: {sig_payload['volume']} lot (Risk {sig_payload['risk_pct']}%)\n"
                             f"Entry: {sig_payload['entry_price']}\n"
                             f"SL: {sig_payload['sl']} | TP: {sig_payload['tp']}\n"
@@ -609,6 +626,8 @@ def main() -> int:
                                         pre_msg = (
                                             f"[PRE-ALERT ~{eta} to close] "
                                             f"Possible {est_side} {workspace['symbol']} ({tf})\n"
+                                            f"Sent: {format_copilot_timestamp(time.time())}\n"
+                                            f"Candle Close: {format_copilot_timestamp(last_ts + 2 * span)}\n"
                                             f"Prep Volume: {est['volume']} lot (Risk {est['risk_pct']}%)\n"
                                             f"Est. SL: {est['sl']} | Est. TP: {est['tp']}\n"
                                             f"Wait for [CONFIRMED ENTRY] at candle close."

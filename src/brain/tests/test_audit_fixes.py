@@ -421,6 +421,14 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(err, "")
             mock_open.assert_called_once()
 
+    def test_copilot_timestamp_formats_wib_and_utc(self) -> None:
+        import runner
+
+        # 2026-12-06 15:30:02 UTC == 2026-12-06 22:30:02 WIB
+        ts = int(datetime(2026, 12, 6, 15, 30, 2, tzinfo=UTC).timestamp())
+        formatted = runner.format_copilot_timestamp(ts)
+        self.assertEqual(formatted, "2026-12-06 22:30:02 WIB (15:30:02 UTC)")
+
 
 if __name__ == "__main__":
     unittest.main()
