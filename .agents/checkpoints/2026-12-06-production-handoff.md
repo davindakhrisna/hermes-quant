@@ -68,6 +68,6 @@ cd src/brain && python -m unittest discover -s tests -t .
 - E2E should eventually run against an isolated database instead of truncating
   the operator's.
 - Dashboard daily-DD field needs a visual check after refresh.
-- `e2e.sh` requires `E2E_CONFIRM=yes`; `e2e-safe.sh` snapshots and restores the live
-  database around the run (verified: workspace and history survived). Full
-  database isolation is still open.
+- `e2e.sh` requires `E2E_CONFIRM=yes`. `e2e-isolated.sh` runs the full suite on a
+  scratch database with a temporary core (verified: live workspace and history
+  untouched, scratch DB dropped). `e2e-safe.sh` remains as snapshot/restore.

@@ -14,29 +14,54 @@ fi
 ENV_FILE="${ENV_FILE:-$( [ -f .env ] && echo .env || echo .env.example )}"
 DC=(docker compose --env-file "$ENV_FILE")
 
+E2E_DB="${E2E_DB:-${POSTGRES_DB:-cloudquant}}"
+E2E_CORE_MODE="${E2E_CORE_MODE:-compose}"
+E2E_CORE_CTR="${E2E_CORE_CTR:-core}"
+E2E_RUNNER_MODE="${E2E_RUNNER_MODE:-compose}"
+E2E_RUNNER_IMAGE="${E2E_RUNNER_IMAGE:-hermes-quant-brain}"
+E2E_CORE_INTERNAL="${E2E_CORE_INTERNAL:-http://core:8080}"
+E2E_NET="${E2E_NET:-}"
+
+core_curl() {
+  if [[ "$E2E_CORE_MODE" == "docker" ]]; then
+    docker exec "$E2E_CORE_CTR" curl -sS "$@"
+  else
+    "${DC[@]}" exec -T "$E2E_CORE_CTR" curl -sS "$@"
+  fi
+}
+
+run_py() {
+  local code="$1"
+  if [[ "$E2E_RUNNER_MODE" == "docker" ]]; then
+    docker run --rm --network "$E2E_NET" -e CORE_URL="$E2E_CORE_INTERNAL" "$E2E_RUNNER_IMAGE" python -c "$code"
+  else
+    "${DC[@]}" exec -T runner python -c "$code"
+  fi
+}
+
 pass() { printf 'pass  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
 
 req() {
   local method="$1" path="$2" body="${3:-}"
   if [[ "$method" == "GET" ]]; then
-    "${DC[@]}" exec -T core curl -sS "http://127.0.0.1:8080$path"
+    core_curl "http://127.0.0.1:8080$path"
   else
-    "${DC[@]}" exec -T core curl -sS -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
+    core_curl -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
   fi
 }
 
 status_of() {
   local method="$1" path="$2" body="${3:-}"
   if [[ "$method" == "GET" ]]; then
-    "${DC[@]}" exec -T core curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080$path"
+    core_curl -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080$path"
   else
-    "${DC[@]}" exec -T core curl -sS -o /dev/null -w "%{http_code}" -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
+    core_curl -o /dev/null -w "%{http_code}" -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
   fi
 }
 
 psql_t() {
-  "${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d "${POSTGRES_DB:-cloudquant}" -tAc "$1"
+  "${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d "$E2E_DB" -tAc "$1"
 }
 
 close_test_positions() {
@@ -183,7 +208,7 @@ pass 'position recorded'
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "409" ]] || fail 'activation with open positions must fail'
 pass 'activation blocked while positions are open'
 
-if "${DC[@]}" ps --status running --services 2>/dev/null | grep -qx hermes; then
+if [[ "$E2E_CORE_MODE" == "compose" ]] && "${DC[@]}" ps --status running --services 2>/dev/null | grep -qx hermes; then
   closed=$("${DC[@]}" exec -T hermes python -c "import importlib.util as u; s=u.spec_from_file_location('q','/opt/data/plugins/mt5-tools/__init__.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.mt5_close({'ticket': '$ticket'}))" | tail -1)
   pass 'position closed through the agent tool'
 else
@@ -208,12 +233,12 @@ gate=$(req GET /api/gate)
 jq -e '.pass == false and .progress == 1 and (.reasons | index("not enough trades"))' <<< "$gate" >/dev/null || fail "gate verdict wrong: $gate"
 pass 'gate refuses an unproven sample'
 
-reviewed=$("${DC[@]}" exec -T runner python -c 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
+reviewed=$(run_py 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
 [[ "$reviewed" == "1" ]] || fail "postmortem pass recorded $reviewed rows"
 pm=$(req GET /api/postmortems)
 jq -e '.postmortems | length == 1' <<< "$pm" >/dev/null || fail "postmortem missing: $pm"
 jq -e '.postmortems[0].category == "normal_variance"' <<< "$pm" >/dev/null || fail "unexpected category: $pm"
-reviewed=$("${DC[@]}" exec -T runner python -c 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
+reviewed=$(run_py 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
 [[ "$reviewed" == "0" ]] || fail 'postmortem pass is not idempotent'
 pass 'postmortem recorded once per trade'
 
@@ -233,7 +258,7 @@ psql_t "DELETE FROM trades WHERE ticket LIKE 'sim-%'" >/dev/null
 # Generator: the same deterministic search the runner runs every 6h. The
 # number of new quarantined rows must equal what it reports.
 before=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')
-generated=$("${DC[@]}" exec -T runner python -c 'import core_client, propose; print(propose.generate(core_client, 2))' | tail -1)
+generated=$(run_py 'import core_client, propose; print(propose.generate(core_client, 2))' | tail -1)
 after=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')
 [[ "$((after - before))" == "$generated" ]] || fail "generator reported $generated but added $((after - before))"
 pass "generator quarantined $generated candidate(s)"
@@ -297,7 +322,7 @@ live_id=$(psql_t "SELECT id FROM workspaces WHERE status = 'live'")
 psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
   SELECT $live_id, 'rsi-sim-' || g, 'ETHUSDm', 'buy', 0.01, 100, 100, -1, -1, 'sl/tp'
   FROM generate_series(1, 30) AS g" >/dev/null
-promoted=$("${DC[@]}" exec -T runner python -c 'import core_client, rsi; print(rsi.run(core_client))' | tail -1)
+promoted=$(run_py 'import core_client, rsi; print(rsi.run(core_client))' | tail -1)
 [[ "$promoted" =~ ^[0-9]+$ ]] && [[ "$promoted" != "0" ]] || fail "rsi did not promote: $promoted"
 [[ "$(psql_t "SELECT created_by FROM workspaces WHERE id = $promoted")" == "rsi-agent" ]] || fail 'rsi workspace has the wrong author'
 [[ "$(req GET /api/rsi/cycles | jq '.cycles | length')" -ge 1 ]] || fail 'rsi cycle was not recorded'
