@@ -186,6 +186,63 @@
 		var macro = useJson(API + "/macro-bias?instrument=" + macroInst, rev);
 		var rsiPending = useJson(API + "/rsi-pending", rev);
 		var viability = useJson(API + "/viability", rev);
+		var copilot = useJson(API + "/copilot-signals", rev);
+
+		function toggleExecutionMode() {
+			if (!settings.data) {
+				flash(
+					"Cannot change execution mode while settings are unavailable.",
+					true,
+				);
+				return;
+			}
+			var nextMode =
+				settings.data.execution_mode === "copilot" ? "auto" : "copilot";
+			var curProf = settings.data.profile || "standard";
+			SDK.fetchJSON(API + "/settings/guardrails", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					profile: curProf === "custom" ? "custom" : curProf,
+					max_risk_pct: settings.data.max_risk_pct,
+					daily_dd_pct: settings.data.daily_dd_pct,
+					weekly_dd_pct: settings.data.weekly_dd_pct,
+					kill_dd_pct: settings.data.kill_dd_pct,
+					max_positions: settings.data.max_positions,
+					max_consec_losses: settings.data.max_consec_losses,
+					dd_mode: settings.data.dd_mode,
+					profit_target_pct: settings.data.profit_target_pct,
+					execution_mode: nextMode,
+				}),
+			})
+				.then(function () {
+					flash(
+						nextMode === "copilot"
+							? "Switched to Co-Pilot mode (signals & alerts only, zero auto orders)."
+							: "Switched to Autonomous execution mode.",
+						false,
+					);
+					reload();
+				})
+				.catch(function (err) {
+					flash("Execution mode switch failed: " + explainError(err), true);
+				});
+		}
+
+		function decideCopilotSignal(id, action) {
+			SDK.fetchJSON(API + "/copilot-signals/" + id + "/" + action, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: "{}",
+			})
+				.then(function () {
+					flash("Co-Pilot signal #" + id + " " + action + ".", false);
+					reload();
+				})
+				.catch(function (err) {
+					flash("Signal update failed: " + explainError(err), true);
+				});
+		}
 
 		var editGuardState = React.useState(false);
 		var showGuardForm = editGuardState[0];
@@ -509,6 +566,24 @@
 				),
 			]),
 			h("div", { key: "act", className: "q-actions" }, [
+				h(
+					"button",
+					{
+						key: "mode-btn",
+						type: "button",
+						className:
+							settings.data && settings.data.execution_mode === "copilot"
+								? "q-btn q-btn-primary"
+								: "q-btn",
+						disabled: !settings.data,
+						onClick: toggleExecutionMode,
+						title:
+							"Switch between Autonomous execution and Co-Pilot mode (signals + sizing only)",
+					},
+					settings.data && settings.data.execution_mode === "copilot"
+						? "Co-Pilot mode: ON"
+						: "Mode: Auto",
+				),
 				h(
 					"button",
 					{
@@ -917,6 +992,145 @@
 			]);
 		}
 
+		function renderCoPilotPanel() {
+			var isCoPilot =
+				settings.data && settings.data.execution_mode === "copilot";
+			var sigList =
+				copilot.data && Array.isArray(copilot.data.signals)
+					? copilot.data.signals
+					: [];
+			if (!isCoPilot && sigList.length === 0) return null;
+
+			return h("div", { key: "cp-card", className: "q-panel" }, [
+				h("div", { key: "cph", className: "q-panel-head" }, [
+					h(
+						"h3",
+						{ key: "cpt", className: "q-panel-title" },
+						"Co-Pilot trade signals",
+					),
+					h(
+						"span",
+						{
+							key: "cps",
+							className:
+								"q-pill " + (isCoPilot ? "q-pill-primary" : "q-pill-muted"),
+						},
+						isCoPilot ? "Co-Pilot active" : "Auto mode",
+					),
+				]),
+				sigList.length
+					? h(
+							"div",
+							{ key: "cpw", className: "q-table-wrap" },
+							h("table", { className: "q-table" }, [
+								h(
+									"thead",
+									{ key: "th" },
+									h("tr", null, [
+										h("th", { key: "s" }, "Signal"),
+										h("th", { key: "l", className: "q-num" }, "Lot / Risk"),
+										h(
+											"th",
+											{ key: "p", className: "q-num" },
+											"Entry / SL / TP",
+										),
+										h("th", { key: "st", className: "q-num" }, "Action"),
+									]),
+								),
+								h(
+									"tbody",
+									{ key: "tb" },
+									sigList.slice(0, 6).map(function (sig) {
+										var pending = sig.status === "pending";
+										return h("tr", { key: sig.id }, [
+											h("td", { key: "s" }, [
+												h(
+													"span",
+													{
+														key: "b",
+														className:
+															"q-pill " +
+															(sig.side === "buy"
+																? "q-pill-primary"
+																: "q-pill-danger"),
+													},
+													String(sig.side || "").toUpperCase(),
+												),
+												" " + sig.symbol + " " + sig.timeframe,
+											]),
+											h(
+												"td",
+												{ key: "l", className: "q-num" },
+												fmtNum(sig.volume, 2) +
+													" (" +
+													fmtNum(sig.risk_pct, 2) +
+													"%)",
+											),
+											h(
+												"td",
+												{ key: "p", className: "q-num" },
+												fmtNum(sig.entry_price, 2) +
+													" / " +
+													fmtNum(sig.sl, 2) +
+													" / " +
+													fmtNum(sig.tp, 2),
+											),
+											h(
+												"td",
+												{ key: "st", className: "q-num" },
+												pending
+													? h(
+															"span",
+															{
+																className: "q-actions",
+																style: { justifyContent: "flex-end" },
+															},
+															[
+																h(
+																	"button",
+																	{
+																		key: "ack",
+																		type: "button",
+																		className: "q-btn q-btn-primary",
+																		onClick: function () {
+																			decideCopilotSignal(sig.id, "ack");
+																		},
+																	},
+																	"Ack",
+																),
+																h(
+																	"button",
+																	{
+																		key: "dis",
+																		type: "button",
+																		className: "q-btn q-btn-ghost",
+																		onClick: function () {
+																			decideCopilotSignal(sig.id, "dismiss");
+																		},
+																	},
+																	"Dismiss",
+																),
+															],
+														)
+													: h(
+															"span",
+															{ className: "text-text-secondary" },
+															sig.status,
+														),
+											),
+										]);
+									}),
+								),
+							]),
+						)
+					: h(
+							"div",
+							{ key: "cpe", className: "q-empty text-text-secondary" },
+							"Co-Pilot is listening on closed bars. Ready-to-execute setups with exact lot, SL, and TP will appear here without placing automated orders.",
+						),
+			]);
+		}
+
 		function renderAccountProfilePanel() {
 			var s = settings.data;
 			var v = viability.data;
@@ -1239,6 +1453,7 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
+						renderCoPilotPanel(),
 						renderSamplingLadder(),
 						h("div", { key: "gate-card", className: "q-panel" }, [
 							h("div", { key: "gh", className: "q-panel-head" }, [
@@ -1929,6 +2144,7 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
+						renderCoPilotPanel(),
 						renderSamplingLadder(),
 						h("div", { key: "cyc-panel", className: "q-panel" }, [
 							h(

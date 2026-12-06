@@ -27,8 +27,10 @@ done
 metrics=$("${DC[@]}" exec -T core curl -sS --max-time 5 http://127.0.0.1:8080/api/metrics) || fail "core metrics unreachable"
 echo "$metrics" | jq -e . >/dev/null || fail "core metrics are not JSON"
 
+ws_json=$("${DC[@]}" exec -T core curl -sS --max-time 5 http://127.0.0.1:8080/api/workspace 2>/dev/null || echo '{}')
+inst=$(echo "$ws_json" | jq -r '.instrument // "BTCUSD"' 2>/dev/null || echo "BTCUSD")
 if [[ -z "$MAX_BAR_AGE" ]]; then
-	tf=$("${DC[@]}" exec -T core curl -sS --max-time 5 http://127.0.0.1:8080/api/workspace 2>/dev/null | jq -r '.timeframe // "M15"' 2>/dev/null || echo "M15")
+	tf=$(echo "$ws_json" | jq -r '.timeframe // "M15"' 2>/dev/null || echo "M15")
 	case "$tf" in
 	M1) MAX_BAR_AGE=600 ;;
 	M5) MAX_BAR_AGE=900 ;;
@@ -44,7 +46,15 @@ fi
 last_bar=$(echo "$metrics" | jq -r '.last_bar_at // empty')
 [[ -n "$last_bar" ]] || fail "no bars recorded"
 age=$(($(date -u +%s) - $(date -u -d "$last_bar" +%s)))
-((age <= MAX_BAR_AGE)) || fail "last bar is ${age}s old (limit ${MAX_BAR_AGE}s)"
+dow=$(date -u +%u)
+is_crypto=0
+[[ "$inst" == "BTCUSD" || "$inst" == "ETHUSD" ]] && is_crypto=1
+if ((is_crypto == 0 && (dow == 6 || dow == 7))); then
+	bar_note="market closed (weekend, last bar ${age}s old)"
+else
+	((age <= MAX_BAR_AGE)) || fail "last bar is ${age}s old (limit ${MAX_BAR_AGE}s)"
+	bar_note="last bar ${age}s old"
+fi
 
 connections=$(echo "$metrics" | jq -r '.db_connections // 0')
 ((connections <= 80)) || fail "database has ${connections} connections"
@@ -52,4 +62,4 @@ connections=$(echo "$metrics" | jq -r '.db_connections // 0')
 halted=$(echo "$metrics" | jq -r '.halted')
 [[ "$halted" == "false" ]] || echo "warning: account is halted" >&2
 
-echo "ok: $("${DC[@]}" ps --services | wc -l) services, metrics fresh, last bar ${age}s old"
+echo "ok: $("${DC[@]}" ps --services | wc -l) services, metrics fresh, ${bar_note}"

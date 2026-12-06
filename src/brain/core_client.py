@@ -134,6 +134,44 @@ def macro_bias(instrument: str = "BTCUSD") -> dict:
     return _request("GET", f"/api/macro/bias?instrument={q}")
 
 
+def macro_history(instrument: str = "BTCUSD", limit: int = 500) -> list[dict]:
+    q = urllib.parse.quote(instrument.upper())
+    return _request("GET", f"/api/macro/history?instrument={q}&limit={int(limit)}").get(
+        "snapshots", []
+    )
+
+
+def copilot_signals(limit: int = 30) -> list[dict]:
+    return _request("GET", f"/api/copilot/signals?limit={int(limit)}").get(
+        "signals", []
+    )
+
+
+def record_copilot_signal(signal: dict) -> dict:
+    return _request("POST", "/api/copilot/signals", signal)
+
+
+def send_alert(message: str, severity: str = "info") -> bool:
+    """Best-effort webhook push (Discord/Slack/Telegram bridge via ALERT_WEBHOOK_URL)."""
+    url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+    if not url or not message.strip():
+        return False
+    prefix = "[ALERT]" if severity == "critical" else "[QUANT]"
+    text = f"{prefix} {message}"
+    body = json.dumps({"text": text, "content": text}).encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "hermes-quant/0.4"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return 200 <= resp.status < 300
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
+
+
 def record_macro_bias(snapshot: dict) -> dict:
     return _request("POST", "/api/macro/bias", snapshot)
 

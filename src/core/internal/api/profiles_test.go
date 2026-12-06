@@ -46,3 +46,17 @@ func TestResolveGuardrailsPresetsAndValidation(t *testing.T) {
 		t.Fatal("expected error for kill_dd_pct < daily_dd_pct")
 	}
 }
+
+
+func TestExecutionModeCoPilotValidation(t *testing.T) {
+	cp, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "prop-phase1", ExecutionMode: "copilot"})
+	if err != nil {
+		t.Fatalf("expected copilot mode valid, got %v", err)
+	}
+	if cp.ExecutionMode != "copilot" {
+		t.Fatalf("expected execution_mode=copilot, got %q", cp.ExecutionMode)
+	}
+	if _, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "standard", ExecutionMode: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid execution_mode")
+	}
+}

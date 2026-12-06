@@ -27,6 +27,7 @@ type AccountProfilePreset struct {
 	MaxConsecLosses int     `json:"max_consec_losses"`
 	DDMode          string  `json:"dd_mode"`
 	ProfitTargetPct float64 `json:"profit_target_pct"`
+	ExecutionMode   string  `json:"execution_mode,omitempty"`
 }
 
 var accountProfilePresets = map[string]AccountProfilePreset{
@@ -107,6 +108,7 @@ type guardrailsUpdate struct {
 	MaxConsecLosses    *int     `json:"max_consec_losses"`
 	DDMode             string   `json:"dd_mode"`
 	ProfitTargetPct    *float64 `json:"profit_target_pct"`
+	ExecutionMode      string   `json:"execution_mode"`
 	ResetInitialEquity bool     `json:"reset_initial_equity"`
 }
 
@@ -149,6 +151,12 @@ func resolveGuardrailsUpdate(in guardrailsUpdate) (AccountProfilePreset, error) 
 	}
 	if in.ProfitTargetPct != nil {
 		out.ProfitTargetPct = *in.ProfitTargetPct
+	}
+	if in.ExecutionMode != "" {
+		if in.ExecutionMode != "auto" && in.ExecutionMode != "copilot" {
+			return out, errors.New("api: execution_mode must be 'auto' or 'copilot'")
+		}
+		out.ExecutionMode = in.ExecutionMode
 	}
 
 	if out.MaxRiskPct <= 0 || out.MaxRiskPct > 5.0 {
@@ -200,11 +208,13 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		UPDATE account_guardrails
 		SET profile = $1, max_risk_pct = $2, daily_dd_pct = $3, weekly_dd_pct = $4,
 		    kill_dd_pct = $5, max_positions = $6, max_consec_losses = $7,
-		    dd_mode = $8, profit_target_pct = $9, updated_at = now()
+		    dd_mode = $8, profit_target_pct = $9,
+		    execution_mode = COALESCE(NULLIF($10, ''), execution_mode),
+		    updated_at = now()
 		WHERE account_id = 1`,
 		resolved.Name, resolved.MaxRiskPct, resolved.DailyDDPct, resolved.WeeklyDDPct,
 		resolved.KillDDPct, resolved.MaxPositions, resolved.MaxConsecLosses,
-		resolved.DDMode, resolved.ProfitTargetPct); err != nil {
+		resolved.DDMode, resolved.ProfitTargetPct, resolved.ExecutionMode); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}

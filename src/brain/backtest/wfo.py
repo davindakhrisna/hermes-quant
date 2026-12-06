@@ -100,6 +100,9 @@ def walk_forward(
     risk_pct: float = 0.5,
     session_start_utc: str = "",
     session_end_utc: str = "",
+    macro_bias_series: Sequence[dict | None] | None = None,
+    macro_bias_mode: str = "off",
+    macro_bias_threshold: float = 0.25,
 ) -> WFOResult:
     """Run rolling Walk-Forward OOS evaluation with strict causal folds."""
     if folds < 2:
@@ -125,6 +128,11 @@ def walk_forward(
         # then evaluate ONLY trades opened inside [oos_start, oos_end).
         warmup = min(oos_start, 250)
         window_bars = bars[oos_start - warmup : oos_end]
+        window_macro = (
+            macro_bias_series[oos_start - warmup : oos_end]
+            if macro_bias_series is not None
+            else None
+        )
         oos_start_ts = bars[oos_start].ts
 
         res: Result = run(
@@ -135,6 +143,9 @@ def walk_forward(
             risk_pct=risk_pct,
             session_start_utc=session_start_utc,
             session_end_utc=session_end_utc,
+            macro_bias_series=window_macro,
+            macro_bias_mode=macro_bias_mode,
+            macro_bias_threshold=macro_bias_threshold,
         )
         oos_trades = [t for t in res.trades if t.entry_ts >= oos_start_ts]
         rs = [t.r_multiple for t in oos_trades]

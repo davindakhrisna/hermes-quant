@@ -127,6 +127,7 @@ services:
       - PORT=8081
       - CORE_URL=http://core:8080
       - QDRANT_URL=http://qdrant:6333
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
     depends_on:
       core:
         condition: service_healthy
@@ -154,6 +155,7 @@ services:
     environment:
       - CORE_URL=http://core:8080
       - QDRANT_URL=http://qdrant:6333
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
     depends_on:
       core:
         condition: service_healthy
@@ -175,6 +177,7 @@ services:
     environment:
       - CORE_URL=http://core:8080
       - QDRANT_URL=http://qdrant:6333
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
       - NEWS_CALENDAR=/app/news/calendar.json
       - NEWS_SOURCE=${NEWS_SOURCE:-forexfactory}
     depends_on:

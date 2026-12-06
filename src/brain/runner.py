@@ -363,8 +363,14 @@ def main() -> int:
                 print(f"runner: stale bars last={last_ts}, skipping", flush=True)
                 time.sleep(interval)
                 continue
+            try:
+                guardrails = core_client.settings()
+            except (OSError, ValueError, KeyError, RuntimeError):
+                guardrails = None
+            execution_mode = str((guardrails or {}).get("execution_mode") or "auto")
+
             raw_signal = signal_for(snapshot, strategy)
-            if current.get("open_positions", 0) > 0:
+            if execution_mode != "copilot" and current.get("open_positions", 0) > 0:
                 try:
                     moved = manage_open_positions(
                         core_client,
@@ -381,6 +387,7 @@ def main() -> int:
             else:
                 initial_stops.clear()
             signal = raw_signal
+            macro_note = ""
             if signal != 0:
                 spec = parse_strategy_spec(
                     workspace.get("params"),
@@ -405,10 +412,6 @@ def main() -> int:
                 symbol = core_client.symbol(workspace["symbol"])
                 stop_distance = strategy.stop_distance(to_bars(snapshot))
                 try:
-                    guardrails = core_client.settings()
-                except (OSError, ValueError, KeyError, RuntimeError):
-                    guardrails = None
-                try:
                     tick = core_client.price(workspace["symbol"])
                 except (OSError, ValueError, KeyError, RuntimeError):
                     tick = None
@@ -426,22 +429,61 @@ def main() -> int:
                     risk_pct,
                 )
                 if intent is not None:
-                    try:
-                        result = core_client.place(intent)
+                    if execution_mode == "copilot":
+                        # Co-Pilot Mode: publish actionable signal & alert only,
+                        # NEVER calling /api/intents or MT5 order_send.
+                        entry_px = (
+                            float(tick["ask"])
+                            if (tick and intent["side"] == "buy" and tick.get("ask"))
+                            else float(tick["bid"])
+                            if (tick and intent["side"] == "sell" and tick.get("bid"))
+                            else float(snapshot[-1]["close"])
+                        )
+                        sig_payload = {
+                            "workspace_id": int(workspace["id"]),
+                            "bar_ts": last_ts,
+                            "symbol": workspace["symbol"],
+                            "timeframe": workspace["timeframe"],
+                            "side": intent["side"],
+                            "entry_price": round(
+                                entry_px, int(symbol.get("digits", 2))
+                            ),
+                            "sl": intent["sl"],
+                            "tp": intent["tp"],
+                            "volume": intent["volume"],
+                            "risk_pct": intent["risk_pct"],
+                            "macro_note": macro_note,
+                            "rationale": f"{workspace.get('strategy_family')} bar={last_ts}",
+                        }
+                        core_client.record_copilot_signal(sig_payload)
+                        core_client.send_alert(
+                            f"CO-PILOT {sig_payload['side'].upper()} {sig_payload['symbol']} ({sig_payload['timeframe']}) "
+                            f"vol={sig_payload['volume']} risk={sig_payload['risk_pct']}% "
+                            f"entry={sig_payload['entry_price']} SL={sig_payload['sl']} TP={sig_payload['tp']}",
+                            severity="info",
+                        )
                         print(
-                            f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> {result.get('state')}",
+                            f"runner: [co-pilot] {sig_payload['side']} {sig_payload['symbol']} vol={sig_payload['volume']} bar={last_ts}",
                             flush=True,
                         )
                         last_acted = last_ts
-                    except urllib.error.HTTPError as exc:
-                        if exc.code == 422:
+                    else:
+                        try:
+                            result = core_client.place(intent)
                             print(
-                                f"runner: intent rejected (422) bar={last_ts}, skipping retries",
+                                f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> {result.get('state')}",
                                 flush=True,
                             )
                             last_acted = last_ts
-                        else:
-                            raise
+                        except urllib.error.HTTPError as exc:
+                            if exc.code == 422:
+                                print(
+                                    f"runner: intent rejected (422) bar={last_ts}, skipping retries",
+                                    flush=True,
+                                )
+                                last_acted = last_ts
+                            else:
+                                raise
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             print(f"runner: {exc}", flush=True)
         time.sleep(interval)

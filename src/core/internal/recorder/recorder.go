@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hermes-quant/core/internal/market"
@@ -13,10 +14,16 @@ import (
 
 const barsRetention = 5000
 
+// researchTimeframes are recorded alongside the live workspace's timeframe so
+// WFO and RSI sweeps across M5/M15/H1 read warm Postgres history without
+// hammering the MT5 RPyC bridge.
+var researchTimeframes = []string{"M5", "M15", "H1"}
+
 type Recorder struct {
-	pool      *pgxpool.Pool
-	client    *market.Client
-	lastPrune time.Time
+	pool             *pgxpool.Pool
+	client           *market.Client
+	lastPrune        time.Time
+	lastResearchSync time.Time
 }
 
 func New(pool *pgxpool.Pool, client *market.Client) *Recorder {
@@ -71,34 +78,70 @@ func (r *Recorder) sync(ctx context.Context) error {
 	}
 	defer rows.Close()
 
-	type target struct{ symbol, timeframe string }
+	type target struct {
+		symbol    string
+		timeframe string
+		count     int
+	}
+	seen := make(map[string]bool)
 	var targets []target
+	includeResearch := time.Since(r.lastResearchSync) >= 5*time.Minute
 	for rows.Next() {
-		var t target
-		if err := rows.Scan(&t.symbol, &t.timeframe); err != nil {
+		var sym, tf string
+		if err := rows.Scan(&sym, &tf); err != nil {
 			return err
 		}
-		targets = append(targets, t)
+		key := sym + "|" + tf
+		if !seen[key] {
+			seen[key] = true
+			targets = append(targets, target{symbol: sym, timeframe: tf, count: 3000})
+		}
+		if includeResearch {
+			for _, rtf := range researchTimeframes {
+				rkey := sym + "|" + rtf
+				if !seen[rkey] {
+					seen[rkey] = true
+					targets = append(targets, target{symbol: sym, timeframe: rtf, count: 1500})
+				}
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if includeResearch && len(targets) > 0 {
+		r.lastResearchSync = time.Now()
+	}
+
+	const upsertSQL = `
+		INSERT INTO bars (symbol, timeframe, ts, open, high, low, close, volume)
+		VALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8)
+		ON CONFLICT (symbol, timeframe, ts) DO UPDATE SET
+		  open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+		  close = EXCLUDED.close, volume = EXCLUDED.volume`
 
 	for _, t := range targets {
-		bars, err := r.client.Bars(ctx, t.symbol, t.timeframe, 3000)
+		bars, err := r.client.Bars(ctx, t.symbol, t.timeframe, t.count)
 		if err != nil {
-			return err
+			log.Printf("recorder: fetch %s/%s failed: %v", t.symbol, t.timeframe, err)
+			continue
 		}
+		if len(bars) == 0 {
+			continue
+		}
+		batch := &pgx.Batch{}
 		for _, b := range bars {
-			if _, err := r.pool.Exec(ctx, `
-				INSERT INTO bars (symbol, timeframe, ts, open, high, low, close, volume)
-				VALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8)
-				ON CONFLICT (symbol, timeframe, ts) DO UPDATE SET
-				  open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-				  close = EXCLUDED.close, volume = EXCLUDED.volume`,
-				t.symbol, t.timeframe, b.TS, b.Open, b.High, b.Low, b.Close, b.Volume); err != nil {
+			batch.Queue(upsertSQL, t.symbol, t.timeframe, b.TS, b.Open, b.High, b.Low, b.Close, b.Volume)
+		}
+		br := r.pool.SendBatch(ctx, batch)
+		for range bars {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
 				return err
 			}
+		}
+		if err := br.Close(); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -217,6 +217,23 @@ def _close_position(
     return new_equity
 
 
+def _macro_allows_entry(
+    want: int,
+    snap: dict | None,
+    mode: str,
+    threshold: float,
+) -> bool:
+    if mode != "filter_opposing" or not snap or snap.get("stale"):
+        return True
+    bias = float(snap.get("directional_bias", 0.0) or 0.0)
+    conf = float(snap.get("confidence", 0.0) or 0.0)
+    if conf < 0.35:
+        return True
+    if want == 1 and bias <= -threshold:
+        return False
+    return not (want == -1 and bias >= threshold)
+
+
 def run(
     bars: Sequence[Bar],
     strategy,
@@ -225,6 +242,9 @@ def run(
     risk_pct: float = 0.5,
     session_start_utc: str = "",
     session_end_utc: str = "",
+    macro_bias_series: Sequence[dict | None] | None = None,
+    macro_bias_mode: str = "off",
+    macro_bias_threshold: float = 0.25,
 ) -> Result:
     if len(bars) < 3:
         raise ValueError("engine: need at least 3 bars")
@@ -296,10 +316,18 @@ def run(
                 position = None
                 continue
 
+        macro_snap = (
+            macro_bias_series[i]
+            if macro_bias_series is not None and i < len(macro_bias_series)
+            else None
+        )
         if (
             position is None
             and want in (1, -1)
             and _in_utc_session(nxt.ts, session_start_utc, session_end_utc)
+            and _macro_allows_entry(
+                want, macro_snap, macro_bias_mode, macro_bias_threshold
+            )
         ):
             stop_distance = strategy.stop_distance(bars[: i + 1])
             if stop_distance > 0:

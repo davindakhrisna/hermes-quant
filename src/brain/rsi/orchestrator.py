@@ -28,8 +28,10 @@ from evaluator import (
     from_rs,
 )
 from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
+from macro.bias import align_macro_to_bars
 from rsi.market_snapshot import build_market_snapshot
 from strategies.families import ALL_FAMILIES
+from strategies.spec import parse_strategy_spec
 from strategies.validator import validate_strategy
 from strategy import make_strategy
 
@@ -316,8 +318,8 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         }
 
     workspace = client.workspace()
-    symbol = workspace["symbol"]
-    timeframe = workspace["timeframe"]
+    symbol = str(payload.get("symbol") or workspace["symbol"])
+    timeframe = str(payload.get("timeframe") or workspace["timeframe"])
     instrument = str(workspace.get("instrument") or "BTCUSD").upper()
     live_id = int(workspace.get("id") or client.state().get("live_workspace_id") or 0)
 
@@ -342,6 +344,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     spread = 0.0
     tick_size = 0.0
     tick_value = 0.0
+    swap_est = 0.0
     try:
         tick = client.price(symbol)
         spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
@@ -351,9 +354,35 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         sym_info = client.symbol(symbol)
         tick_size = float(sym_info.get("tick_size") or 0.0)
         tick_value = float(sym_info.get("tick_value") or 0.0)
+        raw_swap = max(
+            abs(float(sym_info.get("swap_long") or 0.0)),
+            abs(float(sym_info.get("swap_short") or 0.0)),
+        )
+        if raw_swap > 0 and tick_value > 0:
+            swap_est = round(0.25 * raw_swap * tick_value, 4)
     except (OSError, ValueError, KeyError, RuntimeError):
         pass
-    costs = Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+    costs = Costs(
+        spread=spread,
+        swap=swap_est,
+        tick_size=tick_size,
+        tick_value=tick_value,
+    )
+
+    cand_spec = parse_strategy_spec(params, family)
+    macro_series = None
+    if cand_spec.regime_filter.macro_bias_mode == "filter_opposing" and hasattr(
+        client, "macro_history"
+    ):
+        try:
+            snaps = client.macro_history(instrument, limit=1000)
+            if snaps:
+                macro_series = align_macro_to_bars(bars, snaps)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            macro_series = None
+
+    sess_start = str(workspace.get("session_start_utc") or "")
+    sess_end = str(workspace.get("session_end_utc") or "")
 
     # Stage 4b: Walk-Forward + live parity + multiple-testing hurdle
     cand_wfo = walk_forward(
@@ -363,6 +392,11 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         family=family,
         params=params,
         folds=folds,
+        session_start_utc=sess_start,
+        session_end_utc=sess_end,
+        macro_bias_series=macro_series,
+        macro_bias_mode=cand_spec.regime_filter.macro_bias_mode,
+        macro_bias_threshold=cand_spec.regime_filter.macro_bias_threshold,
     )
     live_family = workspace.get("strategy_family") or "donchian-breakout"
     live_params = workspace.get("params") or {}
@@ -373,6 +407,8 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         family=live_family,
         params=live_params,
         folds=folds,
+        session_start_utc=sess_start,
+        session_end_utc=sess_end,
     )
 
     try:
@@ -394,18 +430,10 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         n_trials=n_trials,
         min_oos_trades=min_oos_trades,
     )
-    if not passed:
-        return {
-            "promoted": False,
-            "validation": asdict(report),
-            "candidate_wfo": asdict(cand_wfo),
-            "live_wfo": asdict(live_wfo),
-            "n_trials": n_trials,
-            "reasons": reasons,
-        }
 
-    # Stage 6: Create immutable draft workspace (human activates when flat!)
-    name = str(payload.get("name") or f"RSI {family} {symbol} {timeframe}")
+    trades = list(reversed(_live_trades(client, 500)))
+    rs = [float(t.get("r_multiple") or 0.0) for t in trades]
+    live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
     draft_cfg = {
         "instrument": workspace["instrument"],
         "broker_symbol": symbol,
@@ -418,13 +446,49 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         "strategy_family": family,
         "params": params,
     }
+
+    if not passed:
+        # Record rejected/falsified RSI cycles so dashboard observability and
+        # multiple-testing n_trials remain accurate even when WFO rejects.
+        try:
+            client.record_rsi_cycle(
+                {
+                    "live_workspace_id": live_id,
+                    "win_rate": round(live_wr, 2),
+                    "target_wr": float(workspace["target_wr"]),
+                    "sample_size": len(rs),
+                    "candidate_config": draft_cfg,
+                    "evidence": {
+                        "outcome": "rejected",
+                        "reasons": reasons,
+                        "hypothesis": hypothesis,
+                        "invalidation": invalidation,
+                        "risk_audit_notes": audit_notes,
+                        "anchors": anchors,
+                        "n_trials": n_trials,
+                        "candidate_wfo": asdict(cand_wfo),
+                        "live_wfo": asdict(live_wfo),
+                    },
+                    "created_workspace_id": None,
+                }
+            )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"rsi: failed to record rejected cycle ({exc})", flush=True)
+        return {
+            "promoted": False,
+            "validation": asdict(report),
+            "candidate_wfo": asdict(cand_wfo),
+            "live_wfo": asdict(live_wfo),
+            "n_trials": n_trials,
+            "reasons": reasons,
+        }
+
+    # Stage 6: Create immutable draft workspace (human activates when flat!)
+    name = str(payload.get("name") or f"RSI {family} {symbol} {timeframe}")
     created = client.create_workspace(name, draft_cfg, created_by="rsi-agent")
     new_ws_id = int(created.get("id") or 0)
 
-    # Record RSI cycle & strategy_hypothesis Knowledge Card
-    trades = list(reversed(_live_trades(client, 500)))
-    rs = [float(t.get("r_multiple") or 0.0) for t in trades]
-    live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
+    # Record promoted RSI cycle & notify human via optional webhook
     cycle_error = ""
     try:
         client.record_rsi_cycle(
@@ -435,6 +499,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                 "sample_size": len(rs),
                 "candidate_config": draft_cfg,
                 "evidence": {
+                    "outcome": "promoted",
                     "hypothesis": hypothesis,
                     "invalidation": invalidation,
                     "risk_audit_notes": audit_notes,
@@ -449,6 +514,12 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         cycle_error = str(exc)
         print(f"rsi: failed to record rsi cycle ({exc})", flush=True)
+
+    if hasattr(client, "send_alert"):
+        client.send_alert(
+            f"RSI promoted draft #{new_ws_id} ({name}) — WFO OOS E={cand_wfo.oos_expectancy_r:+.3f}R, PF={cand_wfo.oos_profit_factor:.2f}. Review & Activate in /quant.",
+            severity="info",
+        )
 
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     card_id = make_card_id("hyp", f"{new_ws_id}:{cand_wfo.config_hash}")

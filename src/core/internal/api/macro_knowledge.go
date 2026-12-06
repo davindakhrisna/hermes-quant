@@ -172,6 +172,57 @@ func (s *Server) recordMacroBias(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "instrument": in.Instrument})
 }
 
+func (s *Server) listMacroHistory(w http.ResponseWriter, r *http.Request) {
+	instrument := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("instrument")))
+	if instrument == "" {
+		instrument = "BTCUSD"
+	}
+	limit := 500
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 2000 {
+			limit = parsed
+		}
+	}
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT directional_bias, regime, vsi_regime, confidence, computed_at, valid_until
+		FROM (
+			SELECT directional_bias, regime, vsi_regime, confidence, computed_at, valid_until
+			FROM macro_bias_snapshots
+			WHERE instrument = $1
+			ORDER BY computed_at DESC LIMIT $2
+		) sub
+		ORDER BY computed_at ASC`, instrument, limit)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var bias, conf float64
+		var regime, vsi string
+		var computedAt, validUntil time.Time
+		if err := rows.Scan(&bias, &regime, &vsi, &conf, &computedAt, &validUntil); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"instrument":       instrument,
+			"directional_bias": bias,
+			"regime":           regime,
+			"vsi_regime":       vsi,
+			"confidence":       conf,
+			"computed_at":      computedAt.UTC().Format(time.RFC3339),
+			"valid_until":      validUntil.UTC().Format(time.RFC3339),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"instrument": instrument, "snapshots": out})
+}
+
 type KnowledgeCardInput struct {
 	CardID      string          `json:"card_id"`
 	CardType    string          `json:"card_type"`

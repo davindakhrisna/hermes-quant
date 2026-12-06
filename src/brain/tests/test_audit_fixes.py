@@ -340,6 +340,46 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(r35["sampling_ladder"]["reached_milestone"], 35)
         self.assertTrue(any("wr_below_target" in x for x in r35["trigger_reasons"]))
 
+    def test_engine_macro_bias_replay_filters_opposing_entries(self) -> None:
+        bars = [
+            Bar(0, 100, 101, 99, 100),
+            Bar(1, 100, 101, 99, 100),  # long signal here -> blocked by bearish macro!
+            Bar(2, 100, 105, 99.5, 104),
+            Bar(3, 104, 106, 103, 105),
+        ]
+
+        class AlwaysLongBar1:
+            reward_ratio = 2.0
+            exit_on_reverse = False
+
+            def stop_distance(self, _bars):
+                return 2.0
+
+            def signal(self, prefix):
+                return 1 if len(prefix) == 2 else 0
+
+        bearish = [{"directional_bias": -0.6, "confidence": 0.8, "stale": False}] * 4
+        res_blocked = run(
+            bars,
+            AlwaysLongBar1(),
+            Costs(spread=0.0, commission=0.0),
+            macro_bias_series=bearish,
+            macro_bias_mode="filter_opposing",
+            macro_bias_threshold=0.25,
+        )
+        self.assertEqual(len(res_blocked.trades), 0)
+
+        bullish = [{"directional_bias": 0.6, "confidence": 0.8, "stale": False}] * 4
+        res_allowed = run(
+            bars,
+            AlwaysLongBar1(),
+            Costs(spread=0.0, commission=0.0),
+            macro_bias_series=bullish,
+            macro_bias_mode="filter_opposing",
+            macro_bias_threshold=0.25,
+        )
+        self.assertEqual(len(res_allowed.trades), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,10 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/settings/live", s.adminOnly(s.setLive))
 	mux.HandleFunc("POST /api/settings/guardrails", s.adminOnly(s.updateGuardrails))
 	mux.HandleFunc("GET /api/account/viability", s.accountViability)
+	mux.HandleFunc("GET /api/copilot/signals", s.listCopilotSignals)
+	mux.HandleFunc("POST /api/copilot/signals", s.createCopilotSignal)
+	mux.HandleFunc("POST /api/copilot/signals/{id}/ack", s.adminOnly(s.decideCopilotSignal("acknowledged")))
+	mux.HandleFunc("POST /api/copilot/signals/{id}/dismiss", s.adminOnly(s.decideCopilotSignal("dismissed")))
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/symbol", s.symbol)
 	mux.HandleFunc("GET /api/price", s.price)
@@ -79,6 +83,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/proposals/{id}/promote", s.adminOnly(s.promoteProposal))
 	mux.HandleFunc("POST /api/proposals/{id}/reject", s.adminOnly(s.rejectProposal))
 	mux.HandleFunc("GET /api/macro/bias", s.getMacroBias)
+	mux.HandleFunc("GET /api/macro/history", s.listMacroHistory)
 	mux.HandleFunc("POST /api/macro/bias", s.recordMacroBias)
 	mux.HandleFunc("GET /api/knowledge/cards", s.listKnowledgeCards)
 	mux.HandleFunc("POST /api/knowledge/cards", s.upsertKnowledgeCard)
@@ -337,18 +342,18 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	var allowLive bool
-	var profile, ddMode, currency string
+	var profile, ddMode, executionMode, currency string
 	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
 	var initialEquity *float64
 	var maxPositions, maxConsecLosses int
 	if err := s.pool.QueryRow(r.Context(), `
-		SELECT g.allow_live, g.profile, g.dd_mode, g.daily_dd_pct, g.weekly_dd_pct,
+		SELECT g.allow_live, g.profile, g.dd_mode, g.execution_mode, g.daily_dd_pct, g.weekly_dd_pct,
 		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
 		       g.profit_target_pct, a.currency, a.initial_equity
 		FROM account_guardrails g
 		JOIN accounts a ON a.id = g.account_id
 		WHERE g.account_id = 1`).
-		Scan(&allowLive, &profile, &ddMode, &dailyDD, &weeklyDD,
+		Scan(&allowLive, &profile, &ddMode, &executionMode, &dailyDD, &weeklyDD,
 			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
 			&profitTarget, &currency, &initialEquity); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
@@ -367,6 +372,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allow_live": allowLive, "profile": profile, "dd_mode": ddMode,
+		"execution_mode": executionMode,
 		"daily_dd_pct": dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
 		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,

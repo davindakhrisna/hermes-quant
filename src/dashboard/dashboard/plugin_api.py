@@ -232,6 +232,21 @@ def viability(symbol: str = "") -> dict:
     return _get("/api/account/viability" + suffix, timeout=8.0)
 
 
+@router.get("/copilot-signals")
+def copilot_signals(limit: int = 30) -> dict:
+    return _get(f"/api/copilot/signals?limit={int(limit)}")
+
+
+@router.post("/copilot-signals/{signal_id}/ack")
+def ack_copilot_signal(signal_id: int) -> dict:
+    return _post(f"/api/copilot/signals/{signal_id}/ack", {})
+
+
+@router.post("/copilot-signals/{signal_id}/dismiss")
+def dismiss_copilot_signal(signal_id: int) -> dict:
+    return _post(f"/api/copilot/signals/{signal_id}/dismiss", {})
+
+
 @router.post("/halt")
 def halt(payload: dict) -> dict:
     reason = str(payload.get("reason") or "manual dashboard halt")

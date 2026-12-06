@@ -17,8 +17,10 @@ import core_client
 from backtest.wfo import evaluate_wfo_gate, walk_forward
 from engine import Bar, Costs, run
 from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
+from macro.bias import align_macro_to_bars
 from rsi import build_market_snapshot, evaluate_rsi_trigger, propose_draft_via_gate
 from strategies.families import ALL_FAMILIES
+from strategies.spec import parse_strategy_spec
 from strategies.validator import validate_strategy
 from strategy import make_strategy
 
@@ -136,14 +138,43 @@ def backtest_wfo(payload: dict) -> dict:
         spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
     except (OSError, ValueError, KeyError, RuntimeError):
         spread = 0.0
+    swap_est = 0.0
     try:
         sym_info = core_client.symbol(symbol)
         tick_size = float(sym_info.get("tick_size") or 0.0)
         tick_value = float(sym_info.get("tick_value") or 0.0)
+        raw_swap = max(
+            abs(float(sym_info.get("swap_long") or 0.0)),
+            abs(float(sym_info.get("swap_short") or 0.0)),
+        )
+        # Estimate intraday carry fraction (0.25x 1-night swap per trade) in account currency/lot.
+        if raw_swap > 0 and tick_value > 0:
+            swap_est = round(0.25 * raw_swap * tick_value, 4)
     except (OSError, ValueError, KeyError, RuntimeError):
         pass
 
-    costs = Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+    spec = parse_strategy_spec(params, family)
+    macro_series = None
+    if spec.regime_filter.macro_bias_mode == "filter_opposing":
+        inst = str(payload.get("instrument") or "").upper()
+        if not inst:
+            upper = symbol.upper()
+            inst = (
+                "BTCUSD" if "BTC" in upper else "XAUUSD" if "XAU" in upper else "USTEC"
+            )
+        try:
+            snaps = core_client.macro_history(inst, limit=1000)
+            if snaps:
+                macro_series = align_macro_to_bars(bars, snaps)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            macro_series = None
+
+    costs = Costs(
+        spread=spread,
+        swap=swap_est,
+        tick_size=tick_size,
+        tick_value=tick_value,
+    )
     wfo = walk_forward(
         bars,
         lambda: make_strategy(params, family),
@@ -151,6 +182,11 @@ def backtest_wfo(payload: dict) -> dict:
         family=family,
         params=params,
         folds=folds,
+        session_start_utc=str(payload.get("session_start_utc") or ""),
+        session_end_utc=str(payload.get("session_end_utc") or ""),
+        macro_bias_series=macro_series,
+        macro_bias_mode=spec.regime_filter.macro_bias_mode,
+        macro_bias_threshold=spec.regime_filter.macro_bias_threshold,
     )
     passed, reasons = evaluate_wfo_gate(wfo, n_trials=n_trials)
     return {
