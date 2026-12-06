@@ -190,6 +190,7 @@ scripts/security-check.sh   # secrets untracked, loopback only, images pinned
 scripts/restore.sh <dump> <scratch_db>                # verify a dump safely
 scripts/loadtest.sh 50000                             # time SQL on a scratch DB
 scripts/loadtest-api.sh 200000                        # time API endpoints against a scratch DB
+scripts/loadtest-orders.sh 200                         # stress the order path with the fake broker
 CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
 ```
 
