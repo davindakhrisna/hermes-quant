@@ -175,6 +175,8 @@ executes on the MT5 account (demo or live).
   database and reports its table count
 - Migrations: recorded in `schema_migrations`; each file runs once, in a transaction
 - Bars: 5,000 most recent per symbol/timeframe, pruned every 30 minutes
+- Gate evaluates the newest 5,000 closed trades, so verdict latency stays bounded
+- API requests are capped at 1 MB and the server enforces 5s header / 30s write timeouts
 - Logs: json-file, 10 MB × 3 per service
 - Drawdown ladder: 3% daily deny, 8% weekly halt, 12% review, 20% peak kill
 - Weekly halt clears on a new week; a manual halt is only cleared by a human
@@ -186,7 +188,8 @@ scripts/health.sh           # every container healthy, core metrics fresh, bars 
 scripts/watchdog.sh         # cron-friendly: restart the services that are down
 scripts/security-check.sh   # secrets untracked, loopback only, images pinned
 scripts/restore.sh <dump> <scratch_db>                # verify a dump safely
-scripts/loadtest.sh 50000                             # time queries on a scratch DB
+scripts/loadtest.sh 50000                             # time SQL on a scratch DB
+scripts/loadtest-api.sh 200000                        # time API endpoints against a scratch DB
 CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
 ```
 

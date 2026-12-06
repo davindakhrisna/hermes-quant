@@ -62,7 +62,12 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/proposals", s.createProposal)
 	mux.HandleFunc("POST /api/proposals/{id}/promote", s.promoteProposal)
 	mux.HandleFunc("POST /api/proposals/{id}/reject", s.rejectProposal)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -426,11 +431,17 @@ func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
+	// Bound the sample so gate latency stays flat as the ledger grows. The
+	// promotion decision only needs a representative window, not every trade.
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT t.r_multiple FROM trades t
-		JOIN workspaces w ON w.id = t.workspace_id
-		WHERE w.status = 'live'
-		ORDER BY t.closed_at`)
+		SELECT r_multiple FROM (
+			SELECT t.r_multiple, t.closed_at FROM trades t
+			JOIN workspaces w ON w.id = t.workspace_id
+			WHERE w.status = 'live'
+			ORDER BY t.closed_at DESC
+			LIMIT 5000
+		) recent
+		ORDER BY closed_at`)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
