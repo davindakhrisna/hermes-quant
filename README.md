@@ -119,7 +119,7 @@ No paid feed and no personal API key is required for either lane.
 
 ```bash
 scripts/verify.sh        # config, fail-loud env, loopback ports, health, theme
-scripts/e2e.sh           # full lifecycle on the demo account; RESETS the database
+E2E_CONFIRM=yes scripts/e2e-isolated.sh   # full lifecycle on a scratch database
 scripts/backup.sh        # pg_dump into backups/, keeps seven dumps
 scripts/agent.sh "..."   # one-shot Hermes query
 scripts/check-theme.sh   # dashboard plugin carries no palette
@@ -145,7 +145,7 @@ cd src/brain && python -m unittest discover -s tests -t .
 | `GET /api/trades` | closed trades with PnL and R |
 | `GET /api/gate` | promotion verdict from the live sample |
 | `GET /api/postmortems` | one classification per closed trade |
-| `GET /api/proposals` / `POST .../promote` / `.../reject` | quarantined candidates |
+| `GET /api/proposals` / `POST .../promote` / `.../reject` | legacy quarantined candidates (RSI promotes separately) |
 | `POST /api/halt` / `POST /api/resume` | halt by source; news cannot clear manual |
 | `GET /api/reconciliation` | fills versus broker deals |
 | `GET /api/symbol`, `GET /api/price`, `GET /api/deals` | runtime broker facts |
