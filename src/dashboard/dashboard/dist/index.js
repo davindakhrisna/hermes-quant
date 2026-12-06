@@ -258,6 +258,7 @@
       }, "trades 24h " + metrics.data.trades_24h +
          " · last bar " + barAge(metrics.data.last_bar_at) +
          " · migrations " + metrics.data.migrations_applied +
+         " · db " + (metrics.data.db_connections ?? "?") +
          " · postmortems " + metrics.data.postmortems) : null,
 
       gate.data ? h("div", { key: "gate-block" }, [

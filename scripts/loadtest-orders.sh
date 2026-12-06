@@ -49,6 +49,10 @@ curl -sf -X POST -H 'Content-Type: application/json' -d '{"allow":true}' \
   "http://127.0.0.1:$PORT/api/settings/live" >/dev/null
 curl -sf -X POST -H 'Content-Type: application/json' -d '{}' \
   "http://127.0.0.1:$PORT/api/accounts/sync" >/dev/null || true
+# Raise the position cap in the scratch account so throughput is not limited by
+# the one-position live rule; the live stack keeps max_positions = 1.
+"${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -c \
+  "UPDATE account_guardrails SET max_positions = 1000 WHERE account_id = 1" >/dev/null
 
 post() {
   local key="$1"
@@ -66,25 +70,28 @@ dups=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
 "${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -c "DELETE FROM positions" >/dev/null
 echo "loadtest-orders: parallel duplicates collapsed to one intent"
 
-start=$(date +%s)
+start=$(date +%s%N)
 filled=0
 for i in $(seq 1 "$N"); do
   state=$(post "order-$i" | jq -r .state)
   [[ "$state" == "filled" ]] && filled=$((filled + 1))
-  "${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -c "DELETE FROM positions" >/dev/null
 done
-elapsed=$(( $(date +%s) - start ))
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
 [[ "$filled" == "$N" ]] || { echo "loadtest-orders: $filled/$N filled" >&2; exit 1; }
+qps=$(awk -v n="$N" -v ms="$elapsed_ms" 'BEGIN { printf "%.1f", n / (ms / 1000) }')
 
 unknown=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
   "SELECT count(*) FROM intents WHERE state NOT IN ('filled')")
 [[ "$unknown" == "0" ]] || { echo "loadtest-orders: $unknown intents not filled" >&2; exit 1; }
 
-# A parallel burst beyond max_positions must reject cleanly, not deadlock.
-for i in $(seq 1 6); do post "burst-$i" >/tmp/order-burst-$i.json & done
+# A parallel burst must fill without deadlocks or lost intents.
+burst=20
+for i in $(seq 1 "$burst"); do post "burst-$i" >/tmp/order-burst-$i.json & done
 wait
-"${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -c "DELETE FROM positions" >/dev/null
+burst_filled=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
+  "SELECT count(*) FROM intents WHERE idem_key LIKE 'burst-%' AND state = 'filled'")
+[[ "$burst_filled" == "$burst" ]] || { echo "loadtest-orders: burst filled $burst_filled/$burst" >&2; exit 1; }
 
 connections=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
   "SELECT count(*) FROM pg_stat_activity WHERE datname = '$DB'")
-echo "loadtest-orders: $N/$N filled in ${elapsed}s, $connections connections, ok"
+echo "loadtest-orders: $N/$N filled at ${qps} orders/s, burst $burst_filled/$burst, $connections connections, ok"

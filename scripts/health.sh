@@ -29,6 +29,9 @@ last_bar=$(echo "$metrics" | jq -r '.last_bar_at // empty')
 age=$(( $(date -u +%s) - $(date -u -d "$last_bar" +%s) ))
 (( age <= MAX_BAR_AGE )) || fail "last bar is ${age}s old (limit ${MAX_BAR_AGE}s)"
 
+connections=$(echo "$metrics" | jq -r '.db_connections // 0')
+(( connections <= 80 )) || fail "database has ${connections} connections"
+
 halted=$(echo "$metrics" | jq -r '.halted')
 [[ "$halted" == "false" ]] || echo "warning: account is halted" >&2
 

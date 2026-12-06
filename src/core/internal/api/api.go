@@ -674,12 +674,14 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM postmortems").Scan(&postmortems)
 	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM schema_migrations").Scan(&migrations)
 	_ = s.pool.QueryRow(r.Context(), "SELECT max(ts) FROM bars").Scan(&lastBar)
+	var dbConnections int
+	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()").Scan(&dbConnections)
 
 	out := map[string]any{
 		"equity": equity, "day_pnl": dayPnL, "halted": halted,
 		"open_positions": positions, "trades_24h": trades24h,
 		"proposals_quarantined": quarantined, "postmortems": postmortems,
-		"migrations_applied": migrations,
+		"migrations_applied": migrations, "db_connections": dbConnections,
 	}
 	if liveID != nil {
 		out["live_workspace_id"] = *liveID
