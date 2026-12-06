@@ -13,7 +13,8 @@ curl -s localhost:9119/api/health 2>/dev/null || true
 ```
 
 `scripts/watchdog.sh` is safe to run from cron every five minutes: it restarts
-unhealthy services except MT5.
+unhealthy services except MT5. It alerts only when the failure reason changes
+and sends one recovery message when the stack is healthy again.
 
 ## Trading symptoms
 

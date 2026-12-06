@@ -16,15 +16,24 @@ ENV_FILE="${ENV_FILE:-$( [ -f .env ] && echo .env || echo .env.example )}"
 DC=(docker compose --env-file "$ENV_FILE")
 LOG_DIR="${WATCHDOG_LOG_DIR:-backups}"
 LOG="$LOG_DIR/watchdog.log"
+STATE="$LOG_DIR/watchdog.alert"
 mkdir -p "$LOG_DIR"
 
 if bash scripts/health.sh >/dev/null 2>&1; then
+  if [[ -s "$STATE" ]]; then
+    bash scripts/alert.sh "hermes-quant recovered: $(cat "$STATE")" info || true
+    rm -f "$STATE"
+  fi
   exit 0
 fi
 
 reason=$(bash scripts/health.sh 2>&1 | tail -1 || true)
 printf '%s unhealthy: %s\n' "$(date -u +%FT%TZ)" "$reason" >> "$LOG"
-bash scripts/alert.sh "hermes-quant unhealthy: $reason" critical || true
+last=$(cat "$STATE" 2>/dev/null || true)
+if [[ "$reason" != "$last" ]]; then
+  bash scripts/alert.sh "hermes-quant unhealthy: $reason" critical || true
+  printf '%s' "$reason" > "$STATE"
+fi
 
 for name in core brain runner news bridge qdrant postgres; do
   id=$("${DC[@]}" ps -q "$name" 2>/dev/null || true)
