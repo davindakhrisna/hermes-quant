@@ -51,7 +51,7 @@ trade-off.
 | Brain | Python (`src/brain/`) | backtest, strategy runner, evaluator, self-improvement, news |
 | Agent | Hermes (BYOK) | agent loop, tool calls, chat UI |
 | Data | Postgres | orders, fills, samples, configs, audit |
-| Dashboard | Hermes dashboard plugin (`src/dashboard/`) | PnL tab; proxies to core via `/api/plugins/pnl/*` |
+| Dashboard | Hermes dashboard plugin (`src/dashboard/`) | Quant tab; proxies to core via `/api/plugins/quant/*` |
 
 ## Layout
 

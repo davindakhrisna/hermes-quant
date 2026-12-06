@@ -1,6 +1,6 @@
-"""Backend routes for the PnL dashboard plugin.
+"""Backend routes for the Quant dashboard plugin.
 
-Mounted by the Hermes dashboard at /api/plugins/pnl/. The browser never talks
+Mounted by the Hermes dashboard at /api/plugins/quant/. The browser never talks
 to the control plane: this module proxies over the internal compose network so
 there is one origin, one session and no CORS surface.
 """
@@ -36,6 +36,11 @@ def _get(path: str) -> dict:
 @router.get("/state")
 def state() -> dict:
     return _get("/api/state")
+
+
+@router.get("/workspace")
+def workspace() -> dict:
+    return _get("/api/workspace")
 
 
 @router.get("/summary")

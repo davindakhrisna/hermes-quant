@@ -44,7 +44,7 @@ Rule: Every script inside `scripts/<bucket>/` resolves the repo root via
 | ↳ `src/brain/rsi/` | Python | *(Phase 4)* R-based evaluator, enriched 6-class postmortem classifier, and pull-based RSI orchestration state machine. |
 | `src/tools-plugin/` | Python | Hermes agent tools plugin mounted `:ro` at `/opt/data/plugins/mt5-tools`. Manifest (`plugin.yaml`) and code (`__init__.py`) must stay 100% synced. |
 | `src/skills/` | Markdown | Hermes domain skills mounted `:ro` at `/opt/data/skills/`. Modular, single-responsibility skills with explicit references. |
-| `src/dashboard/` | JS / Python | Hermes PnL dashboard plugin mounted `:ro` at `/opt/data/plugins/pnl`. Theme-neutral; proxies internally to `core:8080`. |
+| `src/dashboard/` | JS / Python | Hermes Quant dashboard plugin mounted `:ro` at `/opt/data/plugins/quant`. Theme-neutral; proxies internally to `core:8080`. |
 
 ## Boundary Rules
 

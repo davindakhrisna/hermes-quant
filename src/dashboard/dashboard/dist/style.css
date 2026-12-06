@@ -1,5 +1,335 @@
-/* No palette here on purpose: the dashboard theme owns every colour. */
-.pnl-plugin-root {
+/* Quant dashboard plugin styles.
+ * Theme-neutral by design: inherits exclusively from Hermes dashboard CSS variables.
+ */
+
+.q-root {
   color: var(--foreground, currentColor);
   background: var(--background, transparent);
+  padding: 20px 24px 36px;
+  max-width: 1220px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.q-cmdbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border, currentColor);
+}
+
+.q-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.q-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.q-title {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0;
+  letter-spacing: -0.01em;
+}
+
+.q-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--primary, currentColor);
+}
+
+.q-dot-danger {
+  background: var(--destructive, currentColor);
+}
+
+.q-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border, currentColor);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.q-pill-danger {
+  border-color: var(--destructive, currentColor);
+  color: var(--destructive, currentColor);
+}
+
+.q-pill-primary {
+  border-color: var(--primary, currentColor);
+  color: var(--primary, currentColor);
+}
+
+.q-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.q-btn {
+  appearance: none;
+  border: 1px solid var(--border, currentColor);
+  background: var(--card, transparent);
+  color: var(--foreground, currentColor);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.q-btn:hover {
+  opacity: 0.85;
+}
+
+.q-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.q-btn-primary {
+  border-color: var(--primary, currentColor);
+  background: var(--primary, transparent);
+  color: var(--primary-foreground, var(--background, currentColor));
+}
+
+.q-btn-danger {
+  border-color: var(--destructive, currentColor);
+  color: var(--destructive, currentColor);
+  background: transparent;
+}
+
+.q-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  padding: 4px 8px;
+}
+
+.q-banner {
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--border, currentColor);
+  background: var(--muted, transparent);
+  font-size: 13px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.q-banner-danger {
+  border-color: var(--destructive, currentColor);
+}
+
+.q-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px;
+}
+
+.q-kpi {
+  padding: 14px 16px;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 8px;
+  background: var(--card, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.q-kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.q-kpi-val {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.q-kpi-sub {
+  font-size: 12px;
+}
+
+.q-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border, currentColor);
+  flex-wrap: wrap;
+}
+
+.q-tab {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 8px 14px;
+  margin-bottom: -1px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--muted-foreground, currentColor);
+}
+
+.q-tab-active {
+  color: var(--foreground, currentColor);
+  border-bottom-color: var(--primary, currentColor);
+}
+
+.q-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.q-panel {
+  border: 1px solid var(--border, currentColor);
+  border-radius: 8px;
+  background: var(--card, transparent);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.q-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.q-panel-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.q-kv-list {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px 16px;
+  font-size: 13px;
+}
+
+.q-num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.q-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted, currentColor);
+  overflow: hidden;
+}
+
+.q-progress-fill {
+  height: 100%;
+  background: var(--primary, currentColor);
+  border-radius: 999px;
+}
+
+.q-table-wrap {
+  overflow-x: auto;
+}
+
+.q-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.q-table th {
+  text-align: left;
+  font-weight: 500;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border, currentColor);
+  white-space: nowrap;
+}
+
+.q-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border, currentColor);
+  vertical-align: middle;
+}
+
+.q-table tr:last-child td {
+  border-bottom: none;
+}
+
+.q-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px 14px;
+}
+
+.q-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.q-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 6px;
+  background: var(--background, transparent);
+  color: var(--foreground, currentColor);
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+.q-segmented {
+  display: inline-flex;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.q-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground, currentColor);
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.q-seg-active {
+  background: var(--muted, transparent);
+  color: var(--foreground, currentColor);
+}
+
+.q-empty {
+  font-size: 13px;
+  padding: 12px 0;
 }

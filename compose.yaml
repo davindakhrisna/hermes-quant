@@ -190,7 +190,7 @@ services:
       - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${PASSWORD:?Set PASSWORD in .env}
     volumes:
       - ./data/hermes:/opt/data
-      - ./src/dashboard:/opt/data/plugins/pnl:ro
+      - ./src/dashboard:/opt/data/plugins/quant:ro
       - ./src/tools-plugin:/opt/data/plugins/mt5-tools:ro
       - ./src/skills/quant-doctrine:/opt/data/skills/quant-doctrine:ro
       - ./src/skills/macro-regime-analyst:/opt/data/skills/macro-regime-analyst:ro

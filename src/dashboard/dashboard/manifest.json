@@ -1,17 +1,15 @@
 {
-  "name": "pnl",
-  "label": "PnL",
-  "description": "Session state, equity and gate progress for the trading control plane.",
-  "icon": "Activity",
-  "version": "0.1.3",
-  "tab": {
-    "path": "/pnl",
-    "position": "after:skills"
-  },
-  "slots": [
-    "header-right"
-  ],
-  "entry": "dist/index.js",
-  "css": "dist/style.css",
-  "api": "plugin_api.py"
+	"name": "quant",
+	"label": "Quant",
+	"description": "Autonomous quant control center: live execution guardrails, workspaces, macro regime, and RSI promotion.",
+	"icon": "Activity",
+	"version": "0.2.0",
+	"tab": {
+		"path": "/quant",
+		"position": "after:skills"
+	},
+	"slots": ["header-right"],
+	"entry": "dist/index.js",
+	"css": "dist/style.css",
+	"api": "plugin_api.py"
 }

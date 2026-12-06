@@ -46,8 +46,8 @@ docker compose --profile hermes up -d
 ```
 
 Dashboard: <http://127.0.0.1:9119>. It uses the same `CUSTOM_USER` / `PASSWORD`
-as the desktop; there is no separate dashboard credential. The PnL tab is the
-plugin in `src/dashboard` mounted at `/opt/data/plugins/pnl`.
+as the desktop; there is no separate dashboard credential. The Quant tab is the
+plugin in `src/dashboard` mounted at `/opt/data/plugins/quant`.
 
 The dashboard is supervised inside the same container as the gateway
 (`HERMES_DASHBOARD=1`). Run exactly one Hermes container per `/opt/data`
@@ -56,7 +56,7 @@ lock, and the chat sidecar then reconnects forever.
 
 ## Live trading switch
 
-Live execution is off until a human enables it in the dashboard (PnL tab) or
+Live execution is off until a human enables it in the dashboard (Quant tab) or
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"allow":true}' \
