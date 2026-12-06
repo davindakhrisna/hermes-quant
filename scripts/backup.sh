@@ -15,4 +15,4 @@ target="$DEST/hermes-quant-$STAMP.sql.gz"
 test -s "$target" || { echo "backup: empty dump" >&2; exit 1; }
 echo "backup: $target ($(du -h "$target" | cut -f1))"
 
-ls -1t "$DEST"/hermes-quant-*.sql.gz 2>/dev/null | tail -n +8 | xargs -r rm --
+find "$DEST" -maxdepth 1 -name 'hermes-quant-*.sql.gz' -printf '%T@ %p\n' 2>/dev/null | sort -nr | tail -n +8 | cut -d' ' -f2- | xargs -r rm --

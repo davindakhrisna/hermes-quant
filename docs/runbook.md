@@ -55,6 +55,13 @@ If Qdrant is down the cycle records `rag_error` and still evaluates the grid; if
 no candidate beats the live sandbox, no workspace is created. That is a normal
 outcome, not a failure.
 
+## Scheduling
+
+Host jobs are documented in [`ops/README.md`](../ops/README.md): cron entries for
+the watchdog, the daily summary and the weekly security check, plus systemd
+timers if you prefer them. `watchdog.sh` takes its own `flock`, so overlapping
+runs are harmless.
+
 ## Daily status
 
 ```bash

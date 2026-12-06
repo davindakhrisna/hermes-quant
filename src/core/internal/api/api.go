@@ -694,7 +694,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT w.id, w.name, w.status, c.broker_symbol, c.timeframe, c.strategy_family, w.created_by
+		SELECT w.id, w.name, w.status, c.broker_symbol, c.timeframe, c.strategy_family, c.daily_dd_pct, w.created_by
 		FROM workspaces w JOIN workspace_configs c ON c.workspace_id = w.id
 		ORDER BY w.id DESC LIMIT 50`)
 	if err != nil {
@@ -706,13 +706,14 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id int64
 		var name, status, symbol, timeframe, family, createdBy string
-		if err := rows.Scan(&id, &name, &status, &symbol, &timeframe, &family, &createdBy); err != nil {
+		var dailyDD float64
+		if err := rows.Scan(&id, &name, &status, &symbol, &timeframe, &family, &dailyDD, &createdBy); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		out = append(out, map[string]any{
 			"id": id, "name": name, "status": status, "symbol": symbol,
-			"timeframe": timeframe, "strategy_family": family, "created_by": createdBy,
+			"timeframe": timeframe, "strategy_family": family, "daily_dd_pct": dailyDD, "created_by": createdBy,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": out})

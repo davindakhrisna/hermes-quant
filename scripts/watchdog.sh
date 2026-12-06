@@ -3,6 +3,13 @@
 # down or unhealthy. MT5 is never restarted automatically because its session
 # lives in the Wine prefix.
 set -euo pipefail
+
+# Never overlap with a previous watchdog run started by cron.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>/tmp/hermes-quant-watchdog.lock
+  flock -n 9 || exit 0
+fi
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ENV_FILE="${ENV_FILE:-$( [ -f .env ] && echo .env || echo .env.example )}"

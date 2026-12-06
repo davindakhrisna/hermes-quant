@@ -1,0 +1,10 @@
+[Unit]
+Description=hermes-quant watchdog
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=REPLACE_ME
+WorkingDirectory=/opt/hermes-quant
+ExecStart=/bin/bash scripts/watchdog.sh

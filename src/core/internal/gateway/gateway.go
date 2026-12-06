@@ -41,6 +41,7 @@ type WorkspaceConfig struct {
 	SessionEndUTC   string  `json:"session_end_utc"`
 	TargetWR        float64 `json:"target_wr"`
 	TargetRR        float64 `json:"target_rr"`
+	DailyDDPct      float64 `json:"daily_dd_pct"`
 	StrategyFamily  string             `json:"strategy_family"`
 	Params          map[string]float64 `json:"params,omitempty"`
 }
@@ -69,6 +70,9 @@ func (c WorkspaceConfig) Validate() error {
 	}
 	if c.TargetRR < 0.7 {
 		return errors.New("gateway: target_rr below 0.7 is structurally unprofitable after spread")
+	}
+	if c.DailyDDPct < 0 || c.DailyDDPct > 100 {
+		return errors.New("gateway: daily_dd_pct must be in (0, 100]")
 	}
 	breakeven := 100 / (1 + c.TargetRR)
 	if c.TargetWR < breakeven {
@@ -172,6 +176,9 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 	if err := cfg.Validate(); err != nil {
 		return 0, err
 	}
+	if cfg.DailyDDPct == 0 {
+		cfg.DailyDDPct = 20
+	}
 	if cfg.Params == nil {
 		cfg.Params = map[string]float64{}
 	}
@@ -202,10 +209,10 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 	_, err = tx.Exec(ctx, `
 		INSERT INTO workspace_configs
 			(workspace_id, instrument, broker_symbol, timeframe, session_start_utc,
-			 session_end_utc, target_wr, target_rr, strategy_family, params)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			 session_end_utc, target_wr, target_rr, daily_dd_pct, strategy_family, params)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		id, cfg.Instrument, cfg.BrokerSymbol, cfg.Timeframe, cfg.SessionStartUTC,
-		cfg.SessionEndUTC, cfg.TargetWR, cfg.TargetRR, cfg.StrategyFamily, paramsJSON)
+		cfg.SessionEndUTC, cfg.TargetWR, cfg.TargetRR, cfg.DailyDDPct, cfg.StrategyFamily, paramsJSON)
 	if err != nil {
 		return 0, err
 	}
@@ -514,10 +521,10 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 
 	if err := tx.QueryRow(ctx, `
 		SELECT instrument, broker_symbol, timeframe, session_start_utc, session_end_utc,
-		       target_wr, target_rr, strategy_family
+		       target_wr, target_rr, daily_dd_pct, strategy_family
 		FROM workspace_configs WHERE workspace_id = $1`, workspaceID).Scan(
 		&cfg.Instrument, &cfg.BrokerSymbol, &cfg.Timeframe, &cfg.SessionStartUTC,
-		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.StrategyFamily,
+		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.DailyDDPct, &cfg.StrategyFamily,
 	); err != nil {
 		return cfg, limits, 0, 0, 0, false, false, err
 	}
@@ -525,6 +532,9 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		SELECT max_risk_pct, daily_dd_pct, max_positions, allow_live FROM account_guardrails WHERE account_id = 1`).
 		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &allowLive); err != nil {
 		return cfg, limits, 0, 0, 0, false, false, err
+	}
+	if cfg.DailyDDPct > 0 && cfg.DailyDDPct < limits.DailyDDPct {
+		limits.DailyDDPct = cfg.DailyDDPct
 	}
 	if err := tx.QueryRow(ctx, `SELECT equity, day_pnl, halted FROM accounts WHERE id = 1`).Scan(&equity, &dayPnL, &halted); err != nil {
 		return cfg, limits, 0, 0, 0, false, false, err

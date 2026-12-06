@@ -62,7 +62,7 @@ post() {
 }
 
 # Parallel duplicates of one key must collapse into a single intent.
-for i in $(seq 1 8); do post "dup-key" >/tmp/order-dup-$i.json & done
+for i in $(seq 1 8); do post "dup-key" >/tmp/order-dup-"$i".json & done
 wait
 dups=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
   "SELECT count(*) FROM intents WHERE idem_key = 'dup-key'")
@@ -86,7 +86,7 @@ unknown=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
 
 # A parallel burst must fill without deadlocks or lost intents.
 burst=20
-for i in $(seq 1 "$burst"); do post "burst-$i" >/tmp/order-burst-$i.json & done
+for i in $(seq 1 "$burst"); do post "burst-$i" >/tmp/order-burst-"$i".json & done
 wait
 burst_filled=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
   "SELECT count(*) FROM intents WHERE idem_key LIKE 'burst-%' AND state = 'filled'")

@@ -90,7 +90,7 @@ pass "workspace A created (id=$id_a)"
 [[ "$(status_of POST /api/workspaces "$body_a")" == "409" ]] || fail 'duplicate config must be rejected'
 pass 'duplicate config rejected'
 
-cfg_b=$(sed 's/"BTCUSDm"/"ETHUSDm"/' <<< "$cfg_a")
+cfg_b="${cfg_a//BTCUSDm/ETHUSDm}"
 body_b=$(printf '{"name":"B","created_by":"operator","config":%s}' "$cfg_b")
 resp=$(req POST /api/workspaces "$body_b")
 id_b=$(jq -er .id <<< "$resp")
@@ -122,7 +122,7 @@ new_ws=$(jq -er .workspace_id <<< "$promoted")
 [[ "$(req GET /api/state | jq -r .live_workspace_id)" == "$id_a" ]] || fail 'promotion changed the live workspace'
 pass 'promotion creates a draft, live stays put'
 
-prop2=$(sed 's/"lookback":30/"lookback":40/' <<< "$prop")
+prop2="${prop//\"lookback\":30/\"lookback\":40}"
 prop2_id=$(req POST /api/proposals "$prop2" | jq -er .id)
 req POST "/api/proposals/$prop2_id/reject" >/dev/null
 [[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "409" ]] || fail 'rejected proposal was promoted'
@@ -268,7 +268,7 @@ done
 [[ "$(psql_t "SELECT exit_reason FROM trades WHERE ticket = '$ticket_b'")" == "sl/tp" ]] || fail 'exit reason is not sl/tp'
 pass 'monitor recorded the broker-side exit'
 
-stale=$(sed 's/"e2e-1"/"e2e-2"/' <<< "$intent")
+stale="${intent//\"e2e-1\"/\"e2e-2\"}"
 [[ "$(status_of POST /api/intents "$stale")" == "409" ]] || fail 'order from an archived workspace must be rejected'
 pass 'archived workspace cannot place orders'
 
@@ -300,7 +300,7 @@ pass "rsi promoted workspace $promoted without approval"
 pass 'phase 3 e2e complete'
 
 bash scripts/backup.sh >/dev/null
-dump=$(ls -1t backups/hermes-quant-*.sql.gz | head -1)
+dump=$(find backups -maxdepth 1 -name 'hermes-quant-*.sql.gz' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)
 [[ -s "$dump" ]] || fail 'backup dump is empty'
 pass "backup written ($dump)"
 

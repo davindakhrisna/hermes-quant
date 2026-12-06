@@ -106,7 +106,7 @@
 
   var emptyDraft = {
     name: "", instrument: "BTCUSD", broker_symbol: "BTCUSDm", timeframe: "M15",
-    start: "00:00", end: "23:59", wr: "55", rr: "2",
+    start: "00:00", end: "23:59", wr: "55", rr: "2", dd: "20",
   };
 
   function PnlPage() {
@@ -142,7 +142,7 @@
       var config = {
         instrument: f.instrument, broker_symbol: f.broker_symbol, timeframe: f.timeframe,
         session_start_utc: f.start, session_end_utc: f.end,
-        target_wr: Number(f.wr), target_rr: Number(f.rr),
+        target_wr: Number(f.wr), target_rr: Number(f.rr), daily_dd_pct: Number(f.dd),
         strategy_family: "donchian-breakout",
       };
       SDK.fetchJSON("/api/plugins/pnl/workspaces", {
@@ -239,6 +239,7 @@
         h(Field, { key: "end", label: "Session end UTC", value: draft[0].end, onChange: edit("end") }),
         h(Field, { key: "wr", label: "Target win rate %", value: draft[0].wr, onChange: edit("wr") }),
         h(Field, { key: "rr", label: "Target R:R", value: draft[0].rr, onChange: edit("rr") }),
+        h(Field, { key: "dd", label: "Daily DD % (max 20)", value: draft[0].dd, onChange: edit("dd") }),
         actionButton("Create draft", submitDraft, "create"),
       ]) : null,
 
@@ -292,7 +293,7 @@
           style: { display: "flex", alignItems: "baseline", gap: "16px", padding: "4px 0" },
         }, [
           h("span", { key: "text", className: "text-text-secondary", style: { flex: 1, fontSize: "12px" } },
-            "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · " + w.status),
+            "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · dd " + w.daily_dd_pct + "% · " + w.status),
           w.status === "live"
             ? h("span", { key: "live", className: "text-text-primary", style: { fontSize: "12px" } }, "live")
             : h("span", {
