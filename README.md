@@ -12,7 +12,7 @@ Single Docker Compose stack for a 24/7, single-account autonomous and Co-Pilot t
 | `brain` / `runner` / `news` | `ghcr.io/davindakhrisna/hermes-quant/brain` | Python strategy plane: backtest/WFO, live runner (Auto and Co-Pilot), postmortem classifier, phased RSI loop, macro/derivatives engine, ForexFactory/RSS news halt service |
 | `postgres` / `backup` | `postgres:17-alpine` | Primary state store (`schema_migrations`) and verified daily `pg_dump` rotation (keeps 7) |
 | `qdrant` | `qdrant/qdrant` (digest-pinned) | Vector memory for RSI trade postmortems and macro-regime history |
-| `hermes` (`--profile hermes`) | `ghcr.io/nousresearch/hermes-agent:latest` | Agent gateway, chat UI, and Quant dashboard plugin (`/quant` on `127.0.0.1:9119`) |
+| `hermes` (`--profile hermes`) | `nousresearch/hermes-agent:latest` | Agent gateway, chat UI, and Quant dashboard plugin (`/quant` on `127.0.0.1:9119`) |
 
 Detailed module boundaries, invariants, and data flow: [`docs/codebase-map.md`](docs/codebase-map.md).
 
@@ -106,7 +106,7 @@ The Hermes container supervises both the gateway and dashboard (`HERMES_DASHBOAR
 | `KILL_DD_PCT` | `20` | Peak-drawdown hard kill threshold |
 | `BROKER_TZ_OFFSET_SECONDS` | `0` | Broker server offset from UTC in seconds (e.g. `0` for UTC, `7200`/`10800` for GMT+2/+3) |
 | `HERMES_QUANT_{MT5,BRIDGE,CORE,BRAIN}_IMAGE` | `hermes-quant-*` | Override service images with pinned GHCR release tags |
-| `HERMES_IMAGE` | `ghcr.io/nousresearch/hermes-agent:latest` | Hermes agent container image |
+| `HERMES_IMAGE` | `nousresearch/hermes-agent:latest` | Hermes agent container image |
 
 See [`.env.example`](.env.example) for the complete annotated template.
 

@@ -186,7 +186,7 @@ services:
 
   hermes:
     profiles: ["hermes"]
-    image: ${HERMES_IMAGE:-ghcr.io/nousresearch/hermes-agent:latest}
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
     restart: unless-stopped
     logging: *logs
     environment:
