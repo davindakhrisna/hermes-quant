@@ -18,6 +18,14 @@ func validConfig() WorkspaceConfig {
 	}
 }
 
+func TestValidateRejectsUnknownStrategyFamily(t *testing.T) {
+	c := validConfig()
+	c.StrategyFamily = "magic"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected rejection for an unknown strategy family")
+	}
+}
+
 func TestEffectiveDailyDD(t *testing.T) {
 	cases := []struct {
 		ceiling, workspace, want float64

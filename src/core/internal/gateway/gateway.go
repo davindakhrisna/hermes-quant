@@ -68,6 +68,11 @@ func (c WorkspaceConfig) Validate() error {
 	if c.TargetRR <= 0 {
 		return errors.New("gateway: target_rr must be > 0")
 	}
+	switch c.StrategyFamily {
+	case "donchian-breakout", "mean-reversion", "scalp-momentum":
+	default:
+		return fmt.Errorf("gateway: unknown strategy_family %q", c.StrategyFamily)
+	}
 	if c.TargetRR < 0.7 {
 		return errors.New("gateway: target_rr below 0.7 is structurally unprofitable after spread")
 	}

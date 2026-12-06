@@ -186,6 +186,10 @@ dd_body=$(printf '{"name":"dd-high","created_by":"operator","config":%s}' "$dd_h
 [[ "$(status_of POST /api/workspaces "$dd_body")" == "400" ]] || fail 'workspace above the account DD ceiling was accepted'
 pass 'daily DD above the account ceiling is rejected'
 
+family_bad=$(printf '{"name":"family-bad","created_by":"operator","config":{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"magic"}}')
+[[ "$(status_of POST /api/workspaces "$family_bad")" == "400" ]] || fail 'unknown strategy family was accepted'
+pass 'unknown strategy family is rejected'
+
 no_sl=$(printf '{"workspace_id":%s,"idem_key":"e2e-nosl","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25}' "$id_a")
 [[ "$(status_of POST /api/intents "$no_sl")" == "400" ]] || fail 'order without a stop was accepted'
 pass 'order without a stop is rejected'
