@@ -39,8 +39,8 @@ services:
       - ./config:/config
     ports:
       # Local only: the MT5 desktop for login, and the RPyC bridge for probes.
-      - "127.0.0.1:3000:3000"
-      - "127.0.0.1:8001:8001"
+      - "127.0.0.1:${MT5_VNC_PORT:-3000}:3000"
+      - "127.0.0.1:${MT5_RPYC_PORT:-8001}:8001"
     environment:
       - UID=${UID:-1000}
       - GID=${GID:-1000}
@@ -211,8 +211,8 @@ services:
       - ./src/skills/risk-auditor:/opt/data/skills/risk-auditor:ro
       - ./src/skills/usd-instrument-playbooks:/opt/data/skills/usd-instrument-playbooks:ro
     ports:
-      - "127.0.0.1:9119:9119"
-      - "[::1]:9119:9119"
+      - "127.0.0.1:${HERMES_PORT:-9119}:9119"
+      - "[::1]:${HERMES_PORT:-9119}:9119"
     depends_on:
       core:
         condition: service_healthy
