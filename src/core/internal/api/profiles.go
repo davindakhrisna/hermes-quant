@@ -84,15 +84,15 @@ var accountProfilePresets = map[string]AccountProfilePreset{
 	},
 	"prop-funded": {
 		Name:            "prop-funded",
-		Label:           "Prop Funded Live (3%/6.5%)",
-		Description:     "$5k-$10k funded account: 0.35% risk, 3.0% daily & 6.5% trailing kill buffer, continuous compounding.",
+		Label:           "Prop Funded (4%/8% Static)",
+		Description:     "$5k-$10k Stellar Lite funded account: 0.35% risk, 3.2% static daily & 6.8% static kill buffer, 10-day cycle compounding.",
 		MaxRiskPct:      0.35,
-		DailyDDPct:      3.0,
+		DailyDDPct:      3.2,
 		WeeklyDDPct:     5.0,
-		KillDDPct:       6.5,
+		KillDDPct:       6.8,
 		MaxPositions:    1,
 		MaxConsecLosses: 3,
-		DDMode:          "trailing",
+		DDMode:          "static",
 		ProfitTargetPct: 0,
 	},
 }
@@ -370,6 +370,22 @@ func (s *Server) accountViability(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
+	// Prop compliance telemetry: distinct trading days (2-day minimum) and
+	// Quick Strike profit share (trades closed in <30s must stay <30% of profit).
+	var tradingDays int
+	var quickStrikePct float64
+	_ = s.pool.QueryRow(r.Context(), `
+		SELECT
+			COUNT(DISTINCT (closed_at AT TIME ZONE 'UTC')::date),
+			COALESCE(
+				100.0 * SUM(CASE WHEN pnl > 0 AND EXTRACT(EPOCH FROM (closed_at - opened_at)) < 30 THEN pnl ELSE 0 END)
+				/ NULLIF(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0),
+				0
+			)
+		FROM trades t
+		JOIN workspaces w ON w.id = t.workspace_id
+		WHERE w.status = 'live'`).Scan(&tradingDays, &quickStrikePct)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"viable":                   rep.Viable,
 		"status":                   rep.Status,
@@ -389,6 +405,8 @@ func (s *Server) accountViability(w http.ResponseWriter, r *http.Request) {
 		"min_risk_equity":          rep.MinRiskEquity,
 		"min_margin_equity":        rep.MinMarginEquity,
 		"min_viable_equity":        rep.MinViableEquity,
+		"trading_days":             tradingDays,
+		"quick_strike_pct":         math.Round(quickStrikePct*10) / 10,
 		"recommended_account_tier": recTier,
 		"recommendation":           rec,
 	})

@@ -91,3 +91,17 @@ func TestPropStaticDrawdownAndProfitTargetAutoLock(t *testing.T) {
 		t.Fatalf("expected profit target auto-halt, got %+v", rTarget)
 	}
 }
+
+
+func TestStaticDailyLossAnchoredToInitialEquity(t *testing.T) {
+	// FundedNext Stellar Lite ($10k): grew to $10,500 at day start; dropping $330
+	// to $10,170 is 3.30% of initial $10,000 (>= 3.2% static daily limit) even
+	// though it is only 3.14% of day_start $10,500 -> MUST halt!
+	r := EvaluateWithLimits(
+		State{Equity: 10170, InitialEquity: 10000, DayStart: 10500, WeekStart: 10000, Peak: 10500},
+		Limits{DailyPct: 3.2, WeeklyPct: 5.0, ReviewPct: 5.0, KillPct: 6.8, DDMode: "static"},
+	)
+	if !r.Halt || r.Source != "account-daily" {
+		t.Fatalf("expected static daily halt from initial equity, got %+v", r)
+	}
+}

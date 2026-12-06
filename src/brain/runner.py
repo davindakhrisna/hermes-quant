@@ -241,18 +241,28 @@ def manage_open_positions(
         ticket = str(pos["ticket"])
         side = 1 if int(pos.get("type", 0)) == 0 else -1
 
-        # 1. Parity with engine.py: deterministic exit_on_reverse or max_hold_bars
-        should_close = False
-        if exit_on_reverse and signal == -side:
-            should_close = True
-        elif max_hold_bars > 0 and pos.get("opened_at"):
+        # 1. Parity with engine.py: deterministic exit_on_reverse or max_hold_bars.
+        # Enforce a 35s minimum hold on reverse exits to stay compliant with
+        # prop-firm Quick Strike rules (<30s closes capped at 30% of profit).
+        held_seconds: int | None = None
+        if pos.get("opened_at"):
             try:
                 opened = datetime.fromisoformat(str(pos["opened_at"])).astimezone(UTC)
-                held_bars = (now_epoch - int(opened.timestamp())) // max(1, span)
-                if held_bars >= max_hold_bars:
-                    should_close = True
+                held_seconds = max(0, now_epoch - int(opened.timestamp()))
             except ValueError:
-                pass
+                held_seconds = None
+
+        should_close = False
+        if (
+            exit_on_reverse
+            and signal == -side
+            and (held_seconds is None or held_seconds >= 35)
+        ):
+            should_close = True
+        elif max_hold_bars > 0 and held_seconds is not None:
+            held_bars = held_seconds // max(1, span)
+            if held_bars >= max_hold_bars:
+                should_close = True
         if should_close and hasattr(client, "close_position"):
             client.close_position(ticket)
             initial_stops.pop(ticket, None)

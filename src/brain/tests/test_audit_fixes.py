@@ -135,10 +135,28 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(len(modified), 1)
         self.assertGreater(modified[0][1], 90000.0)
 
-        # Now reverse signal triggers close_position when exit_on_reverse=True
+        # Reverse signal inside 35s after open must NOT close (Stellar Lite Quick Strike <30s guard)
         class RevStrat(TrailStrat):
             exit_on_reverse = True
 
+        class RecentOpenClient(FakeClient):
+            def positions(self):
+                row = dict(super().positions()[0])
+                row["opened_at"] = "2026-12-06T00:00:00Z"
+                return [row]
+
+        runner.manage_open_positions(
+            RecentOpenClient(),
+            {"symbol": "BTCUSDm", "timeframe": "M15"},
+            RevStrat(),
+            bars,
+            {},
+            signal=-1,
+            now_ts=int(datetime(2026, 12, 6, 0, 0, 20, tzinfo=UTC).timestamp()),
+        )
+        self.assertEqual(closed, [])
+
+        # Reverse signal after >=35s DOES trigger close_position
         closed_n = runner.manage_open_positions(
             FakeClient(),
             {"symbol": "BTCUSDm", "timeframe": "M15"},
@@ -146,6 +164,7 @@ class AuditRegressionTests(unittest.TestCase):
             bars,
             {},
             signal=-1,
+            now_ts=int(datetime(2026, 12, 6, 0, 5, 0, tzinfo=UTC).timestamp()),
         )
         self.assertEqual(closed_n, 1)
         self.assertEqual(closed, ["77"])

@@ -69,8 +69,14 @@ func EvaluateWithLimits(state State, limits Limits) Result {
 	if review <= 0 {
 		review = ReviewPct
 	}
+	dayPct := pctLoss(state.DayStart, state.Equity)
+	// Static prop rules (e.g. FundedNext Stellar Lite) measure Daily Loss Limit
+	// as a percentage of InitialEquity rather than day_start_equity.
+	if limits.DDMode == "static" && state.InitialEquity > 0 && state.Equity < state.DayStart {
+		dayPct = (state.DayStart - state.Equity) / state.InitialEquity * 100
+	}
 	result := Result{
-		DayPct:    pctLoss(state.DayStart, state.Equity),
+		DayPct:    dayPct,
 		WeekPct:   pctLoss(state.WeekStart, state.Equity),
 		PeakPct:   pctLoss(state.Peak, state.Equity),
 		StaticPct: pctLoss(state.InitialEquity, state.Equity),
