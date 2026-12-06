@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: shell scripts
+        run: nix develop --command shellcheck scripts/*.sh
+      - name: go vet and test
+        run: nix develop --command bash -c 'cd src/core && go vet ./... && go test ./...'
+      - name: python tests
+        run: nix develop --command bash -c 'cd src/brain && python -m unittest discover -s tests -t .'
+      - name: tool tests
+        run: nix develop --command bash -c 'python -m unittest discover -s src/tools-plugin -p "test_*.py"'
+      - name: compose config
+        run: docker compose --env-file .env.example config -q

@@ -179,6 +179,21 @@ executes on the MT5 account (demo or live).
 - Drawdown ladder: 3% daily deny, 8% weekly halt, 12% review, 20% peak kill
 - Weekly halt clears on a new week; a manual halt is only cleared by a human
 
+## Production checks
+
+```bash
+scripts/health.sh           # every container healthy, core metrics fresh, bars recent
+scripts/watchdog.sh         # cron-friendly: restart the services that are down
+scripts/security-check.sh   # secrets untracked, loopback only, images pinned
+scripts/restore.sh <dump> <scratch_db>                # verify a dump safely
+CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
+```
+
+CI runs shellcheck, `go vet`/`go test`, both Python test suites and
+`docker compose config` on every push (`.github/workflows/ci.yml`). The backup
+service dumps the database daily; keep `watchdog.sh` on a five-minute cron so an
+unhealthy container is restarted without a human.
+
 ## Security
 
 - Port 8001 has no authentication and allows arbitrary Python in the container.
