@@ -24,8 +24,8 @@ done
 
 openbox &
 
-# Bind VNC strictly to container loopback; browser access is served via websockify/noVNC.
-x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 -localhost -nopw -quiet &
+# Bind VNC strictly to container loopback; disable XDamage/XRecord on Xvfb to prevent cursor/input freezes in Wine.
+x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 -localhost -nopw -noxdamage -noxrecord -xkb -quiet &
 
 websockify --web /usr/share/novnc "$VNC_WEB_PORT" 127.0.0.1:5900 &
 

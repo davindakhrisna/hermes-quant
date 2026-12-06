@@ -127,7 +127,7 @@ services:
     build: ./src/brain
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 192m
     logging: *logs
     environment:
       - PORT=8081
@@ -151,7 +151,7 @@ services:
     build: ./src/brain
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 192m
     logging: *logs
     healthcheck:
       test: ["CMD", "python", "-c", "import core_client; core_client.state()"]
@@ -173,7 +173,7 @@ services:
     build: ./src/brain
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
-    mem_limit: 192m
+    mem_limit: 128m
     logging: *logs
     healthcheck:
       test: ["CMD", "python", "-c", "import core_client; core_client.state()"]
@@ -196,7 +196,7 @@ services:
     profiles: ["hermes"]
     image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: 1024m
     logging: *logs
     environment:
       - HERMES_UID=${UID:-1000}
