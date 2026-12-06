@@ -21,9 +21,13 @@ func Match(fillTickets []string, deals []market.Deal) Report {
 		if deal.Type != 0 && deal.Type != 1 {
 			continue
 		}
+		report.NetProfit += deal.Profit + deal.Commission + deal.Swap
+		// Entries only (deal entry 0); exits are not fills in this schema.
+		if deal.Entry != 0 {
+			continue
+		}
 		report.BrokerDeals++
 		byOrder[itoa(deal.Order)] = true
-		report.NetProfit += deal.Profit + deal.Commission + deal.Swap
 	}
 	for _, ticket := range fillTickets {
 		if ticket == "" {

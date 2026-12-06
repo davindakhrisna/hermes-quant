@@ -6,6 +6,7 @@ import json
 import os
 import time
 import urllib.error
+import zlib
 from datetime import UTC, datetime
 
 import core_client
@@ -44,23 +45,26 @@ def load() -> list[Event]:
 
 CACHE_SECONDS = 900.0
 _cache_at: float = 0.0
+_cache_loaded: bool = False
 _cache_events: list[Event] = []
 
 
 def events_now() -> list[Event]:
-    global _cache_at, _cache_events
+    global _cache_at, _cache_loaded, _cache_events
     if SOURCE != "forexfactory":
         return load()
     now = time.time()
-    if _cache_events and now - _cache_at < CACHE_SECONDS:
+    if _cache_loaded and now - _cache_at < CACHE_SECONDS:
         return _cache_events
     try:
         events = fetch_feed()
         _cache_events = events
+        _cache_loaded = True
         _cache_at = now
         return events
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"news: feed unavailable ({exc}), keeping the last calendar", flush=True)
+        _cache_loaded = True
         _cache_at = now  # back off before retrying, the feed rate-limits
         if _cache_events:
             return _cache_events
@@ -131,7 +135,7 @@ def publish_macro_snapshots(
 
     try:
         fomc = fetch_fomc_odds(prev_snapshot=prev_fomc)
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError, zlib.error) as exc:
         print(f"news: polymarket unavailable ({exc})", flush=True)
 
     try:
@@ -229,8 +233,13 @@ def sync_news_halt(
         return True
     if not halted:
         if halted_by_news:
-            client.resume()
-            print("news: resume", flush=True)
+            try:
+                client.resume()
+                print("news: resume", flush=True)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 409:
+                    raise
+                print("news: resume deferred (non-news halt active)", flush=True)
             return False
         # Recovery after container restart during an active blackout.
         try:
@@ -261,7 +270,14 @@ def main() -> int:
             halted_by_news = sync_news_halt(
                 core_client, datetime.now(UTC), events, halted_by_news, atr_ratio=ratio
             )
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            zlib.error,
+        ) as exc:
             print(f"news: {exc}", flush=True)
         time.sleep(INTERVAL)
     return 0

@@ -5,6 +5,7 @@ turns titles into a bias score in [-1, 1]. This is advisory context only: it
 never halts, because a missing or slow feed must not stop trading. Lane A (the
 ForexFactory calendar) remains the only deterministic halt source.
 """
+
 from __future__ import annotations
 
 import re
@@ -18,16 +19,52 @@ FEEDS = (
     ("cnbc", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
 )
 
-BULLISH = frozenset({
-    "surge", "surges", "rally", "rallies", "jumps", "record", "beats",
-    "upgrade", "upgrades", "optimism", "gains", "rises", "stronger",
-    "rebound", "rebounds", "bullish", "soars", "boost", "boosts",
-})
-BEARISH = frozenset({
-    "plunge", "plunges", "falls", "drops", "misses", "fears", "selloff",
-    "slump", "recession", "downgrade", "downgrades", "weaker", "crash",
-    "bearish", "slides", "tumbles", "warning", "warns", "cuts",
-})
+BULLISH = frozenset(
+    {
+        "surge",
+        "surges",
+        "rally",
+        "rallies",
+        "jumps",
+        "record",
+        "beats",
+        "upgrade",
+        "upgrades",
+        "optimism",
+        "gains",
+        "rises",
+        "stronger",
+        "rebound",
+        "rebounds",
+        "bullish",
+        "soars",
+        "boost",
+        "boosts",
+    }
+)
+BEARISH = frozenset(
+    {
+        "plunge",
+        "plunges",
+        "falls",
+        "drops",
+        "misses",
+        "fears",
+        "selloff",
+        "slump",
+        "recession",
+        "downgrade",
+        "downgrades",
+        "weaker",
+        "crash",
+        "bearish",
+        "slides",
+        "tumbles",
+        "warning",
+        "warns",
+        "cuts",
+    }
+)
 
 WORD = re.compile(r"[a-z]+")
 
@@ -60,8 +97,14 @@ def parse_rss(xml_text: str, source: str) -> list[Item]:
             for child in node:
                 if child.tag.rsplit("}", 1)[-1] == "link" and child.get("href"):
                     link = child.get("href", "")
-        items.append(Item(source=source, title=fields.get("title", ""), link=link,
-                          published=fields.get("pubDate") or fields.get("published") or ""))
+        items.append(
+            Item(
+                source=source,
+                title=fields.get("title", ""),
+                link=link,
+                published=fields.get("pubDate") or fields.get("published") or "",
+            )
+        )
     return items
 
 
@@ -81,10 +124,13 @@ def bias(items: list[Item]) -> float:
 def fetch(timeout: float = 8.0) -> list[Item]:
     items: list[Item] = []
     for source, url in FEEDS:
-        request = urllib.request.Request(url, headers={"User-Agent": "hermes-quant/0.1"})
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "hermes-quant/0.1"}
+        )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 items.extend(parse_rss(response.read(), source))
-        except Exception:  # noqa: BLE001 - one dead feed must not stop the rest
+        except (OSError, ValueError, ET.ParseError) as exc:
+            print(f"headlines: {source} unavailable ({exc})", flush=True)
             continue
     return items

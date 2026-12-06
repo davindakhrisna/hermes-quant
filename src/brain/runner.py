@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
+import urllib.error
+from datetime import UTC, datetime
 
 import core_client
 import postmortem
@@ -65,10 +68,14 @@ def poll_seconds(workspace: dict) -> float:
     return POLL_BY_TIMEFRAME.get(workspace.get("timeframe", ""), INTERVAL_SECONDS)
 
 
-def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 1.5) -> bool:
-    """A dead feed must never look like a tradable bar."""
+def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 2.0) -> bool:
+    """A dead feed must never look like a tradable bar.
+
+    MT5 closed bars carry their open timestamp, so a closed bar of span S stays
+    the latest closed bar until now_ts reaches last_ts + 2*S.
+    """
     span = TIMEFRAME_SECONDS.get(timeframe, 900)
-    return now_ts - last_ts <= span * grace + 60
+    return now_ts - last_ts <= span * grace + 120
 
 
 def position_size(
@@ -202,11 +209,20 @@ def manage_open_positions(
     strategy,
     bars: list[Bar],
     initial_stops: dict[str, float],
+    signal: int = 0,
+    now_ts: int | None = None,
 ) -> int:
-    """Apply BE & ATR trailing stop updates to open positions matching workspace symbol."""
+    """Apply BE/ATR trailing stops plus exit_on_reverse and max_hold_bars parity."""
     be_trigger_r = float(getattr(strategy, "be_trigger_r", 0.0) or 0.0)
     trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
-    if be_trigger_r <= 0 and trail_atr <= 0:
+    exit_on_reverse = bool(getattr(strategy, "exit_on_reverse", True))
+    max_hold_bars = int(getattr(strategy, "max_hold_bars", 0) or 0)
+    if (
+        be_trigger_r <= 0
+        and trail_atr <= 0
+        and not (exit_on_reverse and signal != 0)
+        and max_hold_bars <= 0
+    ):
         return 0
     positions = client.positions()
     if not positions:
@@ -216,17 +232,46 @@ def manage_open_positions(
     atr_period = int(getattr(strategy, "atr_period", 14) or 14)
     curr_atr = atr_last(bars, atr_period) if trail_atr > 0 else 0.0
     ref_close = bars[-1].close
+    span = TIMEFRAME_SECONDS.get(str(workspace.get("timeframe", "M15")), 900)
+    now_epoch = int(now_ts if now_ts is not None else time.time())
     updated = 0
     for pos in positions:
         if pos.get("symbol") != workspace["symbol"]:
             continue
         ticket = str(pos["ticket"])
         side = 1 if int(pos.get("type", 0)) == 0 else -1
+
+        # 1. Parity with engine.py: deterministic exit_on_reverse or max_hold_bars
+        should_close = False
+        if exit_on_reverse and signal == -side:
+            should_close = True
+        elif max_hold_bars > 0 and pos.get("opened_at"):
+            try:
+                opened = datetime.fromisoformat(str(pos["opened_at"])).astimezone(UTC)
+                held_bars = (now_epoch - int(opened.timestamp())) // max(1, span)
+                if held_bars >= max_hold_bars:
+                    should_close = True
+            except ValueError:
+                pass
+        if should_close and hasattr(client, "close_position"):
+            client.close_position(ticket)
+            initial_stops.pop(ticket, None)
+            updated += 1
+            continue
+
+        # 2. BE & ATR trailing stop management
+        if be_trigger_r <= 0 and trail_atr <= 0:
+            continue
         entry = float(pos.get("price_open", 0.0) or 0.0)
         cur_sl = float(pos.get("sl", 0.0) or 0.0)
         if entry <= 0 or cur_sl <= 0:
             continue
-        init_stop = initial_stops.setdefault(ticket, cur_sl)
+        persisted_init = float(pos.get("initial_sl", 0.0) or 0.0)
+        init_stop = (
+            persisted_init
+            if persisted_init > 0
+            else initial_stops.setdefault(ticket, cur_sl)
+        )
         new_sl = compute_managed_sl(
             side=side,
             entry=entry,
@@ -252,16 +297,25 @@ def main() -> int:
     last_rsi = 0.0
     interval = INTERVAL_SECONDS
     initial_stops: dict[str, float] = {}
+    proposal_running = threading.Lock()
+
+    def _run_proposals() -> None:
+        try:
+            selected = propose.generate(core_client)
+            if selected:
+                print(f"runner: proposals quarantined={selected}", flush=True)
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"runner: proposal skipped ({exc})", flush=True)
+        finally:
+            proposal_running.release()
+
     while True:
         try:
-            if time.time() - last_proposal >= 21600:
+            if time.time() - last_proposal >= 21600 and proposal_running.acquire(
+                blocking=False
+            ):
                 last_proposal = time.time()
-                try:
-                    selected = propose.generate(core_client)
-                    if selected:
-                        print(f"runner: proposals quarantined={selected}", flush=True)
-                except (OSError, ValueError, KeyError, RuntimeError) as exc:
-                    print(f"runner: proposal skipped ({exc})", flush=True)
+                threading.Thread(target=_run_proposals, daemon=True).start()
             if time.time() - last_review >= 300:
                 last_review = time.time()
                 try:
@@ -285,7 +339,7 @@ def main() -> int:
             workspace = core_client.workspace()
             interval = poll_seconds(workspace)
             snapshot = core_client.bars(
-                workspace["symbol"], workspace["timeframe"], 300
+                workspace["symbol"], workspace["timeframe"], 500
             )
             if not snapshot:
                 time.sleep(interval)
@@ -299,6 +353,7 @@ def main() -> int:
                 print(f"runner: stale bars last={last_ts}, skipping", flush=True)
                 time.sleep(interval)
                 continue
+            raw_signal = signal_for(snapshot, strategy)
             if current.get("open_positions", 0) > 0:
                 try:
                     moved = manage_open_positions(
@@ -307,16 +362,15 @@ def main() -> int:
                         strategy,
                         to_bars(snapshot),
                         initial_stops,
+                        signal=raw_signal,
                     )
                     if moved:
-                        print(
-                            f"runner: tightened SL on {moved} position(s)", flush=True
-                        )
+                        print(f"runner: managed {moved} open position(s)", flush=True)
                 except (OSError, ValueError, KeyError, RuntimeError) as exc:
                     print(f"runner: manage positions skipped ({exc})", flush=True)
             else:
                 initial_stops.clear()
-            signal = signal_for(snapshot, strategy)
+            signal = raw_signal
             if signal != 0:
                 spec = parse_strategy_spec(
                     workspace.get("params"),
@@ -362,12 +416,22 @@ def main() -> int:
                     risk_pct,
                 )
                 if intent is not None:
-                    result = core_client.place(intent)
-                    print(
-                        f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> {result.get('state')}",
-                        flush=True,
-                    )
-                    last_acted = last_ts
+                    try:
+                        result = core_client.place(intent)
+                        print(
+                            f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> {result.get('state')}",
+                            flush=True,
+                        )
+                        last_acted = last_ts
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 422:
+                            print(
+                                f"runner: intent rejected (422) bar={last_ts}, skipping retries",
+                                flush=True,
+                            )
+                            last_acted = last_ts
+                        else:
+                            raise
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             print(f"runner: {exc}", flush=True)
         time.sleep(interval)

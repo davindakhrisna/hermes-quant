@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type MacroBiasInput struct {
@@ -292,14 +293,20 @@ func (s *Server) upsertKnowledgeCard(w http.ResponseWriter, r *http.Request) {
 			related_ids = EXCLUDED.related_ids,
 			published_at = EXCLUDED.published_at,
 			expires_at = EXCLUDED.expires_at,
-			status = 'active',
-			retracted_reason = '',
+			-- Never resurrect a retracted card via periodic re-upsert.
+			status = CASE WHEN knowledge_cards.status = 'retracted' THEN 'retracted' ELSE 'active' END,
+			retracted_reason = CASE WHEN knowledge_cards.status = 'retracted' THEN knowledge_cards.retracted_reason ELSE '' END,
 			updated_at = now()`,
 		in.CardID, in.CardType, in.Title, in.Summary, in.Tickers, in.Tags,
 		in.SourceURL, in.SourceGrade, in.Verdict, in.CoreClaims, in.FactCheck,
 		in.Takeaways, in.Boundaries, in.RelatedIDs, pubPtr, expPtr,
 	)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			writeErr(w, http.StatusConflict, errors.New("api: active knowledge card with same source_url already exists"))
+			return
+		}
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}

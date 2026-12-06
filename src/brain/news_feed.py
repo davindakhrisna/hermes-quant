@@ -4,9 +4,10 @@ The weekly JSON feed is the same data the site publishes; it needs no key. Only
 USD and multi-currency events can move the Nasdaq, so the other countries are
 dropped before they become halt windows.
 """
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from news import Event
 
@@ -32,8 +33,10 @@ def from_ff(rows: list[dict]) -> list[Event]:
         except ValueError:
             continue
         if at.tzinfo is None:
-            at = at.replace(tzinfo=timezone.utc)
-        events.append(Event(name=str(row.get("title", "event")), at=at.astimezone(timezone.utc), tier=tier))
+            at = at.replace(tzinfo=UTC)
+        events.append(
+            Event(name=str(row.get("title", "event")), at=at.astimezone(UTC), tier=tier)
+        )
     return events
 
 

@@ -62,12 +62,14 @@
 	}
 
 	function fmtNum(v, decimals) {
+		if (v === null || v === undefined || v === "") return "-";
 		var n = Number(v);
 		if (!isFinite(n)) return "-";
 		return n.toFixed(decimals === undefined ? 2 : decimals);
 	}
 
 	function fmtSigned(v, decimals, suffix) {
+		if (v === null || v === undefined || v === "") return "-";
 		var n = Number(v);
 		if (!isFinite(n)) return "-";
 		return (
@@ -209,7 +211,14 @@
 		}
 
 		function toggleLive() {
-			var allow = !(settings.data && settings.data.allow_live);
+			if (!settings.data) {
+				flash(
+					"Cannot toggle live switch while settings are unavailable.",
+					true,
+				);
+				return;
+			}
+			var allow = !settings.data.allow_live;
 			SDK.fetchJSON(API + "/settings/live", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
@@ -438,9 +447,14 @@
 						key: "live-btn",
 						type: "button",
 						className: allowLive ? "q-btn" : "q-btn q-btn-primary",
+						disabled: !settings.data,
 						onClick: toggleLive,
 					},
-					allowLive ? "Pause live orders" : "Enable live orders",
+					!settings.data
+						? "Settings unavailable"
+						: allowLive
+							? "Pause live orders"
+							: "Enable live orders",
 				),
 				data.halted
 					? h(
@@ -525,7 +539,7 @@
 								key: "flat-btn",
 								type: "button",
 								className: "q-btn",
-								disabled: data.open_positions === 0,
+								disabled: data.open_positions === 0 && posList.length === 0,
 								onClick: function () {
 									setConfirmAction("flatten");
 								},
@@ -557,16 +571,20 @@
 			h(KpiCard, {
 				key: "op",
 				label: "Open positions",
-				value: String(data.open_positions),
-				sub: posList.length
-					? "Floating " +
-						fmtSigned(
-							posList.reduce(function (acc, p) {
-								return acc + Number(p.profit || 0);
-							}, 0),
-							2,
-						)
-					: "Account flat",
+				value: positions.error
+					? "?"
+					: String(Math.max(data.open_positions, posList.length)),
+				sub: positions.error
+					? "Broker positions unavailable"
+					: posList.length
+						? "Floating " +
+							fmtSigned(
+								posList.reduce(function (acc, p) {
+									return acc + Number(p.profit || 0);
+								}, 0),
+								2,
+							)
+						: "Account flat",
 			}),
 			h(KpiCard, {
 				key: "gp",
@@ -878,11 +896,18 @@
 											),
 										]),
 									)
-								: h(
-										"div",
-										{ key: "pe", className: "q-empty text-text-secondary" },
-										"No open positions. Safe to switch workspaces.",
-									),
+								: positions.error
+									? h(
+											"div",
+											{ key: "perr", className: "q-empty text-destructive" },
+											"Unable to load broker positions: " +
+												explainError(positions.error),
+										)
+									: h(
+											"div",
+											{ key: "pe", className: "q-empty text-text-secondary" },
+											"No open positions. Safe to switch workspaces.",
+										),
 						]),
 					],
 				),
@@ -1336,11 +1361,19 @@
 																				key: "act",
 																				type: "button",
 																				className: "q-btn",
-																				disabled: data.open_positions > 0,
+																				disabled:
+																					data.open_positions > 0 ||
+																					posList.length > 0 ||
+																					(w.status !== "draft" &&
+																						w.status !== "paper"),
 																				title:
-																					data.open_positions > 0
-																						? "Close open positions first"
-																						: "Switch live workspace",
+																					w.status !== "draft" &&
+																					w.status !== "paper"
+																						? "Archived workspaces cannot be re-activated; clone as a new draft"
+																						: data.open_positions > 0 ||
+																								posList.length > 0
+																							? "Close open positions first"
+																							: "Switch live workspace",
 																				onClick: function () {
 																					activateWorkspace(w.id);
 																				},

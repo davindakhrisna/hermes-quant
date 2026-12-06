@@ -33,3 +33,21 @@ func TestMatchReportsMissingFills(t *testing.T) {
 		t.Fatalf("expected 99 missing, got %+v", report.MissingAtBroker)
 	}
 }
+
+
+func TestMatchCountsOnlyEntryDealsButSumsExitProfit(t *testing.T) {
+	deals := []market.Deal{
+		{Order: 11, Type: 0, Entry: 0, Commission: -0.5},
+		{Order: 12, Type: 1, Entry: 1, Profit: 15.0, Commission: -0.5},
+	}
+	report := Match([]string{"11"}, deals)
+	if report.BrokerDeals != 1 {
+		t.Fatalf("expected 1 entry deal, got %d", report.BrokerDeals)
+	}
+	if report.Matched != 1 || len(report.MissingAtBroker) != 0 {
+		t.Fatalf("expected entry order 11 matched, got %+v", report)
+	}
+	if report.NetProfit != 14.0 {
+		t.Fatalf("expected net profit 14.0, got %v", report.NetProfit)
+	}
+}

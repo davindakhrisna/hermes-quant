@@ -75,10 +75,15 @@ def quant_workspaces(params: dict | None = None) -> str:
     return json.dumps(_core("GET", "/api/workspaces"))
 
 
+def _opt_int(params: dict | None, key: str, default: int) -> int:
+    val = (params or {}).get(key)
+    return default if val is None else int(val)
+
+
 def quant_market_snapshot(params: dict) -> str:
     symbol = urllib.parse.quote(str(params.get("symbol", "")))
     timeframe = urllib.parse.quote(str(params.get("timeframe", "M15")))
-    limit = min(max(int(params.get("limit", 200)), 50), 500)
+    limit = min(max(_opt_int(params, "limit", 200), 50), 500)
     return json.dumps(
         _brain(
             "GET",
@@ -94,14 +99,14 @@ def quant_gate(params: dict | None = None) -> str:
 
 def quant_trades(params: dict | None = None) -> str:
     p = params or {}
-    limit = min(max(int(p.get("limit", 50)), 1), 500)
-    scope = str(p.get("scope", "live"))
+    limit = min(max(_opt_int(p, "limit", 50), 1), 500)
+    scope = str(p.get("scope") or "live")
     suffix = f"&scope={urllib.parse.quote(scope)}" if scope else ""
     return json.dumps(_core("GET", f"/api/trades?limit={limit}{suffix}"))
 
 
 def quant_postmortems(params: dict | None = None) -> str:
-    limit = min(max(int((params or {}).get("limit", 50)), 1), 200)
+    limit = min(max(_opt_int(params, "limit", 50), 1), 200)
     return json.dumps(_core("GET", f"/api/postmortems?limit={limit}"))
 
 
@@ -120,7 +125,7 @@ def quant_rag_search(params: dict) -> str:
         "tickers": params.get("tickers") or [],
         "card_types": params.get("card_types") or [],
         "published_after": params.get("published_after") or "",
-        "limit": min(max(int(params.get("limit", 8)), 1), 20),
+        "limit": min(max(_opt_int(params, "limit", 8), 1), 20),
         "detail": str(params.get("detail", "summary")),
     }
     return json.dumps(_brain("POST", "/rag/search", payload, timeout=15.0))
@@ -145,15 +150,15 @@ def quant_backtest_wfo(params: dict) -> str:
         "timeframe": str(params.get("timeframe", "M15")),
         "family": str(params.get("family", "donchian-breakout")),
         "params": params.get("params") or {},
-        "folds": int(params.get("folds", 4)),
-        "n_trials": int(params.get("n_trials", 1)),
-        "limit": min(max(int(params.get("limit", 1500)), 160), 3000),
+        "folds": _opt_int(params, "folds", 4),
+        "n_trials": _opt_int(params, "n_trials", 1),
+        "limit": min(max(_opt_int(params, "limit", 1500), 160), 3000),
     }
     return json.dumps(_brain("POST", "/backtest/wfo", payload, timeout=120.0))
 
 
 def quant_rsi_pending(params: dict | None = None) -> str:
-    min_sample = int((params or {}).get("min_sample", 30))
+    min_sample = _opt_int(params, "min_sample", 30)
     return json.dumps(
         _brain("GET", f"/rsi/pending?min_sample={min_sample}", timeout=20.0)
     )

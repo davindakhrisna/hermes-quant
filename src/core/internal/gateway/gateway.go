@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/risk"
 	"hermes-quant/core/internal/trade"
@@ -347,19 +348,18 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 		return ErrWorkspaceStatus
 	}
 
-	var open int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions WHERE workspace_id = $1`, id).Scan(&open); err != nil {
+	// Lock the currently live workspace (if any) BEFORE checking positions so a
+	// concurrent PlaceIntent cannot open a fill while we promote another workspace.
+	var currentLiveID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live' FOR UPDATE`).Scan(&currentLiveID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if open > 0 {
-		return ErrNotFlat
-	}
-	// Switching away from a live workspace that holds positions orphans them.
-	var liveOpen int
-	if err := tx.QueryRow(ctx, "SELECT count(*) FROM positions p JOIN workspaces w ON w.id = p.workspace_id WHERE w.status = 'live'").Scan(&liveOpen); err != nil {
+	// Promotion requires the entire account to be flat (Hard Invariant #1).
+	var openTotal int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&openTotal); err != nil {
 		return err
 	}
-	if liveOpen > 0 {
+	if openTotal > 0 {
 		return ErrNotFlat
 	}
 
@@ -500,33 +500,47 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: decision.Reason}, nil
 	}
 
-	fill, placeErr := g.broker.Place(ctx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume, SL: req.SL, TP: req.TP})
+	// Commit the intent row BEFORE calling the external broker HTTP bridge so a
+	// caller timeout/cancel or crash can never roll back the idem_key and cause
+	// a duplicate order on retry.
+	if err := tx.Commit(ctx); err != nil {
+		return IntentResult{}, err
+	}
+
+	brokerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	fill, placeErr := g.broker.Place(brokerCtx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume, SL: req.SL, TP: req.TP})
+
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer postCancel()
 	if placeErr != nil {
-		if _, uerr := tx.Exec(ctx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
+		if _, uerr := g.pool.Exec(postCtx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
 			return IntentResult{}, uerr
-		}
-		if cerr := tx.Commit(ctx); cerr != nil {
-			return IntentResult{}, cerr
 		}
 		return IntentResult{IntentID: intentID, State: "unknown", Reason: placeErr.Error()}, nil
 	}
 
-	if _, err := tx.Exec(ctx, `
+	tx2, err := g.pool.Begin(postCtx)
+	if err != nil {
+		return IntentResult{}, err
+	}
+	defer func() { _ = tx2.Rollback(postCtx) }()
+	if _, err := tx2.Exec(postCtx, `
 		INSERT INTO fills (intent_id, ticket, price, volume, commission, swap)
 		VALUES ($1, $2, $3, $4, 0, 0)`, intentID, fill.Ticket, fill.Price, req.Volume); err != nil {
 		return IntentResult{}, err
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO positions (workspace_id, ticket, symbol, side, volume, open_price, sl, tp, contract_size, tick_size, tick_value)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+	if _, err := tx2.Exec(postCtx, `
+		INSERT INTO positions (workspace_id, ticket, symbol, side, volume, open_price, sl, initial_sl, tp, contract_size, tick_size, tick_value)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		req.WorkspaceID, fill.Ticket, req.Symbol, req.Side, req.Volume, fill.Price,
-		req.SL, req.TP, normalize(req.ContractSize), normalize(req.TickSize), normalize(req.TickValue)); err != nil {
+		req.SL, req.SL, req.TP, normalize(req.ContractSize), normalize(req.TickSize), normalize(req.TickValue)); err != nil {
 		return IntentResult{}, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
+	if _, err := tx2.Exec(postCtx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
 		return IntentResult{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx2.Commit(postCtx); err != nil {
 		return IntentResult{}, err
 	}
 	return IntentResult{IntentID: intentID, State: "filled", Ticket: fill.Ticket, Price: fill.Price}, nil
@@ -564,11 +578,12 @@ func (g *Gateway) RecordCloseWithCosts(
 
 	var id, workspaceID int64
 	var symbol, side string
-	var volume, openPrice, stop, tickSize, tickValue float64
+	var volume, openPrice, initialStop, tickSize, tickValue float64
+	var openedAt time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT id, workspace_id, symbol, side, volume, open_price, sl, tick_size, tick_value
+		SELECT id, workspace_id, symbol, side, volume, open_price, COALESCE(initial_sl, sl), tick_size, tick_value, opened_at
 		FROM positions WHERE ticket = $1 FOR UPDATE`, ticket).
-		Scan(&id, &workspaceID, &symbol, &side, &volume, &openPrice, &stop, &tickSize, &tickValue)
+		Scan(&id, &workspaceID, &symbol, &side, &volume, &openPrice, &initialStop, &tickSize, &tickValue, &openedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return CloseResult{}, ErrNotFound
@@ -576,12 +591,13 @@ func (g *Gateway) RecordCloseWithCosts(
 		return CloseResult{}, err
 	}
 
-	pnl, r := trade.ComputeNet(side, openPrice, closePrice, stop, volume, tickSize, tickValue, brokerProfit, commission, swap, hasBrokerProfit)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, commission, swap)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+	pnl, r := trade.ComputeNet(side, openPrice, closePrice, initialStop, volume, tickSize, tickValue, brokerProfit, commission, swap, hasBrokerProfit)
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason, commission, swap, opened_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (ticket) DO NOTHING`,
-		workspaceID, ticket, symbol, side, volume, openPrice, closePrice, pnl, r, reason, commission, swap); err != nil {
+		workspaceID, ticket, symbol, side, volume, openPrice, closePrice, pnl, r, reason, commission, swap, openedAt)
+	if err != nil {
 		return CloseResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE fills SET commission = $1, swap = $2 WHERE ticket = $3`, commission, swap, ticket); err != nil {
@@ -590,8 +606,10 @@ func (g *Gateway) RecordCloseWithCosts(
 	if _, err := tx.Exec(ctx, `DELETE FROM positions WHERE id = $1`, id); err != nil {
 		return CloseResult{}, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE accounts SET day_pnl = day_pnl + $1 WHERE id = 1`, pnl); err != nil {
-		return CloseResult{}, err
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE accounts SET day_pnl = day_pnl + $1 WHERE id = 1`, pnl); err != nil {
+			return CloseResult{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return CloseResult{}, err
@@ -670,18 +688,20 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		Scan(&equity, &dayPnL, &dayStartAt, &halted); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions WHERE workspace_id = $1`, workspaceID).Scan(&open); err != nil {
+	// Count open positions account-wide so account_guardrails.max_positions is
+	// never bypassed across workspace transitions.
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	if limits.MaxConsecLosses > 0 {
-		since := g.now().UTC().Truncate(24 * time.Hour)
-		if dayStartAt != nil {
+		since := account.TradingDayStart(cfg.SessionStartUTC, g.now())
+		if dayStartAt != nil && dayStartAt.UTC().After(since) {
 			since = dayStartAt.UTC()
 		}
 		rows, err := tx.Query(ctx, `
 			SELECT pnl FROM trades
 			WHERE workspace_id = $1 AND closed_at >= $2
-			ORDER BY closed_at DESC LIMIT $3`, workspaceID, since, limits.MaxConsecLosses)
+			ORDER BY closed_at DESC, id DESC LIMIT $3`, workspaceID, since, limits.MaxConsecLosses)
 		if err != nil {
 			return cfg, limits, 0, 0, 0, 0, false, false, err
 		}
@@ -696,6 +716,10 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 			} else {
 				break
 			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return cfg, limits, 0, 0, 0, 0, false, false, err
 		}
 		rows.Close()
 	}

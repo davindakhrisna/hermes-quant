@@ -46,4 +46,28 @@ else
 	echo "setup-cron: quant-macro-curation already exists"
 fi
 
+# Enforce strict least-privilege toolsets on autonomous cron jobs (no terminal,
+# file, code_execution, browser, or cronjob tools — Hard Invariants #3 & #8).
+docker compose --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
+	/opt/hermes/.venv/bin/python -c '
+import json, pathlib
+p = pathlib.Path("/opt/data/cron/jobs.json")
+if not p.exists():
+    raise SystemExit(0)
+data = json.loads(p.read_text())
+policy = {
+    "quant-rsi-cycle": ["trading", "skills", "memory"],
+    "quant-macro-curation": ["trading", "skills", "web", "memory"],
+}
+changed = False
+for job in data.get("jobs", []):
+    want = policy.get(job.get("name", ""))
+    if want and job.get("enabled_toolsets") != want:
+        job["enabled_toolsets"] = want
+        changed = True
+if changed:
+    p.write_text(json.dumps(data, indent=2) + "\n")
+    print("setup-cron: locked enabled_toolsets for autonomous quant jobs")
+'
+
 run_hermes cron list

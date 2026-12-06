@@ -7,6 +7,7 @@ there is one origin, one session and no CORS surface.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -17,17 +18,32 @@ from fastapi import APIRouter, HTTPException
 router = APIRouter()
 
 CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
+CORE_ADMIN_TOKEN = os.environ.get("CORE_ADMIN_TOKEN", "")
 
 
-def _get(path: str) -> dict:
+def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = dict(extra or {})
+    if CORE_ADMIN_TOKEN:
+        headers["X-Admin-Token"] = CORE_ADMIN_TOKEN
+    return headers
+
+
+def _get(path: str, timeout: float = 6.0) -> dict:
     url = CORE_URL.rstrip("/") + path
+    request = urllib.request.Request(url, headers=_headers())
     try:
-        with urllib.request.urlopen(url, timeout=4) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
         raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
         raise HTTPException(
             status_code=503, detail=f"control plane unavailable: {exc}"
         ) from exc
@@ -131,36 +147,48 @@ def settings() -> dict:
     return _get("/api/settings")
 
 
-def _delete(path: str) -> dict:
+def _delete(path: str, timeout: float = 10.0) -> dict:
     url = CORE_URL.rstrip("/") + path
-    request = urllib.request.Request(url, method="DELETE")
+    request = urllib.request.Request(url, method="DELETE", headers=_headers())
     try:
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
         raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
         raise HTTPException(
             status_code=503, detail=f"control plane unavailable: {exc}"
         ) from exc
 
 
-def _post(path: str, payload: dict) -> dict:
+def _post(path: str, payload: dict, timeout: float = 25.0) -> dict:
     url = CORE_URL.rstrip("/") + path
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=_headers({"Content-Type": "application/json"}),
     )
     try:
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
         raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
         raise HTTPException(
             status_code=503, detail=f"control plane unavailable: {exc}"
         ) from exc

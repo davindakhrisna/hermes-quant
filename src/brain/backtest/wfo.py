@@ -76,6 +76,18 @@ def _max_dd_r(rs: list[float]) -> float:
     return worst
 
 
+def _max_dd_pct_from_rs(rs: list[float], risk_pct: float) -> float:
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    for r in rs:
+        equity = max(0.0, equity * (1.0 + r * (risk_pct / 100.0)))
+        peak = max(peak, equity)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - equity) / peak * 100.0)
+    return max_dd
+
+
 def walk_forward(
     bars: Sequence[Bar],
     strategy_factory: Callable[[], object],
@@ -86,6 +98,8 @@ def walk_forward(
     train_ratio: float = 0.65,
     initial_equity: float = 10_000.0,
     risk_pct: float = 0.5,
+    session_start_utc: str = "",
+    session_end_utc: str = "",
 ) -> WFOResult:
     """Run rolling Walk-Forward OOS evaluation with strict causal folds."""
     if folds < 2:
@@ -107,9 +121,9 @@ def walk_forward(
     for f in range(folds):
         oos_start = first_oos_start + f * oos_slice
         oos_end = total if f == folds - 1 else oos_start + oos_slice
-        # Include warmup context before oos_start, then evaluate ONLY trades
-        # opened inside [oos_start, oos_end) so indicators are warm without lookahead.
-        warmup = min(oos_start, 120)
+        # Include enough warmup context before oos_start for EMA-200 indicators,
+        # then evaluate ONLY trades opened inside [oos_start, oos_end).
+        warmup = min(oos_start, 250)
         window_bars = bars[oos_start - warmup : oos_end]
         oos_start_ts = bars[oos_start].ts
 
@@ -119,6 +133,8 @@ def walk_forward(
             costs,
             initial_equity=initial_equity,
             risk_pct=risk_pct,
+            session_start_utc=session_start_utc,
+            session_end_utc=session_end_utc,
         )
         oos_trades = [t for t in res.trades if t.entry_ts >= oos_start_ts]
         rs = [t.r_multiple for t in oos_trades]
@@ -127,6 +143,7 @@ def walk_forward(
         exp_r = sum(rs) / len(rs) if rs else 0.0
         pf = _pf(rs)
         dd_r = _max_dd_r(rs)
+        dd_pct = _max_dd_pct_from_rs(rs, risk_pct)
         fold_rows.append(
             FoldMetrics(
                 fold=f + 1,
@@ -136,7 +153,7 @@ def walk_forward(
                 oos_expectancy_r=round(exp_r, 4),
                 oos_profit_factor=round(pf, 3),
                 oos_max_dd_r=round(dd_r, 2),
-                oos_max_dd_pct=round(res.max_drawdown_pct, 2),
+                oos_max_dd_pct=round(dd_pct, 2),
             )
         )
 

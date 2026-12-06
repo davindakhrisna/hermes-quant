@@ -23,22 +23,28 @@ type Bar struct {
 }
 
 type Account struct {
-	Login    int64   `json:"login"`
-	Server   string  `json:"server"`
-	Currency string  `json:"currency"`
-	Balance  float64 `json:"balance"`
-	Equity   float64 `json:"equity"`
-	Leverage int64   `json:"leverage"`
+	Login      int64   `json:"login"`
+	Server     string  `json:"server"`
+	Currency   string  `json:"currency"`
+	Balance    float64 `json:"balance"`
+	Equity     float64 `json:"equity"`
+	Margin     float64 `json:"margin"`
+	MarginFree float64 `json:"margin_free"`
+	Leverage   int64   `json:"leverage"`
 }
 
 type Position struct {
-	Ticket int64   `json:"ticket"`
-	Symbol string  `json:"symbol"`
-	Type   int     `json:"type"`
-	Volume float64 `json:"volume"`
-	SL     float64 `json:"sl"`
-	TP     float64 `json:"tp"`
-	Profit float64 `json:"profit"`
+	Ticket       int64   `json:"ticket"`
+	Symbol       string  `json:"symbol"`
+	Type         int     `json:"type"`
+	Volume       float64 `json:"volume"`
+	PriceOpen    float64 `json:"price_open"`
+	PriceCurrent float64 `json:"price_current,omitempty"`
+	SL           float64 `json:"sl"`
+	InitialSL    float64 `json:"initial_sl,omitempty"`
+	TP           float64 `json:"tp"`
+	Profit       float64 `json:"profit"`
+	OpenedAt     string  `json:"opened_at,omitempty"`
 }
 
 type Client struct {
@@ -60,7 +66,10 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("market: %s: %w", path, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return fmt.Errorf("market: %s: read body: %w", path, err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("market: %s: status %d: %s", path, resp.StatusCode, body)
 	}
@@ -82,7 +91,10 @@ func (c *Client) post(ctx context.Context, path string, in, out any) error {
 		return fmt.Errorf("market: %s: %w", path, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return fmt.Errorf("market: %s: read body: %w", path, err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("market: %s: status %d: %s", path, resp.StatusCode, body)
 	}
@@ -137,10 +149,19 @@ func (c *Client) Place(ctx context.Context, req OrderRequest) (OrderResult, erro
 
 func (c *Client) Close(ctx context.Context, ticket int64) (float64, error) {
 	var out struct {
-		Price float64 `json:"price"`
+		Retcode int64   `json:"retcode"`
+		Price   float64 `json:"price"`
 	}
-	err := c.post(ctx, "/close", map[string]any{"ticket": ticket}, &out)
-	return out.Price, err
+	if err := c.post(ctx, "/close", map[string]any{"ticket": ticket}, &out); err != nil {
+		return 0, err
+	}
+	if out.Retcode != 10009 && out.Retcode != 10010 {
+		return 0, fmt.Errorf("market: close %d rejected, retcode %d", ticket, out.Retcode)
+	}
+	if out.Price <= 0 {
+		return 0, fmt.Errorf("market: close %d returned non-positive price %v", ticket, out.Price)
+	}
+	return out.Price, nil
 }
 
 type ModifyResult struct {

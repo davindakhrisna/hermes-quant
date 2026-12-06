@@ -7,11 +7,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 # This suite truncates every table. Require an explicit opt-in so it can never
 # wipe a database that holds workspaces the operator cares about.
 if [[ "${E2E_CONFIRM:-}" != "yes" ]]; then
-  echo "e2e: destructive (truncates the database); rerun with E2E_CONFIRM=yes" >&2
-  exit 1
+	echo "e2e: destructive (truncates the database); rerun with E2E_CONFIRM=yes" >&2
+	exit 1
 fi
 
-ENV_FILE="${ENV_FILE:-$( [ -f .env ] && echo .env || echo .env.example )}"
+ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
 DC=(docker compose --env-file "$ENV_FILE")
 
 E2E_DB="${E2E_DB:-${POSTGRES_DB:-cloudquant}}"
@@ -23,59 +23,61 @@ E2E_CORE_INTERNAL="${E2E_CORE_INTERNAL:-http://core:8080}"
 E2E_NET="${E2E_NET:-}"
 
 core_curl() {
-  if [[ "$E2E_CORE_MODE" == "docker" ]]; then
-    docker exec "$E2E_CORE_CTR" curl -sS "$@"
-  else
-    "${DC[@]}" exec -T "$E2E_CORE_CTR" curl -sS "$@"
-  fi
+	if [[ "$E2E_CORE_MODE" == "docker" ]]; then
+		docker exec "$E2E_CORE_CTR" curl -sS "$@"
+	else
+		"${DC[@]}" exec -T "$E2E_CORE_CTR" curl -sS "$@"
+	fi
 }
 
 run_py() {
-  local code="$1"
-  if [[ "$E2E_RUNNER_MODE" == "docker" ]]; then
-    docker run --rm --network "$E2E_NET" -e CORE_URL="$E2E_CORE_INTERNAL" "$E2E_RUNNER_IMAGE" python -c "$code"
-  else
-    "${DC[@]}" exec -T runner python -c "$code"
-  fi
+	local code="$1"
+	if [[ "$E2E_RUNNER_MODE" == "docker" ]]; then
+		docker run --rm --network "$E2E_NET" -e CORE_URL="$E2E_CORE_INTERNAL" "$E2E_RUNNER_IMAGE" python -c "$code"
+	else
+		"${DC[@]}" exec -T runner python -c "$code"
+	fi
 }
 
 pass() { printf 'pass  %s\n' "$*"; }
-fail() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
+fail() {
+	printf 'FAIL  %s\n' "$*" >&2
+	exit 1
+}
 
 req() {
-  local method="$1" path="$2" body="${3:-}"
-  if [[ "$method" == "GET" ]]; then
-    core_curl "http://127.0.0.1:8080$path"
-  else
-    core_curl -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
-  fi
+	local method="$1" path="$2" body="${3:-}"
+	if [[ "$method" == "GET" ]]; then
+		core_curl "http://127.0.0.1:8080$path"
+	else
+		core_curl -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
+	fi
 }
 
 status_of() {
-  local method="$1" path="$2" body="${3:-}"
-  if [[ "$method" == "GET" ]]; then
-    core_curl -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080$path"
-  else
-    core_curl -o /dev/null -w "%{http_code}" -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
-  fi
+	local method="$1" path="$2" body="${3:-}"
+	if [[ "$method" == "GET" ]]; then
+		core_curl -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080$path"
+	else
+		core_curl -o /dev/null -w "%{http_code}" -X "$method" -H "Content-Type: application/json" --data "$body" "http://127.0.0.1:8080$path"
+	fi
 }
 
 psql_t() {
-  "${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d "$E2E_DB" -tAc "$1"
+	"${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d "$E2E_DB" -tAc "$1"
 }
 
 close_test_positions() {
-  "${DC[@]}" exec -T bridge python - <<'PY'
+	"${DC[@]}" exec -T bridge python - <<'PY'
 from mt5linux import MetaTrader5
-client = MetaTrader5(host='mt5', port=8001)
-client.initialize()
-for position in (client.positions_get() or []):
-    if (position.comment or '').startswith('hermes-quant'):
-        client.order_send({
-            'action': 1, 'position': position.ticket, 'symbol': position.symbol,
-            'volume': position.volume, 'type': 1 if int(position.type) == 0 else 0,
-        })
-client.shutdown()
+import bridge
+client = bridge.connect()
+try:
+    for position in (client.positions_get() or []):
+        if (position.comment or '').startswith('hermes-quant'):
+            bridge.close_payload(client, {'ticket': int(position.ticket)})
+finally:
+    bridge.close_rpyc(client)
 PY
 }
 
@@ -85,7 +87,7 @@ psql_t "UPDATE accounts SET day_pnl = 0, halted = false WHERE id = 1" >/dev/null
 pass 'database reset'
 
 metrics=$(req GET /api/metrics)
-jq -e '.migrations_applied >= 7 and .equity > 0 and .halted == false' <<< "$metrics" >/dev/null || fail "metrics wrong: $metrics"
+jq -e '.migrations_applied >= 7 and .equity > 0 and .halted == false' <<<"$metrics" >/dev/null || fail "metrics wrong: $metrics"
 pass 'metrics endpoint reports schema and account state'
 
 req POST /api/settings/live '{"allow":true}' >/dev/null
@@ -97,7 +99,7 @@ req POST /api/halt '{"reason":"manual test","source":"api"}' >/dev/null
 [[ "$(status_of POST /api/resume '{"source":"news"}')" == "409" ]] || fail 'news resume cleared a manual halt'
 pass 'news cannot clear a manual halt'
 req POST /api/resume '{}' >/dev/null
-[[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "false" ]] || fail 'manual resume did not clear the halt'
+[[ "$(jq -r .halted <<<"$(req GET /api/state)")" == "false" ]] || fail 'manual resume did not clear the halt'
 pass 'manual resume clears the halt'
 
 # Weekly breaker: force the week baseline high, run one sync, expect a halt
@@ -105,18 +107,18 @@ pass 'manual resume clears the halt'
 equity=$(req GET /api/state | jq -r .equity)
 psql_t "UPDATE accounts SET week_start_equity = $equity * 2, week_start_at = now() WHERE id = 1" >/dev/null
 req POST /api/accounts/sync >/dev/null
-[[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "true" ]] || fail 'weekly drawdown did not halt'
+[[ "$(jq -r .halted <<<"$(req GET /api/state)")" == "true" ]] || fail 'weekly drawdown did not halt'
 pass 'weekly breaker halts'
 psql_t "UPDATE accounts SET week_start_equity = $equity, week_start_at = now() WHERE id = 1" >/dev/null
 req POST /api/resume '{}' >/dev/null
 req POST /api/accounts/sync >/dev/null
-[[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "false" ]] || fail 'resume after weekly halt failed'
+[[ "$(jq -r .halted <<<"$(req GET /api/state)")" == "false" ]] || fail 'resume after weekly halt failed'
 pass 'weekly halt resumed'
 
 cfg_a='{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"daily_dd_pct":5,"strategy_family":"donchian-breakout"}'
 body_a=$(printf '{"name":"A","created_by":"operator","config":%s}' "$cfg_a")
 resp=$(req POST /api/workspaces "$body_a")
-id_a=$(jq -er .id <<< "$resp")
+id_a=$(jq -er .id <<<"$resp")
 pass "workspace A created (id=$id_a)"
 
 [[ "$(status_of POST /api/workspaces "$body_a")" == "409" ]] || fail 'duplicate config must be rejected'
@@ -125,14 +127,14 @@ pass 'duplicate config rejected'
 cfg_b="${cfg_a//BTCUSDm/ETHUSDm}"
 body_b=$(printf '{"name":"B","created_by":"operator","config":%s}' "$cfg_b")
 resp=$(req POST /api/workspaces "$body_b")
-id_b=$(jq -er .id <<< "$resp")
+id_b=$(jq -er .id <<<"$resp")
 pass "workspace B created (id=$id_b)"
 
 [[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "200" ]] || fail 'activation failed'
 pass 'workspace A is the single live workspace'
 
 if psql_t "UPDATE workspace_configs SET target_wr = 60 WHERE workspace_id = $id_a" >/dev/null 2>&1; then
-  fail 'workspace config was updated in place'
+	fail 'workspace config was updated in place'
 fi
 pass 'workspace config is immutable in the database'
 
@@ -141,15 +143,15 @@ pass 'workspace config is immutable in the database'
 prop_cfg=$(printf '{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout","params":{"lookback":30}}')
 prop=$(printf '{"workspace_id":%s,"config":%s,"metrics":{"expectancy_r":0.22,"n":180}}' "$id_a" "$prop_cfg")
 resp=$(req POST /api/proposals "$prop")
-prop_id=$(jq -er .id <<< "$resp")
-[[ "$(jq -r .status <<< "$resp")" == "quarantined" ]] || fail "proposal not quarantined: $resp"
-[[ "$(jq -r .status <<< "$(req POST /api/proposals "$prop")")" == "exists" ]] || fail 'duplicate proposal accepted'
+prop_id=$(jq -er .id <<<"$resp")
+[[ "$(jq -r .status <<<"$resp")" == "quarantined" ]] || fail "proposal not quarantined: $resp"
+[[ "$(jq -r .status <<<"$(req POST /api/proposals "$prop")")" == "exists" ]] || fail 'duplicate proposal accepted'
 pass "proposal quarantined (id=$prop_id)"
 
 [[ "$(req GET /api/proposals | jq -r '.proposals | length')" == "1" ]] || fail 'proposal list is wrong'
 promoted=$(req POST "/api/proposals/$prop_id/promote")
-[[ "$(jq -r .status <<< "$promoted")" == "promoted" ]] || fail "promotion failed: $promoted"
-new_ws=$(jq -er .workspace_id <<< "$promoted")
+[[ "$(jq -r .status <<<"$promoted")" == "promoted" ]] || fail "promotion failed: $promoted"
+new_ws=$(jq -er .workspace_id <<<"$promoted")
 [[ "$(psql_t "SELECT status FROM workspaces WHERE id = $new_ws")" == "draft" ]] || fail 'promoted proposal did not create a draft'
 [[ "$(req GET /api/state | jq -r .live_workspace_id)" == "$id_a" ]] || fail 'promotion changed the live workspace'
 pass 'promotion creates a draft, live stays put'
@@ -176,8 +178,8 @@ psql_t "UPDATE accounts SET day_pnl = -($equity * 0.06) WHERE id = 1" >/dev/null
 sl=$(jq -n --argjson a "$ask" '$a * 0.99')
 dd_body=$(printf '{"workspace_id":%s,"idem_key":"e2e-dd","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25,"sl":%s}' "$id_a" "$sl")
 dd_resp=$(req POST /api/intents "$dd_body")
-[[ "$(jq -r .state <<< "$dd_resp")" == "rejected" ]] || fail "daily DD order was not rejected: $dd_resp"
-[[ "$(jq -r .reason <<< "$dd_resp")" == *"daily-dd"* ]] || fail "wrong daily DD reason: $dd_resp"
+[[ "$(jq -r .state <<<"$dd_resp")" == "rejected" ]] || fail "daily DD order was not rejected: $dd_resp"
+[[ "$(jq -r .reason <<<"$dd_resp")" == *"daily-dd"* ]] || fail "wrong daily DD reason: $dd_resp"
 psql_t "UPDATE accounts SET day_pnl = 0 WHERE id = 1" >/dev/null
 pass 'per-workspace daily DD rejects the order'
 
@@ -205,9 +207,9 @@ sl=$(jq -n "$price - 50")
 tp=$(jq -n "$price + 100")
 intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"BTCUSDm","side":"buy","volume":1.0,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_a" "$sl" "$tp")
 resp=$(req POST /api/intents "$intent")
-jq -e '.state == "filled"' <<< "$resp" >/dev/null || fail "intent was not filled: $resp"
-intent_id=$(jq -er .intent_id <<< "$resp")
-ticket=$(jq -er .ticket <<< "$resp")
+jq -e '.state == "filled"' <<<"$resp" >/dev/null || fail "intent was not filled: $resp"
+intent_id=$(jq -er .intent_id <<<"$resp")
+ticket=$(jq -er .ticket <<<"$resp")
 [[ "$ticket" != "DRY-"* ]] || fail 'fill must come from the broker, not a simulation'
 pass "order executed on MT5 (ticket=$ticket)"
 [[ "$(psql_t "SELECT sl FROM positions WHERE ticket = '$ticket'")" != "0.00000" ]] || fail 'stop loss was not stored'
@@ -217,10 +219,10 @@ awk -v v="$stored_volume" 'BEGIN{exit !(v < 1)}' || fail "server accepted the ca
 pass "server sized the order to $stored_volume lots"
 
 resp2=$(req POST /api/intents "$intent")
-[[ "$(jq -r .intent_id <<< "$resp2")" == "$intent_id" ]] || fail 'idempotent replay created a new intent'
+[[ "$(jq -r .intent_id <<<"$resp2")" == "$intent_id" ]] || fail 'idempotent replay created a new intent'
 pass 'replay returns the recorded intent'
 
-intent_conflict=$(jq -c '.sl = (.sl - 25)' <<< "$intent")
+intent_conflict=$(jq -c '.sl = (.sl - 25)' <<<"$intent")
 [[ "$(status_of POST /api/intents "$intent_conflict")" == "409" ]] || fail 'conflicting payload must be rejected'
 pass 'conflicting payload rejected'
 
@@ -230,14 +232,9 @@ pass 'position recorded'
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "409" ]] || fail 'activation with open positions must fail'
 pass 'activation blocked while positions are open'
 
-if [[ "$E2E_CORE_MODE" == "compose" ]] && "${DC[@]}" ps --status running --services 2>/dev/null | grep -qx hermes; then
-  closed=$("${DC[@]}" exec -T hermes python -c "import importlib.util as u; s=u.spec_from_file_location('q','/opt/data/plugins/mt5-tools/__init__.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.mt5_close({'ticket': '$ticket'}))" | tail -1)
-  pass 'position closed through the agent tool'
-else
-  closed=$(req POST "/api/positions/$ticket/close" "")
-fi
-jq -e '.pnl != null and .r_multiple != null' <<< "$closed" >/dev/null || fail "close did not record a trade: $closed"
-pass "position closed and trade recorded (pnl=$(jq -r .pnl <<< "$closed"), R=$(jq -r .r_multiple <<< "$closed"))"
+closed=$(req POST "/api/positions/$ticket/close" "")
+jq -e '.pnl != null and .r_multiple != null' <<<"$closed" >/dev/null || fail "close did not record a trade: $closed"
+pass "position closed and trade recorded (pnl=$(jq -r .pnl <<<"$closed"), R=$(jq -r .r_multiple <<<"$closed"))"
 [[ "$(psql_t "SELECT count(*) FROM positions WHERE workspace_id = $id_a")" == "0" ]] || fail 'closed position still open in the ledger'
 [[ "$(psql_t "SELECT count(*) FROM trades WHERE workspace_id = $id_a")" == "1" ]] || fail 'trade row missing'
 [[ "$(req GET /api/pnl | jq -r .trades)" == "1" ]] || fail 'pnl summary did not pick up the trade'
@@ -248,18 +245,18 @@ pass 'ledger, positions and pnl agree'
 pass 'closing the same position twice is rejected'
 
 recon=$(req GET /api/reconciliation)
-jq -e '.matched >= 1 and (.missing_at_broker | length) == 0' <<< "$recon" >/dev/null || fail "reconciliation mismatch: $recon"
+jq -e '.matched >= 1 and (.missing_at_broker | length) == 0' <<<"$recon" >/dev/null || fail "reconciliation mismatch: $recon"
 pass 'reconciliation matches the broker deal'
 
 gate=$(req GET /api/gate)
-jq -e '.pass == false and .progress == 1 and (.reasons | index("not enough trades"))' <<< "$gate" >/dev/null || fail "gate verdict wrong: $gate"
+jq -e '.pass == false and .progress == 1 and (.reasons | index("not enough trades"))' <<<"$gate" >/dev/null || fail "gate verdict wrong: $gate"
 pass 'gate refuses an unproven sample'
 
 reviewed=$(run_py 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
 [[ "$reviewed" == "1" ]] || fail "postmortem pass recorded $reviewed rows"
 pm=$(req GET /api/postmortems)
-jq -e '.postmortems | length == 1' <<< "$pm" >/dev/null || fail "postmortem missing: $pm"
-jq -e '.postmortems[0].category == "normal_variance"' <<< "$pm" >/dev/null || fail "unexpected category: $pm"
+jq -e '.postmortems | length == 1' <<<"$pm" >/dev/null || fail "postmortem missing: $pm"
+jq -e '.postmortems[0].category == "normal_variance"' <<<"$pm" >/dev/null || fail "unexpected category: $pm"
 reviewed=$(run_py 'import postmortem, core_client; print(postmortem.review(core_client))' | tail -1)
 [[ "$reviewed" == "0" ]] || fail 'postmortem pass is not idempotent'
 pass 'postmortem recorded once per trade'
@@ -273,7 +270,7 @@ psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_pri
          'sl/tp'
   FROM generate_series(1, 210) AS g" >/dev/null
 proven=$(req GET /api/gate)
-jq -e '.pass == true and .progress >= 210 and (.reasons | length) == 0' <<< "$proven" >/dev/null || fail "gate did not pass: $proven"
+jq -e '.pass == true and .progress >= 210 and (.reasons | length) == 0' <<<"$proven" >/dev/null || fail "gate did not pass: $proven"
 pass 'gate passes a proven sample of 210 trades'
 psql_t "DELETE FROM trades WHERE ticket LIKE 'sim-%'" >/dev/null
 
@@ -285,8 +282,8 @@ after=$(req GET '/api/proposals?status=quarantined' | jq '.proposals | length')
 [[ "$((after - before))" == "$generated" ]] || fail "generator reported $generated but added $((after - before))"
 pass "generator quarantined $generated candidate(s)"
 if [[ "$generated" != "0" ]]; then
-  req GET '/api/proposals?status=quarantined' | jq -e '.proposals | any(.config.params | length > 0)' >/dev/null || fail 'proposal is missing strategy params'
-  pass 'proposal carries strategy params'
+	req GET '/api/proposals?status=quarantined' | jq -e '.proposals | any(.config.params | length > 0)' >/dev/null || fail 'proposal is missing strategy params'
+	pass 'proposal carries strategy params'
 fi
 
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "200" ]] || fail 'activation after flatten failed'
@@ -299,24 +296,25 @@ sl_b=$(jq -n "$price_b - 20")
 tp_b=$(jq -n "$price_b + 40")
 intent_b=$(printf '{"workspace_id":%s,"idem_key":"e2e-exit","symbol":"ETHUSDm","side":"buy","volume":0.1,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_b" "$sl_b" "$tp_b")
 resp=$(req POST /api/intents "$intent_b")
-jq -e '.state == "filled"' <<< "$resp" >/dev/null || fail "second order was not filled: $resp"
-ticket_b=$(jq -er .ticket <<< "$resp")
+jq -e '.state == "filled"' <<<"$resp" >/dev/null || fail "second order was not filled: $resp"
+ticket_b=$(jq -er .ticket <<<"$resp")
 pass "second position opened (ticket=$ticket_b)"
 
 "${DC[@]}" exec -T bridge python - "$ticket_b" <<'PY'
 import sys
-from mt5linux import MetaTrader5
+import bridge
 ticket = int(sys.argv[1])
-client = MetaTrader5(host='mt5', port=8001)
-client.initialize()
-client.order_send({'action': 1, 'position': ticket, 'symbol': 'ETHUSDm', 'volume': 0.1, 'type': 1})
-client.shutdown()
+client = bridge.connect()
+try:
+    bridge.close_payload(client, {'ticket': ticket})
+finally:
+    bridge.close_rpyc(client)
 PY
 
 for _ in $(seq 1 12); do
-  count=$(psql_t "SELECT count(*) FROM trades WHERE ticket = '$ticket_b'")
-  [[ "$count" == "1" ]] && break
-  sleep 3
+	count=$(psql_t "SELECT count(*) FROM trades WHERE ticket = '$ticket_b'")
+	[[ "$count" == "1" ]] && break
+	sleep 3
 done
 [[ "$count" == "1" ]] || fail 'monitor did not record the broker-side exit'
 [[ "$(psql_t "SELECT exit_reason FROM trades WHERE ticket = '$ticket_b'")" == "sl/tp" ]] || fail 'exit reason is not sl/tp'
@@ -327,7 +325,7 @@ stale="${intent//\"e2e-1\"/\"e2e-2\"}"
 pass 'archived workspace cannot place orders'
 
 if psql_t "INSERT INTO workspaces (name, status, config_hash, created_by) VALUES ('evil', 'live', 'deadbeef', 'agent')" >/dev/null 2>&1; then
-  fail 'database allowed a second live workspace'
+	fail 'database allowed a second live workspace'
 fi
 pass 'database rejects a second live workspace'
 

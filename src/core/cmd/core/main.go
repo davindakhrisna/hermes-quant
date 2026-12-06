@@ -3,10 +3,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"hermes-quant/core/internal/account"
@@ -63,13 +66,16 @@ func main() {
 		log.Fatalf("core: %v", err)
 	}
 
+	runCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	var syncFn func(context.Context) error
 	if marketClient != nil {
-		go recorder.New(st.Pool, marketClient).Run(context.Background(), 60*time.Second)
+		go recorder.New(st.Pool, marketClient).Run(runCtx, 60*time.Second)
 		sync := account.New(st.Pool, marketClient, killDD)
 		syncFn = sync.SyncOnce
-		go sync.Run(context.Background(), 30*time.Second)
-		go monitor.New(st.Pool, gw, marketClient).Run(context.Background(), 20*time.Second)
+		go sync.Run(runCtx, 30*time.Second)
+		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 20*time.Second)
 	}
 
 	srv := &http.Server{
@@ -79,8 +85,18 @@ func main() {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	go func() {
+		<-runCtx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			log.Printf("core: graceful shutdown error: %v", err)
+		}
+	}()
 	log.Printf("core listening on :%s", port)
-	log.Fatal(srv.ListenAndServe())
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
 
 func envOr(key, fallback string) string {

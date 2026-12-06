@@ -5,6 +5,7 @@ package account
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -72,49 +73,72 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if acc.Equity <= 0 {
+		return fmt.Errorf("account: ignoring non-positive equity %.4f from broker", acc.Equity)
+	}
 	now := time.Now().UTC()
 
 	var halted bool
-	var dayStart, weekStart, peak, dayPnL float64
+	var dayStart, weekStart, peak float64
 	var dayAt, weekAt *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at, day_pnl, week_start_equity, week_start_at, peak_equity
+	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity
 		FROM accounts WHERE id = 1`).
-		Scan(&halted, &dayStart, &dayAt, &dayPnL, &weekStart, &weekAt, &peak); err != nil {
+		Scan(&halted, &dayStart, &dayAt, &weekStart, &weekAt, &peak); err != nil {
 		return err
 	}
 
 	var sessionStart string
-	_ = s.pool.QueryRow(ctx, `
+	if err := s.pool.QueryRow(ctx, `
 		SELECT wc.session_start_utc
 		FROM workspaces w JOIN workspace_configs wc ON wc.workspace_id = w.id
-		WHERE w.status = 'live' LIMIT 1`).Scan(&sessionStart)
+		WHERE w.status = 'live' LIMIT 1`).Scan(&sessionStart); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 
 	dayBoundary := TradingDayStart(sessionStart, now)
-	if dayAt == nil || dayAt.UTC().Before(dayBoundary) {
+	dayRolled := dayAt == nil || dayAt.UTC().Before(dayBoundary)
+	if dayRolled {
 		dayStart = acc.Equity
-		dayAt = &now
-		dayPnL = 0
+		dayAt = &dayBoundary
+		if halted && ResumeNow(ctx, s.pool, "account-daily") == nil {
+			_ = s.pool.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1").Scan(&halted)
+		}
 	}
 	if weekAt == nil || now.Sub(*weekAt) >= 7*24*time.Hour {
 		weekStart = acc.Equity
-		weekAt = &now
+		weekAt = &dayBoundary
 		// Resume policy A: a weekly halt clears itself when a new week starts.
 		if halted && ResumeNow(ctx, s.pool, "account-weekly") == nil {
-			halted = false
+			_ = s.pool.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1").Scan(&halted)
 		}
 	}
 	if peak < acc.Equity {
 		peak = acc.Equity
 	}
-	if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2, day_start_equity = $3,
-		day_start_at = $4, day_pnl = $5, week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
-		acc.Equity, acc.Balance, dayStart, dayAt, dayPnL, weekStart, weekAt, peak); err != nil {
-		return err
+	if dayRolled {
+		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
+			currency = COALESCE(NULLIF($3, ''), currency),
+			day_start_equity = $4, day_start_at = $5, day_pnl = 0,
+			week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
+			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
+			return err
+		}
+	} else {
+		// Do not clobber day_pnl updated concurrently by RecordCloseWithCosts.
+		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
+			currency = COALESCE(NULLIF($3, ''), currency),
+			day_start_equity = $4, day_start_at = $5,
+			week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
+			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
+			return err
+		}
 	}
 
-	var weeklyDD, killDD float64
-	_ = s.pool.QueryRow(ctx, `SELECT weekly_dd_pct, kill_dd_pct FROM account_guardrails WHERE account_id = 1`).
-		Scan(&weeklyDD, &killDD)
+	var dailyDD, weeklyDD, killDD float64
+	if err := s.pool.QueryRow(ctx, `SELECT daily_dd_pct, weekly_dd_pct, kill_dd_pct FROM account_guardrails WHERE account_id = 1`).
+		Scan(&dailyDD, &weeklyDD, &killDD); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 	if killDD <= 0 {
 		killDD = s.killDD
 	}
@@ -122,6 +146,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	result := breakers.EvaluateWithLimits(breakers.State{
 		Equity: acc.Equity, DayStart: dayStart, WeekStart: weekStart, Peak: peak,
 	}, breakers.Limits{
+		DailyPct:  dailyDD,
 		WeeklyPct: weeklyDD,
 		ReviewPct: breakers.ReviewPct,
 		KillPct:   killDD,
@@ -157,44 +182,64 @@ func HaltNow(ctx context.Context, pool *pgxpool.Pool, reason, source string) err
 // ErrNotOwner means a subsystem tried to clear a halt it did not create.
 var ErrNotOwner = errors.New("account: halt was not created by this source")
 
-// ResumeNow clears the halt. An empty source clears everything (a human
-// action); a named source may only clear its own latest halt, so the news
-// service can never release a manual kill switch.
+// ResumeNow clears halts atomically. An empty source clears every active halt
+// (human action); a named source clears only its own active halt(s) and keeps
+// accounts.halted=true whenever any other source's halt remains uncleared.
 func ResumeNow(ctx context.Context, pool *pgxpool.Pool, source string) error {
-	if source != "" {
-		var latest string
-		err := pool.QueryRow(ctx, "SELECT source FROM halts WHERE cleared_at IS NULL ORDER BY id DESC LIMIT 1").Scan(&latest)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize halt/resume transitions on the singleton account row.
+	var currentlyHalted bool
+	if err := tx.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1 FOR UPDATE").Scan(&currentlyHalted); err != nil {
+		return err
+	}
+
+	if source == "" {
+		if _, err := tx.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL"); err != nil {
 			return err
 		}
-		if latest != source {
-			return ErrNotOwner
+		if _, err := tx.Exec(ctx, "UPDATE accounts SET halted = false WHERE id = 1"); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+
+	tag, err := tx.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL AND source = $1", source)
+	if err != nil {
+		return err
+	}
+	var remaining int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM halts WHERE cleared_at IS NULL").Scan(&remaining); err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 && remaining > 0 {
+		return ErrNotOwner
+	}
+	if remaining == 0 {
+		if _, err := tx.Exec(ctx, "UPDATE accounts SET halted = false WHERE id = 1"); err != nil {
+			return err
 		}
 	}
-	if _, err := pool.Exec(ctx, "UPDATE accounts SET halted = false WHERE id = 1"); err != nil {
-		return err
-	}
-	if source == "" {
-		_, err := pool.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL")
-		return err
-	}
-	_, err := pool.Exec(ctx, "UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL AND source = $1", source)
-	return err
+	return tx.Commit(ctx)
 }
 
-// CloseAll flattens every open position the broker reports.
+// CloseAll flattens every open position the broker reports and returns any
+// close error instead of silently claiming success.
 func CloseAll(ctx context.Context, client *market.Client) error {
 	positions, err := client.Positions(ctx)
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, position := range positions {
 		if _, err := client.Close(ctx, position.Ticket); err != nil {
 			log.Printf("account: close %d failed: %v", position.Ticket, err)
+			errs = append(errs, fmt.Errorf("ticket %d: %w", position.Ticket, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

@@ -65,6 +65,10 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		}
 		tracked = append(tracked, ticket)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
 	rows.Close()
 
 	missing := make([]string, 0)
@@ -77,31 +81,64 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		return nil
 	}
 
-	deals, err := m.market.Deals(ctx, 7)
+	deals, err := m.market.Deals(ctx, 30)
 	if err != nil {
 		return err
 	}
-	exitByPosition := make(map[string]market.Deal)
+	type aggregatedExit struct {
+		hasExit    bool
+		weightedPx float64
+		exitVol    float64
+		lastPx     float64
+		profit     float64
+		commission float64
+		swap       float64
+	}
+	byPos := make(map[string]*aggregatedExit)
 	for _, deal := range deals {
-		// entry 1 = deal closing an existing position
-		if deal.Entry == 1 && deal.Position != 0 {
-			exitByPosition[strconv.FormatInt(deal.Position, 10)] = deal
+		if deal.Position == 0 {
+			continue
+		}
+		key := strconv.FormatInt(deal.Position, 10)
+		agg, ok := byPos[key]
+		if !ok {
+			agg = &aggregatedExit{}
+			byPos[key] = agg
+		}
+		// Include entry commissions/swaps (entry == 0) AND exit deals (1=OUT, 2=INOUT, 3=OUT_BY).
+		agg.commission += deal.Commission
+		agg.swap += deal.Swap
+		if deal.Entry == 1 || deal.Entry == 2 || deal.Entry == 3 {
+			agg.hasExit = true
+			agg.profit += deal.Profit
+			agg.weightedPx += deal.Price * deal.Volume
+			agg.exitVol += deal.Volume
+			agg.lastPx = deal.Price
 		}
 	}
+	var firstErr error
 	for _, ticket := range missing {
-		deal, ok := exitByPosition[ticket]
-		if !ok {
+		agg, ok := byPos[ticket]
+		if !ok || !agg.hasExit {
 			log.Printf("monitor: position %s gone at broker without a closing deal", ticket)
 			continue
 		}
-		if _, err := m.gw.RecordCloseWithCosts(
-			ctx, ticket, deal.Price, "sl/tp",
-			deal.Profit, deal.Commission, deal.Swap, true,
-		); err != nil {
-			return err
+		exitPrice := agg.lastPx
+		if agg.exitVol > 0 {
+			exitPrice = agg.weightedPx / agg.exitVol
 		}
-		log.Printf("monitor: recorded exit for %s at %v (net profit=%.2f comm=%.2f swap=%.2f)",
-			ticket, deal.Price, deal.Profit, deal.Commission, deal.Swap)
+		if _, err := m.gw.RecordCloseWithCosts(
+			ctx, ticket, exitPrice, "sl/tp",
+			agg.profit, agg.commission, agg.swap, true,
+		); err != nil {
+			log.Printf("monitor: failed to record exit for %s: %v", ticket, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		log.Printf("monitor: recorded exit for %s at %v (profit=%.2f comm=%.2f swap=%.2f)",
+			ticket, exitPrice, agg.profit, agg.commission, agg.swap)
 	}
-	return nil
+	return firstErr
 }

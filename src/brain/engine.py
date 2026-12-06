@@ -152,12 +152,79 @@ def _signal_series(bars: Sequence[Bar], strategy) -> list[int]:
     return out
 
 
+def _in_utc_session(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
+    if not start_hhmm or not end_hhmm:
+        return True
+    try:
+        sh, sm = (int(x) for x in start_hhmm.split(":"))
+        eh, em = (int(x) for x in end_hhmm.split(":"))
+    except ValueError:
+        return True
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return False
+    minute_of_day = (int(ts) % 86400) // 60
+    if end_m > start_m:
+        return start_m <= minute_of_day < end_m
+    return minute_of_day >= start_m or minute_of_day < end_m
+
+
+def _close_position(
+    filled: dict,
+    exit_price: float,
+    exit_ts: int,
+    costs: Costs,
+    equity: float,
+    risk_pct: float,
+    result: Result,
+) -> float:
+    # Entry already paid half-spread; exit pays the other half (exact 1.0x total).
+    exit_spread = costs.spread / 2.0
+    gross_move = (exit_price - filled["entry"]) * filled["side"]
+    net_move = gross_move - exit_spread
+    # R is always normalized to INITIAL risk, not tightened BE/trailing stop!
+    risk_price = abs(filled["entry"] - filled["initial_stop"])
+    if risk_price > 0:
+        if costs.tick_size > 0 and costs.tick_value > 0:
+            risk_per_lot = (risk_price / costs.tick_size) * costs.tick_value
+            comm_swap_r = (
+                (2.0 * costs.commission + abs(costs.swap)) / risk_per_lot
+                if risk_per_lot > 0
+                else 0.0
+            )
+        else:
+            comm_swap_r = (2.0 * costs.commission + abs(costs.swap)) / risk_price
+        r = (net_move / risk_price) - comm_swap_r
+    else:
+        r = 0.0
+    risk_dollars = equity * (risk_pct / 100.0)
+    new_equity = max(0.0, equity + r * risk_dollars)
+    result.trades.append(
+        Trade(
+            entry_ts=filled["ts"],
+            exit_ts=exit_ts,
+            side=filled["side"],
+            entry=filled["entry"],
+            exit=exit_price,
+            stop=filled["stop"],
+            target=filled["target"],
+            r_multiple=r,
+            costs=costs.spread + 2.0 * costs.commission + abs(costs.swap),
+        )
+    )
+    result.equity.append(new_equity)
+    return new_equity
+
+
 def run(
     bars: Sequence[Bar],
     strategy,
     costs: Costs,
     initial_equity: float = 10_000.0,
     risk_pct: float = 0.5,
+    session_start_utc: str = "",
+    session_end_utc: str = "",
 ) -> Result:
     if len(bars) < 3:
         raise ValueError("engine: need at least 3 bars")
@@ -183,7 +250,7 @@ def run(
         if position is not None:
             filled = position
             # Causal post-entry stop management evaluated on closed bar i before bar i+1 opens
-            if (be_trigger_r > 0 or trail_atr > 0) and i > filled["entry_idx"]:
+            if (be_trigger_r > 0 or trail_atr > 0) and i >= filled["entry_idx"]:
                 curr_atr = atr_last(bars[: i + 1], atr_period) if trail_atr > 0 else 0.0
                 new_sl = compute_managed_sl(
                     side=filled["side"],
@@ -198,71 +265,47 @@ def run(
                 if new_sl is not None:
                     filled["stop"] = new_sl
 
-            hit_stop = (
-                (nxt.low <= filled["stop"])
-                if filled["side"] == 1
-                else (nxt.high >= filled["stop"])
-            )
-            hit_target = (
-                (nxt.high >= filled["target"])
-                if filled["side"] == 1
-                else (nxt.low <= filled["target"])
-            )
             held_bars = (i + 1) - filled["entry_idx"]
             hit_max_hold = max_hold_bars > 0 and held_bars >= max_hold_bars
+            hit_reverse = exit_on_reverse and want == -filled["side"]
 
+            # Deterministic bar-open exits execute at nxt.open BEFORE intrabar extremes.
             exit_price = None
-            if hit_stop:
-                exit_price = filled["stop"]
-            elif hit_target:
-                exit_price = filled["target"]
-            elif hit_max_hold or (exit_on_reverse and want == -filled["side"]):
+            if hit_max_hold or hit_reverse:
                 exit_price = nxt.open
-            if exit_price is not None:
-                # Entry already paid half-spread; exit pays the other half (exact 1.0x total).
-                exit_spread = costs.spread / 2.0
-                gross_move = (exit_price - filled["entry"]) * filled["side"]
-                net_move = gross_move - exit_spread
-                # R is always normalized to INITIAL risk, not tightened BE/trailing stop!
-                risk_price = abs(filled["entry"] - filled["initial_stop"])
-                if risk_price > 0:
-                    if costs.tick_size > 0 and costs.tick_value > 0:
-                        risk_per_lot = (risk_price / costs.tick_size) * costs.tick_value
-                        comm_swap_r = (
-                            (2.0 * costs.commission + abs(costs.swap)) / risk_per_lot
-                            if risk_per_lot > 0
-                            else 0.0
-                        )
-                    else:
-                        comm_swap_r = (costs.commission + abs(costs.swap)) / risk_price
-                    r = (net_move / risk_price) - comm_swap_r
-                else:
-                    r = 0.0
-                risk_dollars = equity * (risk_pct / 100.0)
-                equity = max(0.0, equity + r * risk_dollars)
-                result.trades.append(
-                    Trade(
-                        entry_ts=filled["ts"],
-                        exit_ts=nxt.ts,
-                        side=filled["side"],
-                        entry=filled["entry"],
-                        exit=exit_price,
-                        stop=filled["stop"],
-                        target=filled["target"],
-                        r_multiple=r,
-                        costs=costs.spread + costs.commission + abs(costs.swap),
-                    )
+            else:
+                hit_stop = (
+                    (nxt.low <= filled["stop"])
+                    if filled["side"] == 1
+                    else (nxt.high >= filled["stop"])
                 )
-                result.equity.append(equity)
+                hit_target = (
+                    (nxt.high >= filled["target"])
+                    if filled["side"] == 1
+                    else (nxt.low <= filled["target"])
+                )
+                if hit_stop:
+                    exit_price = filled["stop"]
+                elif hit_target:
+                    exit_price = filled["target"]
+
+            if exit_price is not None:
+                equity = _close_position(
+                    filled, exit_price, nxt.ts, costs, equity, risk_pct, result
+                )
                 position = None
                 continue
 
-        if position is None and want in (1, -1):
+        if (
+            position is None
+            and want in (1, -1)
+            and _in_utc_session(nxt.ts, session_start_utc, session_end_utc)
+        ):
             stop_distance = strategy.stop_distance(bars[: i + 1])
             if stop_distance > 0:
                 entry = nxt.open + costs.spread / 2.0 * want
                 init_stop = entry - stop_distance * want
-                position = {
+                filled = {
                     "side": want,
                     "ts": nxt.ts,
                     "entry_idx": i + 1,
@@ -271,4 +314,31 @@ def run(
                     "stop": init_stop,
                     "target": entry + strategy.reward_ratio * stop_distance * want,
                 }
+                # Entry bar itself can hit SL or TP intrabar (conservative: SL first).
+                hit_stop = (
+                    (nxt.low <= filled["stop"])
+                    if want == 1
+                    else (nxt.high >= filled["stop"])
+                )
+                hit_target = (
+                    (nxt.high >= filled["target"])
+                    if want == 1
+                    else (nxt.low <= filled["target"])
+                )
+                if hit_stop:
+                    equity = _close_position(
+                        filled, filled["stop"], nxt.ts, costs, equity, risk_pct, result
+                    )
+                elif hit_target:
+                    equity = _close_position(
+                        filled,
+                        filled["target"],
+                        nxt.ts,
+                        costs,
+                        equity,
+                        risk_pct,
+                        result,
+                    )
+                else:
+                    position = filled
     return result

@@ -28,8 +28,11 @@ func (h *HTTP) Place(ctx context.Context, order Order) (Fill, error) {
 	if err != nil {
 		return Fill{}, err
 	}
-	if res.Retcode != 0 && res.Retcode != 10009 {
+	if res.Retcode != 10009 && res.Retcode != 10010 {
 		return Fill{}, fmt.Errorf("broker: order rejected, retcode %d", res.Retcode)
+	}
+	if res.Ticket <= 0 || res.Price <= 0 {
+		return Fill{}, fmt.Errorf("broker: invalid fill ticket=%d price=%v", res.Ticket, res.Price)
 	}
 	return Fill{Ticket: strconv.FormatInt(res.Ticket, 10), Price: res.Price}, nil
 }

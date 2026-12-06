@@ -17,7 +17,9 @@ from mt5linux import MetaTrader5
 
 MT5_HOST = os.environ.get("MT5_HOST", "mt5")
 MT5_PORT = int(os.environ.get("MT5_PORT", "8001"))
+BROKER_TZ_OFFSET_SECONDS = int(os.environ.get("BROKER_TZ_OFFSET_SECONDS", "0"))
 _RPYC_LOCK = threading.Lock()
+FILLED_RETCODES = (10009, 10010)
 
 TIMEFRAMES = {
     "M1": 1,
@@ -40,8 +42,12 @@ TRADE_ACTION_SLTP = 6
 
 def connect() -> MetaTrader5:
     client = MetaTrader5(host=MT5_HOST, port=MT5_PORT)
-    if not client.initialize():
-        raise RuntimeError(f"initialize failed: {client.last_error()}")
+    try:
+        if not client.initialize():
+            raise RuntimeError(f"initialize failed: {client.last_error()}")
+    except BaseException:
+        close_rpyc(client)
+        raise
     return client
 
 
@@ -68,8 +74,28 @@ def close_rpyc(client: MetaTrader5) -> None:
     if conn is not None and hasattr(conn, "close"):
         try:
             conn.close()
-        except OSError:
+        except (OSError, EOFError, RuntimeError):
             pass
+
+
+def round_price(client: MetaTrader5, symbol: str, value: float) -> float:
+    """Snap a price to the symbol's tick_size and digits (0.0 stays 0.0)."""
+    if value <= 0:
+        return 0.0
+    info = client.symbol_info(symbol)
+    if info is None:
+        return value
+    tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+    digits = int(getattr(info, "digits", 5) or 0)
+    snapped = round(value / tick_size) * tick_size if tick_size > 0 else value
+    return round(snapped, digits)
+
+
+def _to_utc_epoch(raw_ts: int) -> int:
+    ts = int(raw_ts)
+    if ts <= 0:
+        return 0
+    return ts - BROKER_TZ_OFFSET_SECONDS
 
 
 def resolve_filling_mode(client: MetaTrader5, symbol: str) -> int:
@@ -100,7 +126,7 @@ def bars_payload(
         raise RuntimeError(f"copy_rates_from_pos failed: {client.last_error()}")
     return [
         {
-            "ts": int(r["time"]),
+            "ts": _to_utc_epoch(int(r["time"])),
             "open": float(r["open"]),
             "high": float(r["high"]),
             "low": float(r["low"]),
@@ -112,7 +138,9 @@ def bars_payload(
 
 
 def positions_payload(client: MetaTrader5) -> list:
-    rows = client.positions_get() or []
+    rows = client.positions_get()
+    if rows is None:
+        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
     return [
         {
             "ticket": int(p.ticket),
@@ -141,7 +169,7 @@ def tick_payload(client: MetaTrader5, name: str) -> dict:
         "symbol": name,
         "bid": float(tick.bid),
         "ask": float(tick.ask),
-        "time": int(tick.time),
+        "time": _to_utc_epoch(int(tick.time)),
     }
 
 
@@ -181,7 +209,9 @@ def deals_payload(client: MetaTrader5, days: int) -> list:
         f"__import__('datetime').datetime.fromisoformat({end.isoformat()!r}))"
     )
     connection = client._MetaTrader5__conn
-    rows = connection.eval(code) or []
+    rows = connection.eval(code)
+    if rows is None:
+        raise RuntimeError(f"history_deals_get returned None: {client.last_error()}")
     return [
         {
             "ticket": int(d.ticket),
@@ -195,7 +225,7 @@ def deals_payload(client: MetaTrader5, days: int) -> list:
             "commission": float(d.commission),
             "swap": float(d.swap),
             "position": int(d.position_id),
-            "time": int(d.time),
+            "time": _to_utc_epoch(int(d.time)),
             "magic": int(d.magic),
             "comment": d.comment,
         }
@@ -222,16 +252,16 @@ def order_payload(client: MetaTrader5, body: dict) -> dict:
         "symbol": symbol,
         "volume": float(body["volume"]),
         "type": side,
-        "price": price,
+        "price": round_price(client, symbol, price),
         "deviation": int(body.get("deviation", 20)),
         "type_filling": resolve_filling_mode(client, symbol),
         "magic": int(body.get("magic", 0)),
         "comment": body.get("comment", "hermes-quant"),
     }
     if body.get("sl"):
-        request["sl"] = float(body["sl"])
+        request["sl"] = round_price(client, symbol, float(body["sl"]))
     if body.get("tp"):
-        request["tp"] = float(body["tp"])
+        request["tp"] = round_price(client, symbol, float(body["tp"]))
     result = client.order_send(request)
     if result is None:
         raise RuntimeError(f"order_send returned None: {client.last_error()}")
@@ -245,7 +275,10 @@ def order_payload(client: MetaTrader5, body: dict) -> dict:
 
 def close_payload(client: MetaTrader5, body: dict) -> dict:
     ticket = int(body["ticket"])
-    rows = [p for p in (client.positions_get() or []) if int(p.ticket) == ticket]
+    all_positions = client.positions_get()
+    if all_positions is None:
+        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+    rows = [p for p in all_positions if int(p.ticket) == ticket]
     if not rows:
         raise ValueError(f"position {ticket} not found")
     position = rows[0]
@@ -256,13 +289,15 @@ def close_payload(client: MetaTrader5, body: dict) -> dict:
         raise ValueError(f"no tick for {position.symbol!r}")
     close_side = 1 if int(position.type) == 0 else 0
     price = float(tick.bid) if close_side == 1 else float(tick.ask)
+    if price <= 0:
+        raise ValueError(f"invalid tick price for {position.symbol!r}: {price}")
     request = {
         "action": TRADE_ACTION_DEAL,
         "position": ticket,
         "symbol": position.symbol,
         "volume": float(position.volume),
         "type": close_side,
-        "price": price,
+        "price": round_price(client, position.symbol, price),
         "deviation": int(body.get("deviation", 20)),
         "type_filling": resolve_filling_mode(client, position.symbol),
         "magic": int(position.magic),
@@ -270,24 +305,35 @@ def close_payload(client: MetaTrader5, body: dict) -> dict:
     result = client.order_send(request)
     if result is None:
         raise RuntimeError(f"close failed: {client.last_error()}")
-    return {"retcode": int(result.retcode), "price": float(result.price)}
+    retcode = int(result.retcode)
+    if retcode not in FILLED_RETCODES:
+        raise RuntimeError(
+            f"close rejected: retcode={retcode} comment={getattr(result, 'comment', '')}"
+        )
+    fill_price = float(result.price)
+    if fill_price <= 0:
+        fill_price = request["price"]
+    return {"retcode": retcode, "price": fill_price}
 
 
 def modify_payload(client: MetaTrader5, body: dict) -> dict:
     ticket = int(body["ticket"])
-    rows = [p for p in (client.positions_get() or []) if int(p.ticket) == ticket]
+    all_positions = client.positions_get()
+    if all_positions is None:
+        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+    rows = [p for p in all_positions if int(p.ticket) == ticket]
     if not rows:
         raise ValueError(f"position {ticket} not found")
     position = rows[0]
     if "sl" not in body and "tp" not in body:
         raise ValueError("sl or tp required")
     sl = (
-        float(body["sl"])
+        round_price(client, position.symbol, float(body["sl"]))
         if body.get("sl") is not None
         else float(getattr(position, "sl", 0.0) or 0.0)
     )
     tp = (
-        float(body["tp"])
+        round_price(client, position.symbol, float(body["tp"]))
         if body.get("tp") is not None
         else float(getattr(position, "tp", 0.0) or 0.0)
     )
@@ -367,14 +413,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, {"deals": deals_payload(client, days)})
                 else:
                     self._json(404, {"error": "not found"})
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                RuntimeError,
-                OSError,
-                EOFError,
-            ) as exc:
+            except (ValueError, KeyError, TypeError) as exc:
+                self._json(400, {"error": str(exc)})
+            except (RuntimeError, OSError, EOFError) as exc:
                 self._json(503, {"error": str(exc)})
             finally:
                 if client is not None:
@@ -398,12 +439,11 @@ class Handler(BaseHTTPRequestHandler):
                 ValueError,
                 KeyError,
                 TypeError,
-                RuntimeError,
-                OSError,
-                EOFError,
                 json.JSONDecodeError,
             ) as exc:
                 self._json(400, {"error": str(exc)})
+            except (RuntimeError, OSError, EOFError) as exc:
+                self._json(503, {"error": str(exc)})
             finally:
                 if client is not None:
                     close_rpyc(client)

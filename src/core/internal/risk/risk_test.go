@@ -107,3 +107,12 @@ func TestDeniesConsecutiveLosses(t *testing.T) {
 		t.Fatal("expected denial at 3/3 consecutive losses")
 	}
 }
+
+func TestDeniesNonPositiveEquity(t *testing.T) {
+	s := baseState()
+	s.Equity = 0
+	s.DayPnL = -500
+	if d := Check(s, Order{RiskPct: 0.1}); d.Allow {
+		t.Fatal("expected fail-closed denial when equity <= 0")
+	}
+}

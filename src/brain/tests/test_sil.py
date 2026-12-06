@@ -1,7 +1,16 @@
 import unittest
 
-from sil import (EXECUTION, LOGIC, NEWS, NORMAL, REGIME, REWRITE_CATEGORIES,
-                 Outcome, classify, proposal, rewrite_allowed)
+from sil import (
+    LOGIC,
+    NEWS,
+    NORMAL,
+    REGIME,
+    REWRITE_CATEGORIES,
+    Outcome,
+    classify,
+    proposal,
+    rewrite_allowed,
+)
 
 
 class SilTests(unittest.TestCase):
@@ -19,7 +28,9 @@ class SilTests(unittest.TestCase):
         self.assertFalse(rewrite_allowed(category))
 
     def test_slippage_is_an_execution_problem(self) -> None:
-        self.assertEqual(classify(Outcome(pnl_r=-1, slippage_r=0.2)), "liquidity_slippage")
+        self.assertEqual(
+            classify(Outcome(pnl_r=-1, slippage_r=0.2)), "liquidity_slippage"
+        )
 
     def test_plain_loss_is_variance(self) -> None:
         self.assertEqual(classify(Outcome(pnl_r=-0.4)), NORMAL)

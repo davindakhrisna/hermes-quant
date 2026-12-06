@@ -224,6 +224,12 @@ class HybridKnowledgeStore:
     ) -> dict:
         if not reason.strip():
             raise ValueError("knowledge: retraction reason is required")
+        if lesson_card is not None:
+            if lesson_card.card_type != "falsification_lesson":
+                raise ValueError(
+                    "knowledge: lesson_card must have card_type='falsification_lesson'"
+                )
+            validate_card(lesson_card)
         self.core.retract_knowledge_card(card_id, reason)
         qdrant_error = ""
         if self.qdrant.enabled:
@@ -233,10 +239,6 @@ class HybridKnowledgeStore:
                 qdrant_error = str(exc)
         lesson_id = ""
         if lesson_card is not None:
-            if lesson_card.card_type != "falsification_lesson":
-                raise ValueError(
-                    "knowledge: lesson_card must have card_type='falsification_lesson'"
-                )
             self.ingest(lesson_card)
             lesson_id = lesson_card.card_id
         return {
@@ -281,12 +283,32 @@ class HybridKnowledgeStore:
             except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
                 qdrant_error = str(exc)
 
-        # Fetch active cards from Postgres SSOT for authoritative metadata & fail-closed filter
+        # Fetch active cards from Postgres SSOT for authoritative metadata & fail-closed filter.
+        # Pass single card_type / ticker & RFC3339 published_after down to SQL so
+        # older high-value cards are never pushed out by high-frequency daily cards.
+        pub_rfc3339 = (
+            pub_cutoff.isoformat().replace("+00:00", "Z") if pub_cutoff else ""
+        )
+        single_type = card_types[0] if card_types and len(card_types) == 1 else ""
+        single_ticker = norm_tickers[0] if len(norm_tickers) == 1 else ""
         ssot_cards = self.core.knowledge_cards(
             status="active",
-            published_after=published_after or "",
+            card_type=single_type,
+            ticker=single_ticker,
+            published_after=pub_rfc3339,
             limit=200,
         )
+        # Hydrate any Qdrant-matched cards that fell outside the top-200 SQL slice.
+        by_id = {str(c.get("card_id") or ""): c for c in ssot_cards}
+        for qid in qdrant_scores:
+            if qid and qid not in by_id and hasattr(self.core, "knowledge_card"):
+                try:
+                    fetched = self.core.knowledge_card(qid)
+                    if fetched and fetched.get("status") == "active":
+                        ssot_cards.append(fetched)
+                        by_id[qid] = fetched
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    continue
 
         ranked: list[tuple[float, dict]] = []
         for card in ssot_cards:

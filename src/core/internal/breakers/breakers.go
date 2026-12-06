@@ -31,6 +31,7 @@ func pctLoss(start, equity float64) float64 {
 }
 
 type Limits struct {
+	DailyPct  float64
 	WeeklyPct float64
 	ReviewPct float64
 	KillPct   float64
@@ -70,6 +71,10 @@ func EvaluateWithLimits(state State, limits Limits) Result {
 		result.Halt = true
 		result.Source = "account-weekly"
 		result.Reason = "weekly drawdown halt"
+	case limits.DailyPct > 0 && result.DayPct >= limits.DailyPct:
+		result.Halt = true
+		result.Source = "account-daily"
+		result.Reason = "daily drawdown halt"
 	case result.PeakPct >= review:
 		result.Review = true
 	}

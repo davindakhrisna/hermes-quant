@@ -2,11 +2,14 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -22,14 +25,21 @@ import (
 )
 
 type Server struct {
-	gw     *gateway.Gateway
-	pool   *pgxpool.Pool
-	market *market.Client
-	syncFn func(context.Context) error
+	gw         *gateway.Gateway
+	pool       *pgxpool.Pool
+	market     *market.Client
+	syncFn     func(context.Context) error
+	adminToken string
 }
 
 func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, syncFn func(context.Context) error) http.Handler {
-	s := &Server{gw: gw, pool: pool, market: marketClient, syncFn: syncFn}
+	s := &Server{
+		gw:         gw,
+		pool:       pool,
+		market:     marketClient,
+		syncFn:     syncFn,
+		adminToken: os.Getenv("CORE_ADMIN_TOKEN"),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
@@ -41,7 +51,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/postmortems", s.postmortems)
 	mux.HandleFunc("POST /api/postmortems", s.recordPostmortem)
 	mux.HandleFunc("GET /api/settings", s.settings)
-	mux.HandleFunc("POST /api/settings/live", s.setLive)
+	mux.HandleFunc("POST /api/settings/live", s.adminOnly(s.setLive))
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/symbol", s.symbol)
 	mux.HandleFunc("GET /api/price", s.price)
@@ -51,21 +61,21 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/metrics", s.metrics)
 	mux.HandleFunc("GET /api/workspaces", s.listWorkspaces)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
-	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.activate)
-	mux.HandleFunc("DELETE /api/workspaces/{id}", s.deleteWorkspace)
+	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.adminOnly(s.activate))
+	mux.HandleFunc("DELETE /api/workspaces/{id}", s.adminOnly(s.deleteWorkspace))
 	mux.HandleFunc("GET /api/rsi/cycles", s.rsiCycles)
 	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
 	mux.HandleFunc("POST /api/intents", s.intent)
 	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
 	mux.HandleFunc("POST /api/positions/{ticket}/modify", s.modifyPosition)
-	mux.HandleFunc("POST /api/positions/close-all", s.closeAllPositions)
+	mux.HandleFunc("POST /api/positions/close-all", s.adminOnly(s.closeAllPositions))
 	mux.HandleFunc("POST /api/halt", s.halt)
 	mux.HandleFunc("POST /api/resume", s.resume)
 	mux.HandleFunc("POST /api/accounts/sync", s.syncNow)
 	mux.HandleFunc("GET /api/proposals", s.proposals)
 	mux.HandleFunc("POST /api/proposals", s.createProposal)
-	mux.HandleFunc("POST /api/proposals/{id}/promote", s.promoteProposal)
-	mux.HandleFunc("POST /api/proposals/{id}/reject", s.rejectProposal)
+	mux.HandleFunc("POST /api/proposals/{id}/promote", s.adminOnly(s.promoteProposal))
+	mux.HandleFunc("POST /api/proposals/{id}/reject", s.adminOnly(s.rejectProposal))
 	mux.HandleFunc("GET /api/macro/bias", s.getMacroBias)
 	mux.HandleFunc("POST /api/macro/bias", s.recordMacroBias)
 	mux.HandleFunc("GET /api/knowledge/cards", s.listKnowledgeCards)
@@ -78,6 +88,24 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) checkAdmin(r *http.Request) bool {
+	if s.adminToken == "" {
+		return true
+	}
+	got := r.Header.Get("X-Admin-Token")
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) == 1
+}
+
+func (s *Server) adminOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAdmin(r) {
+			writeErr(w, http.StatusForbidden, errors.New("api: admin token required for human-only action"))
+			return
+		}
+		next(w, r)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -283,7 +311,16 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 		Source string `json:"source"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("api: invalid resume payload: %w", err))
+			return
+		}
+	}
+	if body.Source == "" || body.Source == "human" {
+		if !s.checkAdmin(r) {
+			writeErr(w, http.StatusForbidden, errors.New("api: admin token required for global resume"))
+			return
+		}
 	}
 	if err := account.ResumeNow(r.Context(), s.pool, body.Source); err != nil {
 		status := http.StatusServiceUnavailable
@@ -355,6 +392,32 @@ func (s *Server) positions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
+	// Enrich live broker positions with persisted initial_sl and opened_at so
+	// runner restarts preserve true 1R trailing/BE and max_hold_bars parity.
+	if s.pool != nil && len(positions) > 0 {
+		type posMeta struct {
+			initialSL float64
+			openedAt  time.Time
+		}
+		meta := make(map[string]posMeta, len(positions))
+		if rows, qerr := s.pool.Query(r.Context(), "SELECT ticket, COALESCE(initial_sl, sl), opened_at FROM positions"); qerr == nil {
+			for rows.Next() {
+				var t string
+				var isl float64
+				var oa time.Time
+				if rows.Scan(&t, &isl, &oa) == nil {
+					meta[t] = posMeta{initialSL: isl, openedAt: oa}
+				}
+			}
+			rows.Close()
+		}
+		for i := range positions {
+			if m, ok := meta[strconv.FormatInt(positions[i].Ticket, 10)]; ok {
+				positions[i].InitialSL = m.initialSL
+				positions[i].OpenedAt = m.openedAt.UTC().Format(time.RFC3339)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"positions": positions})
 }
 
@@ -421,7 +484,7 @@ func (s *Server) reconciliation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
 		return
 	}
-	rows, err := s.pool.Query(r.Context(), "SELECT ticket FROM fills ORDER BY created_at DESC LIMIT 1000")
+	rows, err := s.pool.Query(r.Context(), "SELECT ticket FROM fills WHERE created_at >= now() - interval '7 days' ORDER BY created_at DESC LIMIT 1000")
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -435,6 +498,10 @@ func (s *Server) reconciliation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tickets = append(tickets, ticket)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
 	}
 	deals, err := s.market.Deals(r.Context(), 7)
 	if err != nil {
@@ -501,10 +568,10 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var symbol, side string
-	var curSL, curTP float64
+	var curSL, initialSL, curTP float64
 	err = s.pool.QueryRow(r.Context(),
-		"SELECT symbol, side, sl, tp FROM positions WHERE ticket = $1", ticket).
-		Scan(&symbol, &side, &curSL, &curTP)
+		"SELECT symbol, side, sl, COALESCE(initial_sl, sl), tp FROM positions WHERE ticket = $1", ticket).
+		Scan(&symbol, &side, &curSL, &initialSL, &curTP)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: position not found"))
@@ -518,6 +585,18 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 		if *body.SL <= 0 {
 			writeErr(w, http.StatusBadRequest, errors.New("api: stop loss must be positive"))
 			return
+		}
+		// Never allow widening a stop loss (would bypass account_guardrails.max_risk_pct).
+		if side == "buy" {
+			if (curSL > 0 && *body.SL < curSL) || (initialSL > 0 && *body.SL < initialSL) {
+				writeErr(w, http.StatusUnprocessableEntity, errors.New("api: stop loss modification must reduce or maintain risk"))
+				return
+			}
+		} else {
+			if (curSL > 0 && *body.SL > curSL) || (initialSL > 0 && *body.SL > initialSL) {
+				writeErr(w, http.StatusUnprocessableEntity, errors.New("api: stop loss modification must reduce or maintain risk"))
+				return
+			}
 		}
 		newSL = *body.SL
 	}
@@ -557,7 +636,7 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if res.Retcode != 0 && res.Retcode != 10009 {
+	if res.Retcode != 10009 && res.Retcode != 10010 {
 		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("api: broker rejected modify, retcode %d (%s)", res.Retcode, res.Comment))
 		return
 	}
@@ -565,7 +644,7 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "sl": newSL, "tp": newTP})
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "sl": newSL, "initial_sl": initialSL, "tp": newTP})
 }
 
 func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
@@ -610,8 +689,16 @@ func (s *Server) syncNow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postmortems(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.pool.Query(r.Context(), `SELECT ticket, category, pnl_r, rewrite_allowed, evidence, created_at
-		FROM postmortems ORDER BY created_at DESC LIMIT 200`)
+	query := `
+		SELECT p.ticket, p.category, p.pnl_r, p.rewrite_allowed, p.evidence, p.created_at,
+		       COALESCE(t.workspace_id, 0)
+		FROM postmortems p
+		LEFT JOIN trades t ON t.ticket = p.ticket`
+	if r.URL.Query().Get("all") != "1" {
+		query += ` WHERE t.workspace_id = (SELECT id FROM workspaces WHERE status = 'live')`
+	}
+	query += ` ORDER BY p.created_at DESC LIMIT 200`
+	rows, err := s.pool.Query(r.Context(), query)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -624,15 +711,21 @@ func (s *Server) postmortems(w http.ResponseWriter, r *http.Request) {
 		var rewrite bool
 		var evidence []byte
 		var created time.Time
-		if err := rows.Scan(&ticket, &category, &pnlR, &rewrite, &evidence, &created); err != nil {
+		var workspaceID int64
+		if err := rows.Scan(&ticket, &category, &pnlR, &rewrite, &evidence, &created, &workspaceID); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		out = append(out, map[string]any{
 			"ticket": ticket, "category": category, "pnl_r": pnlR,
 			"rewrite_allowed": rewrite, "evidence": json.RawMessage(evidence),
-			"created_at": created.UTC().Format(time.RFC3339),
+			"workspace_id": workspaceID,
+			"created_at":   created.UTC().Format(time.RFC3339),
 		})
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"postmortems": out})
 }
@@ -740,7 +833,11 @@ func (s *Server) createProposal(w http.ResponseWriter, r *http.Request) {
 		ON CONFLICT (workspace_id, config_hash) DO NOTHING
 		RETURNING id`, body.WorkspaceID, configJSON, hash, body.Metrics).Scan(&id)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "exists"})
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "exists"})
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "quarantined"})
@@ -804,16 +901,43 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	var positions, trades24h, quarantined, postmortems, migrations int
 	var lastBar *time.Time
 
-	_ = s.pool.QueryRow(r.Context(), "SELECT equity, day_pnl, halted FROM accounts WHERE id = 1").Scan(&equity, &dayPnL, &halted)
-	_ = s.pool.QueryRow(r.Context(), "SELECT id FROM workspaces WHERE status = 'live'").Scan(&liveID)
-	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM positions").Scan(&positions)
-	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM trades WHERE closed_at > now() - interval '24 hours'").Scan(&trades24h)
-	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM proposals WHERE status = 'quarantined'").Scan(&quarantined)
-	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM postmortems").Scan(&postmortems)
-	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM schema_migrations").Scan(&migrations)
-	_ = s.pool.QueryRow(r.Context(), "SELECT max(ts) FROM bars").Scan(&lastBar)
+	if err := s.pool.QueryRow(r.Context(), "SELECT equity, day_pnl, halted FROM accounts WHERE id = 1").Scan(&equity, &dayPnL, &halted); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT id FROM workspaces WHERE status = 'live'").Scan(&liveID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM positions").Scan(&positions); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM trades WHERE closed_at > now() - interval '24 hours'").Scan(&trades24h); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM proposals WHERE status = 'quarantined'").Scan(&quarantined); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM postmortems").Scan(&postmortems); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM schema_migrations").Scan(&migrations); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), "SELECT max(ts) FROM bars").Scan(&lastBar); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	var dbConnections int
-	_ = s.pool.QueryRow(r.Context(), "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()").Scan(&dbConnections)
+	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()").Scan(&dbConnections); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 
 	out := map[string]any{
 		"equity": equity, "day_pnl": dayPnL, "halted": halted,
@@ -863,9 +987,20 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+
 	var status string
-	if err := s.pool.QueryRow(r.Context(), "SELECT status FROM workspaces WHERE id = $1", id).Scan(&status); err != nil {
-		writeErr(w, http.StatusNotFound, errors.New("api: workspace not found"))
+	if err := tx.QueryRow(r.Context(), "SELECT status FROM workspaces WHERE id = $1 FOR UPDATE", id).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, errors.New("api: workspace not found"))
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	if status == "live" {
@@ -873,7 +1008,10 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var history int
-	if err := s.pool.QueryRow(r.Context(), "SELECT count(*) FROM intents WHERE workspace_id = $1", id).Scan(&history); err != nil {
+	if err := tx.QueryRow(r.Context(), `
+		SELECT (SELECT count(*) FROM intents WHERE workspace_id = $1)
+		     + (SELECT count(*) FROM positions WHERE workspace_id = $1)
+		     + (SELECT count(*) FROM trades WHERE workspace_id = $1)`, id).Scan(&history); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
@@ -881,12 +1019,6 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, errors.New("api: workspace has trading history"))
 		return
 	}
-	tx, err := s.pool.Begin(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
 	if _, err := tx.Exec(r.Context(), "DELETE FROM proposals WHERE workspace_id = $1", id); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -978,12 +1110,13 @@ func (s *Server) closeAllPositions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
 		return
 	}
+	seen := make(map[string]bool)
+	var tickets []string
 	rows, err := s.pool.Query(r.Context(), "SELECT ticket FROM positions")
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	var tickets []string
 	for rows.Next() {
 		var ticket string
 		if err := rows.Scan(&ticket); err != nil {
@@ -991,26 +1124,53 @@ func (s *Server) closeAllPositions(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		tickets = append(tickets, ticket)
+		if !seen[ticket] {
+			seen[ticket] = true
+			tickets = append(tickets, ticket)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
 	}
 	rows.Close()
 
+	// Also include any untracked broker-only positions so emergency flatten is complete.
+	if brokerPos, berr := s.market.Positions(r.Context()); berr == nil {
+		for _, p := range brokerPos {
+			t := strconv.FormatInt(p.Ticket, 10)
+			if !seen[t] {
+				seen[t] = true
+				tickets = append(tickets, t)
+			}
+		}
+	}
+
 	closed := 0
+	errs := make([]string, 0)
 	for _, ticket := range tickets {
 		id, err := strconv.ParseInt(ticket, 10, 64)
 		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: invalid ticket", ticket))
 			continue
 		}
 		price, err := s.market.Close(r.Context(), id)
 		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", ticket, err))
 			continue
 		}
-		if _, err := s.gw.RecordClose(r.Context(), ticket, price, "manual"); err != nil {
+		if _, err := s.gw.RecordClose(r.Context(), ticket, price, "manual"); err != nil && !errors.Is(err, gateway.ErrNotFound) {
+			errs = append(errs, fmt.Sprintf("%s: record close: %v", ticket, err))
 			continue
 		}
 		closed++
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"closed": closed})
+	status := http.StatusOK
+	if len(errs) > 0 {
+		status = http.StatusBadGateway
+	}
+	writeJSON(w, status, map[string]any{"closed": closed, "errors": errs})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

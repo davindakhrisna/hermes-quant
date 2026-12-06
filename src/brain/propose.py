@@ -4,6 +4,7 @@ No LLM is involved: the grid is fixed, costs come from the live spread, and a
 candidate only leaves quarantine when a human promotes it. Promotion creates a
 draft workspace; it never mutates the live configuration.
 """
+
 from __future__ import annotations
 
 import itertools
@@ -30,8 +31,13 @@ MIN_TEST_EXPECTANCY = 0.05
 
 def to_bars(rows: list[dict]) -> list[Bar]:
     return [
-        Bar(ts=int(r["ts"]), open=float(r["open"]), high=float(r["high"]),
-            low=float(r["low"]), close=float(r["close"]))
+        Bar(
+            ts=int(r["ts"]),
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+        )
         for r in rows
     ]
 
@@ -66,7 +72,8 @@ def select(results: list[dict], limit: int = 3) -> list[dict]:
     which hides whether a family has any edge at all.
     """
     eligible = [
-        item for item in results
+        item
+        for item in results
         if item["out_of_sample"]["n"] >= MIN_TEST_TRADES
         and item["out_of_sample"]["expectancy_r"] >= MIN_TEST_EXPECTANCY
     ]
@@ -106,21 +113,36 @@ def generate(client, limit: int = 3) -> int:
     except Exception:  # noqa: BLE001 - a missing tick only zeroes the cost model
         spread = 0.0
     results = [
-        evaluate(bars, spread, "donchian-breakout",
-                 {"lookback": lb, "stop_atr": st, "reward_ratio": rw, "ema_period": ema})
+        evaluate(
+            bars,
+            spread,
+            "donchian-breakout",
+            {"lookback": lb, "stop_atr": st, "reward_ratio": rw, "ema_period": ema},
+        )
         for lb, st, rw, ema in itertools.product(LOOKBACKS, STOPS, REWARDS, EMA_PERIODS)
     ]
     results += [
-        evaluate(bars, spread, "mean-reversion",
-                 {"period": period, "z_entry": z, "stop_atr": st, "reward_ratio": rw})
-        for period, z, st, rw in itertools.product(PERIODS, Z_ENTRIES, STOPS, REWARDS_MR)
+        evaluate(
+            bars,
+            spread,
+            "mean-reversion",
+            {"period": period, "z_entry": z, "stop_atr": st, "reward_ratio": rw},
+        )
+        for period, z, st, rw in itertools.product(
+            PERIODS, Z_ENTRIES, STOPS, REWARDS_MR
+        )
     ]
     if workspace["timeframe"] in ("M1", "M5"):
         results += [
-            evaluate(bars, spread, "scalp-momentum",
-                     {"fast": fast, "slow": slow, "stop_atr": stop_atr, "reward_ratio": rw})
+            evaluate(
+                bars,
+                spread,
+                "scalp-momentum",
+                {"fast": fast, "slow": slow, "stop_atr": stop_atr, "reward_ratio": rw},
+            )
             for fast, slow, stop_atr, rw in itertools.product(
-                SCALP_FAST, SCALP_SLOW, (1.0, 1.5), (1.0, 1.5))
+                SCALP_FAST, SCALP_SLOW, (1.0, 1.5), (1.0, 1.5)
+            )
             if fast < slow
         ]
     chosen = select(results, limit)
@@ -134,15 +156,23 @@ def generate(client, limit: int = 3) -> int:
             "session_end_utc": workspace["session_end_utc"],
             "target_wr": workspace["target_wr"],
             "target_rr": workspace["target_rr"],
+            "daily_dd_pct": float(workspace.get("daily_dd_pct") or 0),
             "strategy_family": item["family"],
             "params": item["params"],
         }
-        response = client.create_proposal(workspace["id"], config, {
-            "in_sample": item["in_sample"],
-            "out_of_sample": item["out_of_sample"],
-            "spread": spread,
-        })
+        response = client.create_proposal(
+            workspace["id"],
+            config,
+            {
+                "in_sample": item["in_sample"],
+                "out_of_sample": item["out_of_sample"],
+                "spread": spread,
+            },
+        )
         if response.get("id"):
             created += 1
-    print(f"propose: bars={len(bars)} selected={len(chosen)} created={created}", flush=True)
+    print(
+        f"propose: bars={len(bars)} selected={len(chosen)} created={created}",
+        flush=True,
+    )
     return created

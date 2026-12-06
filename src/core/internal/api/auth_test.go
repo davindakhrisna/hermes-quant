@@ -1,0 +1,45 @@
+package api
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestAdminTokenEnforcedOnHumanOnlyRoutes(t *testing.T) {
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	h := New(nil, nil, nil, nil)
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/settings/live", `{"allow":true}`},
+		{http.MethodPost, "/api/workspaces/2/activate", `{}`},
+		{http.MethodDelete, "/api/workspaces/2", ``},
+		{http.MethodPost, "/api/positions/close-all", `{}`},
+		{http.MethodPost, "/api/resume", `{}`},
+	}
+	for _, rt := range routes {
+		req := httptest.NewRequest(rt.method, rt.path, bytes.NewBufferString(rt.body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s without admin token: expected 403, got %d (%s)", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestResumeRejectsMalformedJSON(t *testing.T) {
+	t.Setenv("CORE_ADMIN_TOKEN", "")
+	h := New(nil, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/resume", bytes.NewBufferString(`{bad json`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed resume payload: expected 400, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}

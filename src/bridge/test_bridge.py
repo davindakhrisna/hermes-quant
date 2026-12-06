@@ -150,6 +150,74 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(rows[0]["sl"], 89000.0)
         self.assertEqual(rows[0]["tp"], 92000.0)
 
+    def test_positions_none_raises_instead_of_empty_list(self) -> None:
+        client = FakeClient()
+        client.positions = None
+        with self.assertRaises(RuntimeError):
+            bridge.positions_payload(client)
+
+    def test_close_rejects_zero_tick_and_non_fill_retcode(self) -> None:
+        client = FakeClient()
+        client.symbol_info_tick = lambda _name: SimpleNamespace(
+            bid=0.0, ask=0.0, time=0
+        )
+        with self.assertRaises(ValueError):
+            bridge.close_payload(client, {"ticket": 42})
+
+        client2 = FakeClient()
+        client2.order_send = lambda req: SimpleNamespace(
+            retcode=10018, order=0, price=0.0, comment="market closed"
+        )
+        with self.assertRaises(RuntimeError):
+            bridge.close_payload(client2, {"ticket": 42})
+
+    def test_order_and_modify_round_sl_tp_to_symbol_digits(self) -> None:
+        client = FakeClient()
+        bridge.order_payload(
+            client,
+            {
+                "symbol": "BTCUSDm",
+                "side": "buy",
+                "volume": 0.01,
+                "sl": 89000.129456,
+                "tp": 92000.987654,
+            },
+        )
+        sent = client.orders_sent[-1]
+        self.assertEqual(sent["sl"], 89000.13)
+        self.assertEqual(sent["tp"], 92000.99)
+
+        bridge.modify_payload(
+            client, {"ticket": 42, "sl": 90000.12345, "tp": 92500.55678}
+        )
+        mod_sent = client.orders_sent[-1]
+        self.assertEqual(mod_sent["sl"], 90000.12)
+        self.assertEqual(mod_sent["tp"], 92500.56)
+
+    def test_connect_closes_socket_when_initialize_fails(self) -> None:
+        closed = []
+
+        class FailingMT5:
+            def __init__(self, host: str, port: int) -> None:
+                self._MetaTrader5__conn = SimpleNamespace(
+                    close=lambda: closed.append(True)
+                )
+
+            def initialize(self) -> bool:
+                return False
+
+            def last_error(self):
+                return (-1, "init failed")
+
+        orig = bridge.MetaTrader5
+        try:
+            bridge.MetaTrader5 = FailingMT5
+            with self.assertRaises(RuntimeError):
+                bridge.connect()
+        finally:
+            bridge.MetaTrader5 = orig
+        self.assertEqual(closed, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

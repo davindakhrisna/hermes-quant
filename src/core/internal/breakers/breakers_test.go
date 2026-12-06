@@ -40,3 +40,15 @@ func TestEvaluateWithCustomLimits(t *testing.T) {
 		t.Fatalf("expected custom weekly halt: %+v", r)
 	}
 }
+
+func TestDailyUnrealizedDrawdownHalt(t *testing.T) {
+	// Equity dropped 3.5% intraday (unrealized) against 3% daily limit,
+	// while weekly and peak DD are still well below their thresholds.
+	r := EvaluateWithLimits(
+		State{Equity: 965, DayStart: 1000, WeekStart: 1000, Peak: 1000},
+		Limits{DailyPct: 3, WeeklyPct: 8, ReviewPct: 12, KillPct: 20},
+	)
+	if !r.Halt || r.Source != "account-daily" {
+		t.Fatalf("expected daily drawdown halt, got %+v", r)
+	}
+}

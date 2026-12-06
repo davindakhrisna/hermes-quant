@@ -81,8 +81,8 @@ def synthetic_fixtures() -> dict[str, list[Bar]]:
         )
         price = c
 
-    # 5. Short insufficient warmup series
-    short = uptrend[:12]
+    # 5. Short insufficient warmup series (5 bars is below every valid strategy's warmup)
+    short = uptrend[:5]
 
     return {
         "uptrend": uptrend,
@@ -146,13 +146,11 @@ def validate_strategy(strategy, timeout_seconds: float = 2.0) -> ValidationRepor
             errors.append(f"{name}: raised {type(exc).__name__}: {exc}")
         signals_by_fixture[name] = sig_count
 
-    # Strict zero-lookahead check on uptrend at bar 160
+    # Strict zero-lookahead check: if strategy supports vectorized signals(), verify
+    # mutating bars[cut:] never alters signals[:cut]; also verify prefix invariance.
     if not errors:
         up = fixtures["uptrend"]
         cut = 160
-        prefix = up[:cut]
-        sig_before = strategy.signal(prefix)
-        sd_before = strategy.stop_distance(prefix)
         mutated = list(up)
         for j in range(cut, len(mutated)):
             b = mutated[j]
@@ -164,6 +162,16 @@ def validate_strategy(strategy, timeout_seconds: float = 2.0) -> ValidationRepor
                 close=b.close * 10.0,
                 volume=b.volume,
             )
+        if hasattr(strategy, "signals"):
+            s_orig = strategy.signals(up)[:cut]
+            s_mut = strategy.signals(mutated)[:cut]
+            if s_orig != s_mut:
+                errors.append(
+                    "lookahead: vectorized signals[:cut] changed when future bars mutated"
+                )
+        prefix = up[:cut]
+        sig_before = strategy.signal(prefix)
+        sd_before = strategy.stop_distance(prefix)
         sig_after = strategy.signal(mutated[:cut])
         sd_after = strategy.stop_distance(mutated[:cut])
         if sig_before != sig_after or abs(sd_before - sd_after) > 1e-12:

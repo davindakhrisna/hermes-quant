@@ -25,9 +25,10 @@ curl -s -o /dev/null --max-time 3 "$base/login" || {
 	exit 0
 }
 
+login_body=$(jq -n --arg u "$user" --arg p "$pass" '{username:$u, password:$p, provider:"basic"}')
 code=$(curl -s -c "$jar" -o /dev/null -w "%{http_code}" -X POST \
 	-H "Content-Type: application/json" \
-	-d "{\"username\":\"${user}\",\"password\":\"${pass}\",\"provider\":\"basic\"}" \
+	-d "$login_body" \
 	"$base/auth/password-login")
 [[ "$code" == "200" ]] || {
 	echo "FAIL plugin: dashboard login returned $code" >&2

@@ -14,6 +14,7 @@ Replaces the legacy 3-6 combo win-rate grid search with:
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -52,6 +53,14 @@ def _in_cooldown(cycles: list[dict], live_id: int, sample_size: int) -> bool:
     return False
 
 
+def _safe_metrics_dict(metrics) -> dict:
+    data = asdict(metrics)
+    for key, val in list(data.items()):
+        if isinstance(val, float) and not math.isfinite(val):
+            data[key] = 999.0 if val > 0 else 0.0
+    return data
+
+
 def evaluate_rsi_trigger(
     client,
     min_sample: int = DEFAULT_MIN_SAMPLE,
@@ -63,7 +72,9 @@ def evaluate_rsi_trigger(
         return {"pending": False, "reason": "no_live_workspace"}
 
     workspace = client.workspace()
-    trades = _live_trades(client, 500)
+    # GET /api/trades returns closed_at DESC; reverse to chronological ASC so
+    # last_50_expectancy_r and drawdown equity curve run forward in time.
+    trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     metrics = from_rs(rs)
 
@@ -108,7 +119,7 @@ def evaluate_rsi_trigger(
             "pending": False,
             "reason": "healthy_or_collecting",
             "live_workspace_id": live_id,
-            "metrics": asdict(metrics),
+            "metrics": _safe_metrics_dict(metrics),
             "postmortem_counts": pm_counts,
         }
 
@@ -144,7 +155,7 @@ def evaluate_rsi_trigger(
             1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
         ),
         "workspace": workspace,
-        "metrics": asdict(metrics),
+        "metrics": _safe_metrics_dict(metrics),
         "postmortem_counts": pm_counts,
         "macro_bias": macro,
         "market_snapshot": snapshot,
@@ -308,9 +319,10 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     new_ws_id = int(created.get("id") or 0)
 
     # Record RSI cycle & strategy_hypothesis Knowledge Card
-    trades = _live_trades(client, 500)
+    trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
+    cycle_error = ""
     try:
         client.record_rsi_cycle(
             {
@@ -318,21 +330,22 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                 "win_rate": round(live_wr, 2),
                 "target_wr": float(workspace["target_wr"]),
                 "sample_size": len(rs),
-                "rag_hits": len(anchors),
-                "rag_error": "",
-                "created_workspace_id": new_ws_id,
-                "sandbox": {
-                    "candidate_wfo": asdict(cand_wfo),
-                    "live_wfo": asdict(live_wfo),
-                    "n_trials": n_trials,
+                "candidate_config": draft_cfg,
+                "evidence": {
                     "hypothesis": hypothesis,
                     "invalidation": invalidation,
                     "risk_audit_notes": audit_notes,
+                    "anchors": anchors,
+                    "n_trials": n_trials,
+                    "candidate_wfo": asdict(cand_wfo),
+                    "live_wfo": asdict(live_wfo),
                 },
+                "created_workspace_id": new_ws_id,
             }
         )
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        cycle_error = str(exc)
+        print(f"rsi: failed to record rsi cycle ({exc})", flush=True)
 
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     card_id = make_card_id("hyp", f"{new_ws_id}:{cand_wfo.config_hash}")
@@ -379,4 +392,5 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         "candidate_wfo": asdict(cand_wfo),
         "live_wfo": asdict(live_wfo),
         "n_trials": n_trials,
+        "cycle_error": cycle_error,
     }

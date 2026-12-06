@@ -115,6 +115,12 @@ def place(intent: dict) -> dict:
     return _request("POST", "/api/intents", intent)
 
 
+def close_position(ticket: str) -> dict:
+    return _request(
+        "POST", f"/api/positions/{urllib.parse.quote(str(ticket), safe='')}/close", {}
+    )
+
+
 def halt(reason: str, source: str = "news") -> dict:
     return _request("POST", "/api/halt", {"reason": reason, "source": source})
 

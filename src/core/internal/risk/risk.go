@@ -91,12 +91,14 @@ func Check(state State, order Order) Decision {
 	if state.OpenPositions >= state.Limits.MaxPositions {
 		return Deny("risk:max-positions")
 	}
-	// Daily loss: DayPnL is signed, a loss is negative.
-	if state.Equity > 0 {
-		dayLossPct := -state.DayPnL / state.Equity * 100
-		if dayLossPct >= state.Limits.DailyDDPct {
-			return Deny(fmt.Sprintf("risk:daily-dd %.2f%% >= %.2f%%", dayLossPct, state.Limits.DailyDDPct))
-		}
+	// Daily loss: DayPnL is signed, a loss is negative. Fail closed on
+	// non-positive equity rather than skipping the drawdown gate.
+	if state.Equity <= 0 {
+		return Deny("state:equity-non-positive")
+	}
+	dayLossPct := -state.DayPnL / state.Equity * 100
+	if dayLossPct >= state.Limits.DailyDDPct {
+		return Deny(fmt.Sprintf("risk:daily-dd %.2f%% >= %.2f%%", dayLossPct, state.Limits.DailyDDPct))
 	}
 	if state.Limits.MaxConsecLosses > 0 && state.ConsecLosses >= state.Limits.MaxConsecLosses {
 		return Deny(fmt.Sprintf("risk:consec-losses %d >= %d", state.ConsecLosses, state.Limits.MaxConsecLosses))
