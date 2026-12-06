@@ -170,7 +170,8 @@ executes on the MT5 account (demo or live).
 ## Operations
 
 - Backups: the `backup` service dumps the database daily into `backups/` and keeps
-  seven files; it is healthy only while a dump newer than 25 hours exists
+  seven files only after `gzip -t` confirms the dump is readable; it is healthy
+  only while a dump newer than 25 hours exists
 - `scripts/backup.sh` does the same on demand
 - Restore: `scripts/restore.sh <dump> <db_with_restore_in_name>` rebuilds a scratch
   database and reports its table count
