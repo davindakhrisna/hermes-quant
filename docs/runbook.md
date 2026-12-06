@@ -95,9 +95,10 @@ Use those exact values at <http://127.0.0.1:9119>. After changing them:
 
 ### Never run e2e against live data
 
-`scripts/e2e.sh` truncates every table and now refuses to start without
-`E2E_CONFIRM=yes`. Take a backup first; restore it afterwards if the workspaces
-or trade history still matter.
+`scripts/e2e.sh` truncates every table and refuses to start without
+`E2E_CONFIRM=yes`. Prefer `scripts/e2e-safe.sh`: it snapshots the database, runs
+the suite, and restores the snapshot on exit (success or failure). The demo
+broker account still sees the test trades either way.
 
 ### Verify a backup
 ```bash
