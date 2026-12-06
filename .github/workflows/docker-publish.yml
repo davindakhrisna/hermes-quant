@@ -1,9 +1,9 @@
-name: Build and Publish Docker Image
+name: Build and Publish Docker Images
 
 on:
   push:
     tags:
-      - "*"
+      - "v*"
   workflow_dispatch:
 
 env:
@@ -15,6 +15,22 @@ jobs:
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mt5
+            context: .
+            file: ./Dockerfile
+          - name: bridge
+            context: ./src/bridge
+            file: ./src/bridge/Dockerfile
+          - name: core
+            context: ./src/core
+            file: ./src/core/Dockerfile
+          - name: brain
+            context: ./src/brain
+            file: ./src/brain/Dockerfile
 
     steps:
       - name: Checkout repository
@@ -25,17 +41,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # GHCR always; Docker Hub only when the repository variable
-      # DOCKERHUB_IMAGE (e.g. "owner/metatrader5_vnc") is configured.
+      # Publish every service image under ghcr.io/<owner>/<repo>/<service>
+      # (i.e. ghcr.io/davindakhrisna/hermes-quant/{mt5,bridge,core,brain}).
       - name: Compute image names
         id: names
         env:
-          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          DOCKERHUB_PREFIX: ${{ vars.DOCKERHUB_IMAGE }}
         run: |
           set -euo pipefail
-          images="ghcr.io/${GITHUB_REPOSITORY,,}"
-          if [[ -n "$DOCKERHUB_IMAGE" ]]; then
-            images+=$'\n'"$DOCKERHUB_IMAGE"
+          images="ghcr.io/${GITHUB_REPOSITORY,,}/${{ matrix.name }}"
+          if [[ -n "$DOCKERHUB_PREFIX" ]]; then
+            images+=$'\n'"${DOCKERHUB_PREFIX}-${{ matrix.name }}"
           fi
           {
             echo 'images<<EOF'
@@ -66,19 +82,21 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
             type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
 
-      - name: Build and push Docker image
+      - name: Build and push Docker image (${{ matrix.name }})
         id: docker_build
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
 
       - name: Image digest
-        run: echo "${{ steps.docker_build.outputs.digest }}"
+        run: echo "${{ matrix.name }} -> ${{ steps.docker_build.outputs.digest }}"

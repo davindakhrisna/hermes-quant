@@ -488,8 +488,9 @@
 
 .q-table th {
   text-align: left;
-  padding: 8px 10px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--q-border-strong);
+  background: var(--q-surface-inset);
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.07em;
@@ -499,21 +500,33 @@
 }
 
 .q-table td {
-  padding: 8px 10px;
+  text-align: left;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--q-border);
   vertical-align: middle;
   color: var(--q-ink);
+}
+
+.q-table tbody tr:hover td {
+  background: var(--q-surface-inset);
 }
 
 .q-table tr:last-child td {
   border-bottom: none;
 }
 
-.q-num {
+.q-num,
+.q-table th.q-num,
+.q-table td.q-num {
   text-align: right;
   font-variant-numeric: tabular-nums;
   font-family: var(--font-mono, ui-monospace, monospace);
   white-space: nowrap;
+}
+
+.q-table th.q-num + th:not(.q-num),
+.q-table td.q-num + td:not(.q-num) {
+  padding-left: 24px;
 }
 
 /* Form Controls — explicit high-contrast surfaces & ink */
