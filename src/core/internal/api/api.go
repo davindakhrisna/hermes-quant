@@ -58,6 +58,10 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/copilot/signals", s.createCopilotSignal)
 	mux.HandleFunc("POST /api/copilot/signals/{id}/ack", s.adminOnly(s.decideCopilotSignal("acknowledged")))
 	mux.HandleFunc("POST /api/copilot/signals/{id}/dismiss", s.adminOnly(s.decideCopilotSignal("dismissed")))
+	mux.HandleFunc("GET /api/copilot/telegram", s.getTelegramConfig)
+	mux.HandleFunc("GET /api/copilot/telegram/runtime", s.getTelegramRuntime)
+	mux.HandleFunc("POST /api/copilot/telegram", s.adminOnly(s.saveTelegramConfig))
+	mux.HandleFunc("POST /api/copilot/telegram/verify", s.markTelegramVerified)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/symbol", s.symbol)
 	mux.HandleFunc("GET /api/price", s.price)
@@ -197,6 +201,22 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		limit = parsed
+	}
+	if r.URL.Query().Get("include_forming") == "1" && s.market != nil {
+		liveBars, berr := s.market.BarsOpts(r.Context(), symbol, timeframe, limit, true)
+		if berr != nil {
+			writeErr(w, http.StatusServiceUnavailable, berr)
+			return
+		}
+		out := make([]map[string]any, 0, len(liveBars))
+		for _, b := range liveBars {
+			out = append(out, map[string]any{
+				"ts": b.TS, "open": b.Open, "high": b.High,
+				"low": b.Low, "close": b.Close, "volume": b.Volume,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"bars": out})
+		return
 	}
 	query := "SELECT ts, open, high, low, close, volume FROM (SELECT ts, open, high, low, close, volume FROM bars WHERE symbol = $1 AND timeframe = $2 ORDER BY ts DESC LIMIT $3) recent ORDER BY ts ASC"
 	rows, err := s.pool.Query(r.Context(), query, symbol, timeframe, limit)
@@ -341,7 +361,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
-	var allowLive bool
+	var allowLive, tgVerified bool
 	var profile, ddMode, executionMode, currency string
 	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
 	var initialEquity *float64
@@ -349,13 +369,14 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if err := s.pool.QueryRow(r.Context(), `
 		SELECT g.allow_live, g.profile, g.dd_mode, g.execution_mode, g.daily_dd_pct, g.weekly_dd_pct,
 		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
-		       g.profit_target_pct, a.currency, a.initial_equity
+		       g.profit_target_pct, a.currency, a.initial_equity,
+		       COALESCE((SELECT verified FROM telegram_config WHERE id = 1), false)
 		FROM account_guardrails g
 		JOIN accounts a ON a.id = g.account_id
 		WHERE g.account_id = 1`).
 		Scan(&allowLive, &profile, &ddMode, &executionMode, &dailyDD, &weeklyDD,
 			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
-			&profitTarget, &currency, &initialEquity); err != nil {
+			&profitTarget, &currency, &initialEquity, &tgVerified); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
@@ -372,7 +393,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allow_live": allowLive, "profile": profile, "dd_mode": ddMode,
-		"execution_mode": executionMode,
+		"execution_mode": executionMode, "telegram_verified": tgVerified,
 		"daily_dd_pct": dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
 		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,

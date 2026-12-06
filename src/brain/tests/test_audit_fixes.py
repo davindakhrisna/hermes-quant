@@ -380,6 +380,47 @@ class AuditRegressionTests(unittest.TestCase):
         )
         self.assertEqual(len(res_allowed.trades), 1)
 
+    def test_telegram_notify_fails_closed_when_unverified(self) -> None:
+        from unittest.mock import patch
+
+        import core_client
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        with (
+            patch.object(
+                core_client,
+                "telegram_runtime",
+                return_value={"verified": False, "bot_token": "t", "chat_id": "1"},
+            ),
+            patch("urllib.request.urlopen") as mock_open,
+        ):
+            ok, err = core_client.notify_telegram("hello")
+            self.assertFalse(ok)
+            self.assertIn("not verified", err)
+            mock_open.assert_not_called()
+
+        with (
+            patch.object(
+                core_client,
+                "telegram_runtime",
+                return_value={"verified": True, "bot_token": "tok", "chat_id": "123"},
+            ),
+            patch("urllib.request.urlopen", return_value=_FakeResp()) as mock_open,
+        ):
+            ok, err = core_client.notify_telegram("hello")
+            self.assertTrue(ok)
+            self.assertEqual(err, "")
+            mock_open.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

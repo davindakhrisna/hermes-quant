@@ -60,3 +60,25 @@ func TestExecutionModeCoPilotValidation(t *testing.T) {
 		t.Fatal("expected error for invalid execution_mode")
 	}
 }
+
+func TestTelegramConfigRequiresAdminTokenAndMasksSecret(t *testing.T) {
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	h := New(nil, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/copilot/telegram", bytes.NewBufferString(`{"bot_token":"123:abc","chat_id":"999"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/copilot/telegram without token: expected 403, got %d", rec.Code)
+	}
+
+	if got := maskSecret(""); got != "" {
+		t.Fatalf("expected empty mask, got %q", got)
+	}
+	if got := maskSecret("short"); got != "****" {
+		t.Fatalf("expected **** for short token, got %q", got)
+	}
+	if got := maskSecret("123456789:AAHxyz9876"); got != "123456...9876" {
+		t.Fatalf("unexpected masked token: %q", got)
+	}
+}

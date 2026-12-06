@@ -44,9 +44,16 @@ def modify_position(
     return _request("POST", f"/api/positions/{ticket}/modify", body)
 
 
-def bars(symbol: str, timeframe: str, limit: int = 300) -> list[dict]:
+def bars(
+    symbol: str,
+    timeframe: str,
+    limit: int = 300,
+    include_forming: bool = False,
+) -> list[dict]:
+    suffix = "&include_forming=1" if include_forming else ""
     return _request(
-        "GET", f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}"
+        "GET",
+        f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}{suffix}",
     )["bars"]
 
 
@@ -151,25 +158,69 @@ def record_copilot_signal(signal: dict) -> dict:
     return _request("POST", "/api/copilot/signals", signal)
 
 
-def send_alert(message: str, severity: str = "info") -> bool:
-    """Best-effort webhook push (Discord/Slack/Telegram bridge via ALERT_WEBHOOK_URL)."""
-    url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
-    if not url or not message.strip():
-        return False
-    prefix = "[ALERT]" if severity == "critical" else "[QUANT]"
-    text = f"{prefix} {message}"
-    body = json.dumps({"text": text, "content": text}).encode()
+def telegram_runtime() -> dict:
+    return _request("GET", "/api/copilot/telegram/runtime")
+
+
+def mark_telegram_verified(verified: bool) -> dict:
+    return _request(
+        "POST", "/api/copilot/telegram/verify", {"verified": bool(verified)}
+    )
+
+
+def send_telegram_message(bot_token: str, chat_id: str, text: str) -> tuple[bool, str]:
+    """Send a Telegram Bot API message directly using the user's own bot token."""
+    token = bot_token.strip()
+    chat = chat_id.strip()
+    if not token or not chat:
+        return False, "telegram bot_token and chat_id are required"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    body = json.dumps(
+        {
+            "chat_id": chat,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+    ).encode()
     req = urllib.request.Request(
         url,
         data=body,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "hermes-quant/0.4"},
+        headers={"Content-Type": "application/json", "User-Agent": "hermes-quant/0.5"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            return 200 <= resp.status < 300
-    except (OSError, ValueError, urllib.error.URLError):
-        return False
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            parsed = json.loads(resp.read() or b"{}")
+            if parsed.get("ok"):
+                return True, ""
+            return False, str(parsed.get("description") or "telegram returned ok=false")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        try:
+            desc = json.loads(detail).get("description")
+            if desc:
+                return False, f"Telegram HTTP {exc.code}: {desc}"
+        except ValueError:
+            pass
+        return False, f"Telegram HTTP {exc.code}: {detail or exc.reason}"
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        return False, str(exc)
+
+
+def notify_telegram(text: str) -> tuple[bool, str]:
+    """Deliver a notification via the verified Telegram bot stored in core."""
+    try:
+        cfg = telegram_runtime()
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        return False, str(exc)
+    if not cfg.get("verified"):
+        return False, "telegram bot is not verified"
+    return send_telegram_message(
+        str(cfg.get("bot_token") or ""),
+        str(cfg.get("chat_id") or ""),
+        text,
+    )
 
 
 def record_macro_bias(snapshot: dict) -> dict:

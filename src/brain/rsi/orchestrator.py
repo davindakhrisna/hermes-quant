@@ -515,10 +515,12 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         cycle_error = str(exc)
         print(f"rsi: failed to record rsi cycle ({exc})", flush=True)
 
-    if hasattr(client, "send_alert"):
-        client.send_alert(
-            f"RSI promoted draft #{new_ws_id} ({name}) — WFO OOS E={cand_wfo.oos_expectancy_r:+.3f}R, PF={cand_wfo.oos_profit_factor:.2f}. Review & Activate in /quant.",
-            severity="info",
+    if hasattr(client, "notify_telegram"):
+        client.notify_telegram(
+            f"<b>Hermes Quant RSI — New Draft #{new_ws_id}</b>\n"
+            f"Name: <code>{name}</code>\n"
+            f"WFO OOS: <b>{cand_wfo.oos_expectancy_r:+.3f}R</b> | PF {cand_wfo.oos_profit_factor:.2f} | WR {cand_wfo.oos_win_rate:.1f}%\n"
+            f"Review &amp; Activate in /quant → Workspaces."
         )
 
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")

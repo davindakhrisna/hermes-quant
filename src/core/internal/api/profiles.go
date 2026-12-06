@@ -204,6 +204,20 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
+	// Hard Invariant #8: Co-Pilot mode cannot be enabled until the user's
+	// Telegram bot connection has passed a live verification test.
+	if resolved.ExecutionMode == "copilot" {
+		var tgVerified bool
+		if err := tx.QueryRow(r.Context(), "SELECT verified FROM telegram_config WHERE id = 1").Scan(&tgVerified); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if !tgVerified {
+			writeErr(w, http.StatusBadRequest, errors.New("api: configure and verify your Telegram bot in the Co-Pilot tab before enabling Co-Pilot mode"))
+			return
+		}
+	}
+
 	if _, err := tx.Exec(r.Context(), `
 		UPDATE account_guardrails
 		SET profile = $1, max_risk_pct = $2, daily_dd_pct = $3, weekly_dd_pct = $4,

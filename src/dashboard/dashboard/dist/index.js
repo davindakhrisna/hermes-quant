@@ -117,7 +117,7 @@
 	}
 
 	function KvRow(props) {
-		return [
+		return h("div", { key: props.k, className: "q-kv-row" }, [
 			h(
 				"span",
 				{ key: props.k + "-l", className: "text-text-secondary" },
@@ -128,7 +128,7 @@
 				{ key: props.k + "-v", className: "q-num text-text-primary" },
 				String(props.value),
 			),
-		];
+		]);
 	}
 
 	var initialDraft = {
@@ -187,6 +187,102 @@
 		var rsiPending = useJson(API + "/rsi-pending", rev);
 		var viability = useJson(API + "/viability", rev);
 		var copilot = useJson(API + "/copilot-signals", rev);
+		var telegram = useJson(API + "/copilot/telegram", rev);
+
+		var tgDraftState = React.useState({
+			bot_token: "",
+			chat_id: "",
+			lead_seconds: "180",
+		});
+		var tgDraft = tgDraftState[0];
+		var setTgDraft = tgDraftState[1];
+
+		var tgBusyState = React.useState("");
+		var tgBusy = tgBusyState[0];
+		var setTgBusy = tgBusyState[1];
+
+		var tgSyncedRef = React.useRef(false);
+		React.useEffect(
+			function () {
+				if (telegram.data && !tgSyncedRef.current) {
+					tgSyncedRef.current = true;
+					setTgDraft({
+						bot_token: "",
+						chat_id: String(telegram.data.chat_id || ""),
+						lead_seconds: String(
+							telegram.data.lead_seconds != null
+								? telegram.data.lead_seconds
+								: 180,
+						),
+					});
+				}
+			},
+			[telegram.data],
+		);
+
+		function saveTelegramConfig(ev) {
+			ev.preventDefault();
+			setTgBusy("save");
+			var payload = {
+				chat_id: String(tgDraft.chat_id || "").trim(),
+				lead_seconds: Number(tgDraft.lead_seconds || 0),
+			};
+			if (String(tgDraft.bot_token || "").trim()) {
+				payload.bot_token = String(tgDraft.bot_token).trim();
+			}
+			SDK.fetchJSON(API + "/copilot/telegram", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(payload),
+			})
+				.then(function (res) {
+					setTgDraft({
+						bot_token: "",
+						chat_id: String((res && res.chat_id) || payload.chat_id),
+						lead_seconds: String(
+							res && res.lead_seconds != null
+								? res.lead_seconds
+								: payload.lead_seconds,
+						),
+					});
+					flash(
+						res && res.verified
+							? "Telegram lead-time updated."
+							: "Telegram credentials saved. Click Send test message to verify before enabling Co-Pilot.",
+						false,
+					);
+					reload();
+				})
+				.catch(function (err) {
+					flash("Telegram save failed: " + explainError(err), true);
+				})
+				.finally(function () {
+					setTgBusy("");
+				});
+		}
+
+		function testTelegramConfig() {
+			setTgBusy("test");
+			SDK.fetchJSON(API + "/copilot/telegram/test", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: "{}",
+			})
+				.then(function () {
+					flash(
+						"Test message delivered to Telegram. Co-Pilot mode is now unlocked.",
+						false,
+					);
+					reload();
+				})
+				.catch(function (err) {
+					flash("Telegram test failed: " + explainError(err), true);
+					reload();
+				})
+				.finally(function () {
+					setTgBusy("");
+				});
+		}
 
 		function toggleExecutionMode() {
 			if (!settings.data) {
@@ -198,6 +294,18 @@
 			}
 			var nextMode =
 				settings.data.execution_mode === "copilot" ? "auto" : "copilot";
+			var tgVerified = Boolean(
+				(telegram.data && telegram.data.verified) ||
+					(settings.data && settings.data.telegram_verified),
+			);
+			if (nextMode === "copilot" && !tgVerified) {
+				flash(
+					"Verify your Telegram bot in the Co-Pilot tab first before enabling Co-Pilot mode.",
+					true,
+				);
+				setActiveTab("copilot");
+				return;
+			}
 			var curProf = settings.data.profile || "standard";
 			SDK.fetchJSON(API + "/settings/guardrails", {
 				method: "POST",
@@ -566,24 +674,29 @@
 				),
 			]),
 			h("div", { key: "act", className: "q-actions" }, [
-				h(
-					"button",
-					{
-						key: "mode-btn",
-						type: "button",
-						className:
-							settings.data && settings.data.execution_mode === "copilot"
-								? "q-btn q-btn-primary"
-								: "q-btn",
-						disabled: !settings.data,
-						onClick: toggleExecutionMode,
-						title:
-							"Switch between Autonomous execution and Co-Pilot mode (signals + sizing only)",
-					},
-					settings.data && settings.data.execution_mode === "copilot"
-						? "Co-Pilot mode: ON"
-						: "Mode: Auto",
-				),
+				(function () {
+					var isCoPilot =
+						settings.data && settings.data.execution_mode === "copilot";
+					var tgOk = Boolean(
+						(telegram.data && telegram.data.verified) ||
+							(settings.data && settings.data.telegram_verified),
+					);
+					return h(
+						"button",
+						{
+							key: "mode-btn",
+							type: "button",
+							className: isCoPilot ? "q-btn q-btn-primary" : "q-btn",
+							disabled: !settings.data || (!isCoPilot && !tgOk),
+							onClick: toggleExecutionMode,
+							title:
+								!isCoPilot && !tgOk
+									? "Verify your Telegram bot in the Co-Pilot tab to unlock Co-Pilot mode"
+									: "Switch between Autonomous execution and Co-Pilot mode (Telegram alerts only)",
+						},
+						isCoPilot ? "Co-Pilot: ON" : "Mode: Auto",
+					);
+				})(),
 				h(
 					"button",
 					{
@@ -743,8 +856,21 @@
 		]);
 
 		// Navigation tabs
+		var sigListAll =
+			copilot.data && Array.isArray(copilot.data.signals)
+				? copilot.data.signals
+				: [];
+		var pendingSigCount = sigListAll.filter(function (item) {
+			return item.status === "pending";
+		}).length;
 		var tabs = [
 			{ id: "overview", label: "Overview" },
+			{
+				id: "copilot",
+				label:
+					"Co-Pilot" +
+					(pendingSigCount > 0 ? " (" + pendingSigCount + ")" : ""),
+			},
 			{ id: "workspaces", label: "Workspaces (" + wsList.length + ")" },
 			{ id: "rsi", label: "RSI & Macro" },
 			{ id: "trades", label: "Trades (" + tradeList.length + ")" },
@@ -992,16 +1118,242 @@
 			]);
 		}
 
-		function renderCoPilotPanel() {
+		function renderCoPilotTab() {
 			var isCoPilot =
 				settings.data && settings.data.execution_mode === "copilot";
+			var tg = telegram.data || {};
+			var tgConfigured = Boolean(tg.configured);
+			var tgVerified = Boolean(tg.verified);
 			var sigList =
 				copilot.data && Array.isArray(copilot.data.signals)
 					? copilot.data.signals
 					: [];
-			if (!isCoPilot && sigList.length === 0) return null;
 
-			return h("div", { key: "cp-card", className: "q-panel" }, [
+			var setupPanel = h("div", { key: "cp-tg", className: "q-panel" }, [
+				h("div", { key: "cph", className: "q-panel-head" }, [
+					h(
+						"h3",
+						{ key: "cpt", className: "q-panel-title" },
+						"Telegram bot notifications",
+					),
+					h(
+						"span",
+						{
+							key: "cpst",
+							className:
+								"q-pill " + (tgVerified ? "q-pill-primary" : "q-pill-danger"),
+						},
+						tgVerified ? "Verified" : "Verification required",
+					),
+				]),
+				h("div", { key: "tgkv", className: "q-kv-list" }, [
+					KvRow({
+						k: "tg-mode",
+						label: "Execution mode",
+						value: isCoPilot
+							? "Co-Pilot (Telegram alerts, zero auto orders)"
+							: "Autonomous (direct execution)",
+					}),
+					KvRow({
+						k: "tg-tok",
+						label: "Saved bot token",
+						value: tg.bot_token_masked || "Not configured",
+					}),
+					KvRow({
+						k: "tg-ver",
+						label: "Last verified",
+						value:
+							tgVerified && tg.verified_at ? shortUtc(tg.verified_at) : "Never",
+					}),
+				]),
+				h("ol", { key: "steps", className: "q-steps" }, [
+					h("li", { key: "s1", className: "q-step" }, [
+						h("span", { key: "n", className: "q-step-num" }, "1"),
+						h("div", { key: "b", className: "q-step-body" }, [
+							h(
+								"span",
+								{ key: "t", className: "q-step-title" },
+								"Create your personal bot via @BotFather",
+							),
+							h(
+								"span",
+								{ key: "d", className: "q-step-desc" },
+								"Open @BotFather in Telegram, send /newbot, set a name and username, then copy the Bot Token.",
+							),
+						]),
+					]),
+					h("li", { key: "s2", className: "q-step" }, [
+						h("span", { key: "n", className: "q-step-num" }, "2"),
+						h("div", { key: "b", className: "q-step-body" }, [
+							h(
+								"span",
+								{ key: "t", className: "q-step-title" },
+								"Start a chat with your new bot",
+							),
+							h(
+								"span",
+								{ key: "d", className: "q-step-desc" },
+								"Open your bot link and press Start (or send /start). Telegram blocks bots from messaging users first.",
+							),
+						]),
+					]),
+					h("li", { key: "s3", className: "q-step" }, [
+						h("span", { key: "n", className: "q-step-num" }, "3"),
+						h("div", { key: "b", className: "q-step-body" }, [
+							h(
+								"span",
+								{ key: "t", className: "q-step-title" },
+								"Find your numeric Chat ID",
+							),
+							h(
+								"span",
+								{ key: "d", className: "q-step-desc" },
+								"Message @userinfobot in Telegram to get your ID (or add your bot to a private group and use the negative group ID).",
+							),
+						]),
+					]),
+					h("li", { key: "s4", className: "q-step" }, [
+						h("span", { key: "n", className: "q-step-num" }, "4"),
+						h("div", { key: "b", className: "q-step-body" }, [
+							h(
+								"span",
+								{ key: "t", className: "q-step-title" },
+								"Save and send a live test message",
+							),
+							h(
+								"span",
+								{ key: "d", className: "q-step-desc" },
+								"One verified setup powers Co-Pilot across every workspace. Co-Pilot stays locked until the test message succeeds.",
+							),
+						]),
+					]),
+				]),
+				h(
+					"form",
+					{
+						key: "tgform",
+						onSubmit: saveTelegramConfig,
+						style: { display: "flex", flexDirection: "column", gap: "10px" },
+					},
+					[
+						h("div", { key: "tgf", className: "q-form-grid" }, [
+							h("label", { key: "tok", className: "q-field" }, [
+								"Bot token",
+								h("input", {
+									className: "q-input",
+									type: "password",
+									autoComplete: "off",
+									placeholder: tgConfigured
+										? (tg.bot_token_masked || "Saved") + " (blank = keep)"
+										: "123456789:AAH...",
+									value: tgDraft.bot_token,
+									onChange: function (e) {
+										setTgDraft(
+											Object.assign({}, tgDraft, { bot_token: e.target.value }),
+										);
+									},
+								}),
+							]),
+							h("label", { key: "cid", className: "q-field" }, [
+								"Chat ID",
+								h("input", {
+									className: "q-input",
+									type: "text",
+									placeholder: "e.g. 123456789 or -100...",
+									value: tgDraft.chat_id,
+									onChange: function (e) {
+										setTgDraft(
+											Object.assign({}, tgDraft, { chat_id: e.target.value }),
+										);
+									},
+								}),
+							]),
+							h("label", { key: "lead", className: "q-field" }, [
+								"Pre-close lead warning (M5+)",
+								h(
+									"select",
+									{
+										className: "q-select",
+										value: tgDraft.lead_seconds,
+										onChange: function (e) {
+											setTgDraft(
+												Object.assign({}, tgDraft, {
+													lead_seconds: e.target.value,
+												}),
+											);
+										},
+									},
+									[
+										h(
+											"option",
+											{ key: "l0", value: "0" },
+											"Off (confirmed close only)",
+										),
+										h(
+											"option",
+											{ key: "l60", value: "60" },
+											"60s before candle close",
+										),
+										h(
+											"option",
+											{ key: "l180", value: "180" },
+											"3 min before close (recommended)",
+										),
+										h(
+											"option",
+											{ key: "l300", value: "300" },
+											"5 min before close",
+										),
+									],
+								),
+							]),
+						]),
+						h("div", { key: "tgact", className: "q-actions" }, [
+							h(
+								"button",
+								{
+									key: "save",
+									type: "submit",
+									className: "q-btn q-btn-primary",
+									disabled: tgBusy !== "",
+								},
+								tgBusy === "save" ? "Saving..." : "Save settings",
+							),
+							h(
+								"button",
+								{
+									key: "test",
+									type: "button",
+									className: "q-btn",
+									disabled: !tgConfigured || tgBusy !== "",
+									onClick: testTelegramConfig,
+									title: tgConfigured
+										? "Send a live Telegram test message and unlock Co-Pilot"
+										: "Save your Bot Token and Chat ID first",
+								},
+								tgBusy === "test" ? "Sending test..." : "Send test message",
+							),
+							h(
+								"button",
+								{
+									key: "mode",
+									type: "button",
+									className: isCoPilot ? "q-btn" : "q-btn q-btn-primary",
+									disabled: !settings.data || (!isCoPilot && !tgVerified),
+									onClick: toggleExecutionMode,
+									title:
+										!isCoPilot && !tgVerified
+											? "Pass the Telegram test first to unlock Co-Pilot"
+											: "Toggle Co-Pilot mode",
+								},
+								isCoPilot ? "Switch to Auto mode" : "Enable Co-Pilot mode",
+							),
+						]),
+					],
+				),
+			]);
+
+			var signalsPanel = h("div", { key: "cp-card", className: "q-panel" }, [
 				h("div", { key: "cph", className: "q-panel-head" }, [
 					h(
 						"h3",
@@ -1018,6 +1370,11 @@
 						isCoPilot ? "Co-Pilot active" : "Auto mode",
 					),
 				]),
+				h(
+					"div",
+					{ key: "cpnote", className: "q-callout" },
+					"Two-stage timing: on M5+ timeframes, Co-Pilot sends a [PRE-ALERT] ahead of bar close so you can open MT5 and pre-size the lot, followed by a [CONFIRMED ENTRY] at candle close with exact Entry, SL, TP, and Lot. Manual fills are still recorded automatically for RSI.",
+				),
 				sigList.length
 					? h(
 							"div",
@@ -1040,7 +1397,7 @@
 								h(
 									"tbody",
 									{ key: "tb" },
-									sigList.slice(0, 6).map(function (sig) {
+									sigList.slice(0, 20).map(function (sig) {
 										var pending = sig.status === "pending";
 										return h("tr", { key: sig.id }, [
 											h("td", { key: "s" }, [
@@ -1126,8 +1483,15 @@
 					: h(
 							"div",
 							{ key: "cpe", className: "q-empty text-text-secondary" },
-							"Co-Pilot is listening on closed bars. Ready-to-execute setups with exact lot, SL, and TP will appear here without placing automated orders.",
+							isCoPilot
+								? "Co-Pilot is listening on closed bars. Ready-to-execute setups with exact lot, SL, and TP will arrive on Telegram and appear here."
+								: "Verify your Telegram bot and enable Co-Pilot mode to receive manual trade setups here.",
 						),
+			]);
+
+			return h("div", { key: "cp-grid", className: "q-grid-2" }, [
+				setupPanel,
+				signalsPanel,
 			]);
 		}
 
@@ -1196,6 +1560,17 @@
 								"% / " +
 								fmtNum(s.kill_dd_pct, 1) +
 								"%"
+							: "-",
+					}),
+					KvRow({
+						k: "closs",
+						label: "Max positions / Max consec losses",
+						value: s
+							? String(s.max_positions || 1) +
+								" / " +
+								(Number(s.max_consec_losses) > 0
+									? String(s.max_consec_losses) + " (auto-halt)"
+									: "Off")
 							: "-",
 					}),
 					targetPct > 0
@@ -1272,8 +1647,12 @@
 												daily_dd_pct: String(s.daily_dd_pct || 3.0),
 												weekly_dd_pct: String(s.weekly_dd_pct || 8.0),
 												kill_dd_pct: String(s.kill_dd_pct || 20.0),
-												max_positions: String(s.max_positions || 1),
-												max_consec_losses: String(s.max_consec_losses || 3),
+												max_positions: String(
+													s.max_positions != null ? s.max_positions : 1,
+												),
+												max_consec_losses: String(
+													s.max_consec_losses != null ? s.max_consec_losses : 3,
+												),
 												dd_mode: String(s.dd_mode || "trailing"),
 												profit_target_pct: String(s.profit_target_pct || 0),
 												reset_initial_equity: false,
@@ -1411,6 +1790,42 @@
 											},
 										}),
 									]),
+									h("label", { key: "mcl", className: "q-field" }, [
+										"Max consec losses (0=off)",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											min: "0",
+											max: "20",
+											step: "1",
+											value: guardDraft.max_consec_losses,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														max_consec_losses: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
+									h("label", { key: "mpos", className: "q-field" }, [
+										"Max open positions",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											min: "1",
+											max: "10",
+											step: "1",
+											value: guardDraft.max_positions,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														max_positions: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
 								]),
 								h("div", { key: "ga", className: "q-actions" }, [
 									h(
@@ -1453,7 +1868,6 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
-						renderCoPilotPanel(),
 						renderSamplingLadder(),
 						h("div", { key: "gate-card", className: "q-panel" }, [
 							h("div", { key: "gh", className: "q-panel-head" }, [
@@ -1671,6 +2085,8 @@
 					],
 				),
 			]);
+		} else if (activeTab === "copilot") {
+			tabContent = renderCoPilotTab();
 		} else if (activeTab === "workspaces") {
 			tabContent = h(
 				"div",
@@ -2144,7 +2560,6 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
-						renderCoPilotPanel(),
 						renderSamplingLadder(),
 						h("div", { key: "cyc-panel", className: "q-panel" }, [
 							h(

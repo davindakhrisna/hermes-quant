@@ -5,10 +5,194 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+func maskSecret(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 10 {
+		return "****"
+	}
+	return s[:6] + "..." + s[len(s)-4:]
+}
+
+func (s *Server) getTelegramConfig(w http.ResponseWriter, r *http.Request) {
+	var token, chatID string
+	var verified bool
+	var verifiedAt *time.Time
+	var leadSeconds int
+	err := s.pool.QueryRow(r.Context(), `
+		SELECT bot_token, chat_id, verified, verified_at, lead_seconds
+		FROM telegram_config WHERE id = 1`).
+		Scan(&token, &chatID, &verified, &verifiedAt, &leadSeconds)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	out := map[string]any{
+		"configured":       token != "" && chatID != "",
+		"bot_token_masked": maskSecret(token),
+		"chat_id":          chatID,
+		"verified":         verified,
+		"lead_seconds":     leadSeconds,
+	}
+	if verifiedAt != nil {
+		out["verified_at"] = verifiedAt.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) getTelegramRuntime(w http.ResponseWriter, r *http.Request) {
+	var token, chatID string
+	var verified bool
+	var leadSeconds int
+	err := s.pool.QueryRow(r.Context(), `
+		SELECT bot_token, chat_id, verified, lead_seconds
+		FROM telegram_config WHERE id = 1`).
+		Scan(&token, &chatID, &verified, &leadSeconds)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bot_token":    token,
+		"chat_id":      chatID,
+		"verified":     verified,
+		"lead_seconds": leadSeconds,
+	})
+}
+
+func (s *Server) saveTelegramConfig(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		BotToken    string `json:"bot_token"`
+		ChatID      string `json:"chat_id"`
+		LeadSeconds *int   `json:"lead_seconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	newToken := strings.TrimSpace(body.BotToken)
+	newChat := strings.TrimSpace(body.ChatID)
+	lead := -1
+	if body.LeadSeconds != nil {
+		if *body.LeadSeconds < 0 || *body.LeadSeconds > 600 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: lead_seconds must be 0..600"))
+			return
+		}
+		lead = *body.LeadSeconds
+	}
+
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+
+	var curToken, curChat string
+	var curVerified bool
+	var curLead int
+	if err := tx.QueryRow(r.Context(), `
+		SELECT bot_token, chat_id, verified, lead_seconds
+		FROM telegram_config WHERE id = 1 FOR UPDATE`).
+		Scan(&curToken, &curChat, &curVerified, &curLead); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	finalToken := curToken
+	if newToken != "" {
+		finalToken = newToken
+	}
+	finalChat := curChat
+	if newChat != "" {
+		finalChat = newChat
+	}
+	finalLead := curLead
+	if lead >= 0 {
+		finalLead = lead
+	}
+	if finalToken == "" || finalChat == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: bot_token and chat_id are required"))
+		return
+	}
+	credsChanged := finalToken != curToken || finalChat != curChat
+	finalVerified := curVerified && !credsChanged
+	if credsChanged {
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE telegram_config
+			SET bot_token = $1, chat_id = $2, verified = false, verified_at = NULL,
+			    lead_seconds = $3, updated_at = now()
+			WHERE id = 1`, finalToken, finalChat, finalLead); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		// Never leave Co-Pilot running on unverified credentials.
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE account_guardrails SET execution_mode = 'auto', updated_at = now()
+			WHERE account_id = 1 AND execution_mode = 'copilot'`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	} else {
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE telegram_config
+			SET lead_seconds = $1, updated_at = now()
+			WHERE id = 1`, finalLead); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured":       true,
+		"bot_token_masked": maskSecret(finalToken),
+		"chat_id":          finalChat,
+		"verified":         finalVerified,
+		"lead_seconds":     finalLead,
+	})
+}
+
+func (s *Server) markTelegramVerified(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Verified bool `json:"verified"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.Verified {
+		if _, err := s.pool.Exec(r.Context(), `
+			UPDATE telegram_config SET verified = true, verified_at = now(), updated_at = now()
+			WHERE id = 1 AND bot_token <> '' AND chat_id <> ''`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	} else {
+		if _, err := s.pool.Exec(r.Context(), `
+			UPDATE telegram_config SET verified = false, verified_at = NULL, updated_at = now()
+			WHERE id = 1`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if _, err := s.pool.Exec(r.Context(), `
+			UPDATE account_guardrails SET execution_mode = 'auto', updated_at = now()
+			WHERE account_id = 1 AND execution_mode = 'copilot'`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	s.getTelegramConfig(w, r)
+}
 
 func (s *Server) listCopilotSignals(w http.ResponseWriter, r *http.Request) {
 	limit := 30

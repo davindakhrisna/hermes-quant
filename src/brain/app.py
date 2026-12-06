@@ -276,6 +276,30 @@ def rag_retract(payload: dict) -> dict:
     )
 
 
+def test_telegram(_payload: dict) -> dict:
+    cfg = core_client.telegram_runtime()
+    token = str(cfg.get("bot_token") or "").strip()
+    chat_id = str(cfg.get("chat_id") or "").strip()
+    if not token or not chat_id:
+        raise ValueError("Save your Telegram Bot Token and Chat ID first")
+    ok, err = core_client.send_telegram_message(
+        token,
+        chat_id,
+        "<b>Hermes Quant Co-Pilot</b>\n"
+        "Connection verified. Co-Pilot signals and RSI alerts will be delivered here.",
+    )
+    if not ok:
+        core_client.mark_telegram_verified(False)
+        raise ValueError(err or "Telegram verification failed")
+    updated = core_client.mark_telegram_verified(True)
+    return {
+        "ok": True,
+        "verified": bool(updated.get("verified")),
+        "verified_at": updated.get("verified_at"),
+        "message": "Test message delivered to Telegram. Co-Pilot mode is unlocked.",
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hermes-quant-brain/" + VERSION
 
@@ -332,6 +356,7 @@ class Handler(BaseHTTPRequestHandler):
             "/rag/ingest": rag_ingest,
             "/rag/retract": rag_retract,
             "/rsi/propose-draft": lambda p: propose_draft_via_gate(core_client, p),
+            "/copilot/telegram/test": test_telegram,
         }
         handler = routes.get(self.path)
         if handler is None:

@@ -302,6 +302,7 @@ def manage_open_positions(
 
 def main() -> int:
     last_acted: int | None = None
+    last_pre_alerted: int | None = None
     last_review = 0.0
     last_proposal = 0.0
     last_rsi = 0.0
@@ -430,8 +431,20 @@ def main() -> int:
                 )
                 if intent is not None:
                     if execution_mode == "copilot":
-                        # Co-Pilot Mode: publish actionable signal & alert only,
+                        # Co-Pilot Mode: publish actionable signal & Telegram alert only,
                         # NEVER calling /api/intents or MT5 order_send.
+                        # Hard gate: refuse to emit unless Telegram is live-verified.
+                        try:
+                            tg = core_client.telegram_runtime()
+                        except (OSError, ValueError, KeyError, RuntimeError):
+                            tg = {"verified": False}
+                        if not tg.get("verified"):
+                            print(
+                                "runner: [co-pilot] blocked — Telegram bot not verified",
+                                flush=True,
+                            )
+                            time.sleep(interval)
+                            continue
                         entry_px = (
                             float(tick["ask"])
                             if (tick and intent["side"] == "buy" and tick.get("ask"))
@@ -456,12 +469,25 @@ def main() -> int:
                             "rationale": f"{workspace.get('strategy_family')} bar={last_ts}",
                         }
                         core_client.record_copilot_signal(sig_payload)
-                        core_client.send_alert(
-                            f"CO-PILOT {sig_payload['side'].upper()} {sig_payload['symbol']} ({sig_payload['timeframe']}) "
-                            f"vol={sig_payload['volume']} risk={sig_payload['risk_pct']}% "
-                            f"entry={sig_payload['entry_price']} SL={sig_payload['sl']} TP={sig_payload['tp']}",
-                            severity="info",
+                        side_tag = sig_payload["side"].upper()
+                        msg = (
+                            f"[CONFIRMED ENTRY] {side_tag} {sig_payload['symbol']} "
+                            f"({sig_payload['timeframe']})\n"
+                            f"Volume: {sig_payload['volume']} lot (Risk {sig_payload['risk_pct']}%)\n"
+                            f"Entry: {sig_payload['entry_price']}\n"
+                            f"SL: {sig_payload['sl']} | TP: {sig_payload['tp']}\n"
+                            f"Strategy: {workspace.get('strategy_family')}"
                         )
+                        ok, err = core_client.send_telegram_message(
+                            str(tg.get("bot_token") or ""),
+                            str(tg.get("chat_id") or ""),
+                            msg,
+                        )
+                        if not ok:
+                            print(
+                                f"runner: [co-pilot] telegram send failed ({err})",
+                                flush=True,
+                            )
                         print(
                             f"runner: [co-pilot] {sig_payload['side']} {sig_payload['symbol']} vol={sig_payload['volume']} bar={last_ts}",
                             flush=True,
@@ -484,6 +510,130 @@ def main() -> int:
                                 last_acted = last_ts
                             else:
                                 raise
+            elif (
+                execution_mode == "copilot"
+                and current.get("allow_live")
+                and not current.get("halted")
+                and current.get("open_positions", 0) == 0
+            ):
+                # Stage 1 Pre-Close Lead Warning (M5+): alert user before the
+                # forming candle closes so MT5 is already open & lot-sized.
+                tf = str(workspace.get("timeframe", "")).upper()
+                span = TIMEFRAME_SECONDS.get(tf, 0)
+                if span >= 300:
+                    try:
+                        tg = core_client.telegram_runtime()
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        tg = {"verified": False}
+                    lead_sec = int(tg.get("lead_seconds") or 0)
+                    forming_open_ts = last_ts + span
+                    sec_left = (last_ts + 2 * span) - int(time.time())
+                    if (
+                        tg.get("verified")
+                        and lead_sec > 0
+                        and 10 <= sec_left <= min(lead_sec, span - 15)
+                        and last_pre_alerted != forming_open_ts
+                    ):
+                        try:
+                            forming_snap = core_client.bars(
+                                workspace["symbol"],
+                                workspace["timeframe"],
+                                500,
+                                include_forming=True,
+                            )
+                            if forming_snap and int(forming_snap[-1]["ts"]) > last_ts:
+                                pre_sig = signal_for(forming_snap, strategy)
+                                if pre_sig != 0:
+                                    spec = parse_strategy_spec(
+                                        workspace.get("params"),
+                                        workspace.get("strategy_family")
+                                        or "donchian-breakout",
+                                    )
+                                    if (
+                                        spec.regime_filter.macro_bias_mode
+                                        == "filter_opposing"
+                                    ):
+                                        try:
+                                            macro_snap = core_client.macro_bias(
+                                                str(
+                                                    workspace.get("instrument")
+                                                    or "BTCUSD"
+                                                )
+                                            )
+                                        except (
+                                            OSError,
+                                            ValueError,
+                                            KeyError,
+                                            RuntimeError,
+                                        ):
+                                            macro_snap = None
+                                        pre_sig, _ = apply_macro_bias_filter(
+                                            pre_sig,
+                                            macro_snap,
+                                            mode=spec.regime_filter.macro_bias_mode,
+                                            threshold=spec.regime_filter.macro_bias_threshold,
+                                        )
+                                if pre_sig != 0:
+                                    symbol = core_client.symbol(workspace["symbol"])
+                                    stop_dist = strategy.stop_distance(
+                                        to_bars(forming_snap)
+                                    )
+                                    try:
+                                        tick = core_client.price(workspace["symbol"])
+                                    except (
+                                        OSError,
+                                        ValueError,
+                                        KeyError,
+                                        RuntimeError,
+                                    ):
+                                        tick = None
+                                    est = build_intent(
+                                        workspace,
+                                        current,
+                                        symbol,
+                                        tick,
+                                        strategy,
+                                        stop_dist,
+                                        forming_open_ts,
+                                        pre_sig,
+                                        float(forming_snap[-1]["close"]),
+                                        effective_risk_pct(workspace, guardrails),
+                                    )
+                                    if est is not None:
+                                        est_side = est["side"].upper()
+                                        mins = sec_left // 60
+                                        rem = sec_left % 60
+                                        eta = (
+                                            f"{mins}m {rem}s" if mins > 0 else f"{rem}s"
+                                        )
+                                        pre_msg = (
+                                            f"[PRE-ALERT ~{eta} to close] "
+                                            f"Possible {est_side} {workspace['symbol']} ({tf})\n"
+                                            f"Prep Volume: {est['volume']} lot (Risk {est['risk_pct']}%)\n"
+                                            f"Est. SL: {est['sl']} | Est. TP: {est['tp']}\n"
+                                            f"Wait for [CONFIRMED ENTRY] at candle close."
+                                        )
+                                        ok, err = core_client.send_telegram_message(
+                                            str(tg.get("bot_token") or ""),
+                                            str(tg.get("chat_id") or ""),
+                                            pre_msg,
+                                        )
+                                        if ok:
+                                            last_pre_alerted = forming_open_ts
+                                            print(
+                                                f"runner: [co-pilot] pre-alert sent {est_side} {workspace['symbol']} eta={eta}",
+                                                flush=True,
+                                            )
+                                        else:
+                                            print(
+                                                f"runner: [co-pilot] pre-alert failed ({err})",
+                                                flush=True,
+                                            )
+                        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                            print(
+                                f"runner: [co-pilot] pre-alert skipped ({exc})",
+                                flush=True,
+                            )
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             print(f"runner: {exc}", flush=True)
         time.sleep(interval)

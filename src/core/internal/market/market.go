@@ -108,11 +108,18 @@ func (c *Client) Account(ctx context.Context) (Account, error) {
 }
 
 func (c *Client) Bars(ctx context.Context, symbol, timeframe string, count int) ([]Bar, error) {
+	return c.BarsOpts(ctx, symbol, timeframe, count, false)
+}
+
+func (c *Client) BarsOpts(ctx context.Context, symbol, timeframe string, count int, includeForming bool) ([]Bar, error) {
 	var out struct {
 		Bars []Bar `json:"bars"`
 	}
 	path := fmt.Sprintf("/bars?symbol=%s&timeframe=%s&count=%d",
 		url.QueryEscape(symbol), url.QueryEscape(timeframe), count)
+	if includeForming {
+		path += "&include_forming=1"
+	}
 	err := c.get(ctx, path, &out)
 	return out.Bars, err
 }

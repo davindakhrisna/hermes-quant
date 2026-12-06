@@ -247,6 +247,43 @@ def dismiss_copilot_signal(signal_id: int) -> dict:
     return _post(f"/api/copilot/signals/{signal_id}/dismiss", {})
 
 
+@router.get("/copilot/telegram")
+def copilot_telegram_get() -> dict:
+    return _get("/api/copilot/telegram")
+
+
+@router.post("/copilot/telegram")
+def copilot_telegram_save(payload: dict) -> dict:
+    return _post("/api/copilot/telegram", dict(payload or {}))
+
+
+@router.post("/copilot/telegram/test")
+def copilot_telegram_test() -> dict:
+    url = BRAIN_URL.rstrip("/") + "/copilot/telegram/test"
+    request = urllib.request.Request(
+        url,
+        data=b"{}",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15.0) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=503, detail=f"brain service unavailable: {exc}"
+        ) from exc
+
+
 @router.post("/halt")
 def halt(payload: dict) -> dict:
     reason = str(payload.get("reason") or "manual dashboard halt")
