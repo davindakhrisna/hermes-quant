@@ -24,7 +24,7 @@ if ! grep -q "quant-rsi-cycle" <<<"$existing"; then
 		--skill strategy-architect \
 		--skill risk-auditor \
 		--skill usd-instrument-playbooks \
-		"Call quant_rsi_pending with min_sample=30. If pending is false, stop immediately and reply 'NOOP: <reason>'. If pending is true, execute the full strategy-architect workflow (diagnosis, falsification recall, StrategySpec v2 hypothesis, quant_backtest_wfo + 15% perturbation check), then audit with risk-auditor, and call quant_propose_draft ONLY when risk-auditor returns PASS. Never activate workspaces or place orders."
+		"Call quant_rsi_pending with min_sample=15 (Phased RSI Ladder: 15->35->75->120->160->200). If pending is false, stop immediately and reply 'NOOP: <reason>'. If pending is true, execute the full strategy-architect workflow (diagnosis, falsification recall, StrategySpec v2 hypothesis targeting WR/RR + positive R-expectancy, quant_backtest_wfo + 15% perturbation check), then audit with risk-auditor, and call quant_propose_draft ONLY when risk-auditor returns PASS. Never activate workspaces or place orders."
 	echo "setup-cron: created quant-rsi-cycle"
 else
 	echo "setup-cron: quant-rsi-cycle already exists"
@@ -61,9 +61,16 @@ policy = {
 }
 changed = False
 for job in data.get("jobs", []):
-    want = policy.get(job.get("name", ""))
+    name = job.get("name", "")
+    want = policy.get(name)
     if want and job.get("enabled_toolsets") != want:
         job["enabled_toolsets"] = want
+        changed = True
+    if name == "quant-rsi-cycle" and "min_sample=30" in str(job.get("prompt", "")):
+        job["prompt"] = str(job["prompt"]).replace(
+            "min_sample=30",
+            "min_sample=15 (Phased RSI Ladder: 15->35->75->120->160->200)",
+        )
         changed = True
 if changed:
     p.write_text(json.dumps(data, indent=2) + "\n")

@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException
 router = APIRouter()
 
 CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
+BRAIN_URL = os.environ.get("BRAIN_URL", "http://brain:8081")
 CORE_ADMIN_TOKEN = os.environ.get("CORE_ADMIN_TOKEN", "")
 
 
@@ -87,6 +88,27 @@ def close_all_positions() -> dict:
 @router.get("/cycles")
 def cycles() -> dict:
     return _get("/api/rsi/cycles")
+
+
+@router.get("/rsi-pending")
+def rsi_pending(min_sample: int = 15) -> dict:
+    url = BRAIN_URL.rstrip("/") + f"/rsi/pending?min_sample={int(min_sample)}"
+    try:
+        with urllib.request.urlopen(url, timeout=10.0) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")
+        raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=503, detail=f"research plane unavailable: {exc}"
+        ) from exc
 
 
 @router.delete("/workspaces/{workspace_id}")

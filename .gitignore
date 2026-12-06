@@ -16,3 +16,4 @@ __pycache__/
 *.pyc
 .pytest_cache/
 dsh-trading-repo/
+.agents/

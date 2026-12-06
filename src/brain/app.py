@@ -277,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(query.get("limit", "200"))
                 self._json(200, build_market_snapshot(core_client, symbol, tf, limit))
             elif parsed.path == "/rsi/pending":
-                min_sample = int(query.get("min_sample", "30"))
+                min_sample = int(query.get("min_sample", "15"))
                 self._json(
                     200, evaluate_rsi_trigger(core_client, min_sample=min_sample)
                 )

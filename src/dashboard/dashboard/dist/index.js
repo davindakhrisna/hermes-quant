@@ -184,6 +184,7 @@
 		var positions = useJson(API + "/positions", rev);
 		var postmortems = useJson(API + "/postmortems", rev);
 		var macro = useJson(API + "/macro-bias?instrument=" + macroInst, rev);
+		var rsiPending = useJson(API + "/rsi-pending", rev);
 
 		function reload() {
 			setRev(function (n) {
@@ -731,6 +732,124 @@
 			]);
 		}
 
+		function renderSamplingLadder() {
+			var rp = rsiPending.data;
+			var ladder = rp && rp.sampling_ladder ? rp.sampling_ladder : null;
+			var milestones =
+				ladder && Array.isArray(ladder.milestones)
+					? ladder.milestones
+					: [15, 35, 75, 120, 160, 200];
+			var curN = ladder
+				? Number(ladder.current_n || 0)
+				: Number(data.trades || 0);
+			var nextM = ladder ? Number(ladder.next_milestone || 15) : 15;
+			var phaseRaw = ladder
+				? String(ladder.phase || "collecting_bootstrap")
+				: "collecting_bootstrap";
+			var phaseLabels = {
+				collecting_bootstrap: "Bootstrap (<15)",
+				fast_falsification: "Fast falsification (15-34)",
+				active_sampling: "Active RSI sampling (35-199)",
+				gate_ready: "R-gate ready (200+)",
+			};
+			var isPending = Boolean(rp && rp.pending);
+			var reasons =
+				rp && Array.isArray(rp.trigger_reasons) ? rp.trigger_reasons : [];
+			var statusBadge = isPending
+				? "RSI trigger active"
+				: rp && rp.reason === "cooldown_active"
+					? "RSI cooldown"
+					: ladder && ladder.meets_expectations
+						? "Meeting WR/RR"
+						: "Collecting";
+
+			return h("div", { key: "ladder-panel", className: "q-panel" }, [
+				h("div", { key: "lh", className: "q-panel-head" }, [
+					h(
+						"h3",
+						{ key: "lt", className: "q-panel-title" },
+						"Phased RSI sampling ladder",
+					),
+					h(
+						"span",
+						{
+							key: "ls",
+							className:
+								"q-pill " +
+								(isPending
+									? "q-pill-danger"
+									: ladder && ladder.meets_expectations
+										? "q-pill-primary"
+										: "q-pill-muted"),
+						},
+						statusBadge,
+					),
+				]),
+				h(
+					"div",
+					{ key: "lm", className: "q-ladder" },
+					milestones.map(function (m) {
+						var reached = curN >= m;
+						var isNext = !reached && m === nextM;
+						var cls =
+							"q-ladder-step" +
+							(reached ? " is-reached" : isNext ? " is-next" : "");
+						return h("div", { key: String(m), className: cls }, [
+							h("span", { key: "n", className: "q-ladder-num" }, "N=" + m),
+							h(
+								"span",
+								{ key: "t", className: "q-ladder-tag" },
+								reached
+									? "Done"
+									: isNext
+										? "Next"
+										: m === 200
+											? "Gate"
+											: "Step",
+							),
+						]);
+					}),
+				),
+				h("div", { key: "lkv", className: "q-kv-list" }, [
+					KvRow({
+						k: "lp",
+						label: "Current phase",
+						value:
+							(phaseLabels[phaseRaw] || phaseRaw) + " (" + curN + " / 200)",
+					}),
+					KvRow({
+						k: "lwr",
+						label: "Win rate (realized vs target / BE)",
+						value: ladder
+							? fmtNum(ladder.realized_wr, 1) +
+								"% vs " +
+								fmtNum(ladder.target_wr, 1) +
+								"% (BE " +
+								fmtNum(ladder.breakeven_wr, 1) +
+								"%)"
+							: "-",
+					}),
+					KvRow({
+						k: "lrr",
+						label: "Reward:Risk (realized vs target)",
+						value: ladder
+							? fmtNum(ladder.realized_rr, 2) +
+								"R vs " +
+								fmtNum(ladder.target_rr, 2) +
+								"R"
+							: "-",
+					}),
+				]),
+				reasons.length
+					? h(
+							"div",
+							{ key: "lr", className: "q-banner q-banner-danger" },
+							"Active RSI trigger: " + reasons.join(" | "),
+						)
+					: null,
+			]);
+		}
+
 		// Tab views
 		var tabContent = null;
 
@@ -743,6 +862,7 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
+						renderSamplingLadder(),
 						h("div", { key: "gate-card", className: "q-panel" }, [
 							h("div", { key: "gh", className: "q-panel-head" }, [
 								h(
@@ -1000,7 +1120,7 @@
 										key: "create-box",
 										style: {
 											paddingTop: "10px",
-											borderTop: "1px solid var(--border, currentColor)",
+											borderTop: "1px solid var(--color-border)",
 											display: "flex",
 											flexDirection: "column",
 											gap: "12px",
@@ -1431,6 +1551,7 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
+						renderSamplingLadder(),
 						h("div", { key: "cyc-panel", className: "q-panel" }, [
 							h(
 								"h3",

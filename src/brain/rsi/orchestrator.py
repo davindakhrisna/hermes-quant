@@ -33,8 +33,11 @@ from strategies.families import ALL_FAMILIES
 from strategies.validator import validate_strategy
 from strategy import make_strategy
 
-DEFAULT_MIN_SAMPLE = 30  # Fast-test tier; production M15 workspaces override to 200
+DEFAULT_MIN_SAMPLE = 15  # Phased RSI Ladder Phase 1 (fast falsification)
+CONVERGENCE_SAMPLE = 35  # Phased RSI Ladder Phase 2 (R-gate + WR/RR convergence)
+SAMPLING_MILESTONES = (15, 35, 75, 120, 160, 200)
 COOLDOWN_NEW_TRADES = 10
+POST_GATE_COOLDOWN_TRADES = 25
 
 
 def _live_trades(client, limit: int = 500) -> list[dict]:
@@ -44,13 +47,79 @@ def _live_trades(client, limit: int = 500) -> list[dict]:
         return client.trades(limit)
 
 
+def _milestone_bucket(sample_size: int) -> int:
+    bucket = 0
+    for m in SAMPLING_MILESTONES:
+        if sample_size >= m:
+            bucket = m
+    return bucket
+
+
 def _in_cooldown(cycles: list[dict], live_id: int, sample_size: int) -> bool:
-    for row in cycles:
-        if int(row.get("live_workspace_id") or 0) == live_id:
-            prev_n = int(row.get("sample_size") or 0)
-            if sample_size - prev_n < COOLDOWN_NEW_TRADES:
-                return True
-    return False
+    prev_samples = [
+        int(row.get("sample_size") or 0)
+        for row in cycles
+        if int(row.get("live_workspace_id") or 0) == live_id
+    ]
+    if not prev_samples:
+        return False
+    last_n = max(prev_samples)
+    min_gap = POST_GATE_COOLDOWN_TRADES if sample_size >= 200 else COOLDOWN_NEW_TRADES
+    return (sample_size - last_n) < min_gap
+
+
+def build_sampling_ladder(rs: list[float], workspace: dict, metrics) -> dict:
+    """Summarize Phased RSI Ladder progress (15 -> 35 -> 75 -> 120 -> 160 -> 200)."""
+    n = len(rs)
+    reached = _milestone_bucket(n)
+    next_m = next((m for m in SAMPLING_MILESTONES if n < m), 200)
+    if n < SAMPLING_MILESTONES[0]:
+        phase = "collecting_bootstrap"
+    elif n < CONVERGENCE_SAMPLE:
+        phase = "fast_falsification"
+    elif n < 200:
+        phase = "active_sampling"
+    else:
+        phase = "gate_ready"
+
+    target_wr = float(workspace.get("target_wr") or 0.0)
+    target_rr = float(workspace.get("target_rr") or 1.5)
+    breakeven_wr = round(100.0 / (1.0 + target_rr), 1) if target_rr > 0 else 50.0
+    wins = [r for r in rs if r > 0]
+    losses = [r for r in rs if r < 0]
+    realized_wr = round(100.0 * len(wins) / n, 1) if n else 0.0
+    avg_win = sum(wins) / len(wins) if wins else 0.0
+    avg_loss = abs(sum(losses) / len(losses)) if losses else 0.0
+    if wins and losses:
+        realized_rr = round(avg_win / avg_loss, 2)
+    elif wins:
+        realized_rr = round(avg_win, 2)
+    else:
+        realized_rr = 0.0
+
+    meets_wr = target_wr <= 0 or realized_wr >= target_wr
+    meets_rr = target_rr <= 0 or realized_rr == 0.0 or realized_rr >= target_rr * 0.85
+    meets_expectations = (
+        n >= SAMPLING_MILESTONES[0]
+        and metrics.expectancy_r >= TARGET_EXPECTANCY_R
+        and metrics.profit_factor >= MIN_PROFIT_FACTOR
+        and meets_wr
+        and meets_rr
+    )
+    return {
+        "milestones": list(SAMPLING_MILESTONES),
+        "current_n": n,
+        "target_n": 200,
+        "reached_milestone": reached,
+        "next_milestone": next_m,
+        "phase": phase,
+        "target_wr": round(target_wr, 1),
+        "target_rr": round(target_rr, 2),
+        "breakeven_wr": breakeven_wr,
+        "realized_wr": realized_wr,
+        "realized_rr": realized_rr,
+        "meets_expectations": meets_expectations,
+    }
 
 
 def _safe_metrics_dict(metrics) -> dict:
@@ -83,12 +152,16 @@ def evaluate_rsi_trigger(
     except (OSError, ValueError, KeyError, RuntimeError):
         cycles = []
 
+    ladder = build_sampling_ladder(rs, workspace, metrics)
+
     if _in_cooldown(cycles, live_id, metrics.n):
         return {
             "pending": False,
             "reason": "cooldown_active",
             "live_workspace_id": live_id,
             "sample_size": metrics.n,
+            "metrics": _safe_metrics_dict(metrics),
+            "sampling_ladder": ladder,
         }
 
     postmortems = client.postmortems(50)
@@ -99,18 +172,46 @@ def evaluate_rsi_trigger(
     )
 
     trigger_reasons: list[str] = []
-    if (
-        metrics.n >= min_sample
-        and metrics.expectancy_r < TARGET_EXPECTANCY_R
-        and metrics.profit_factor < MIN_PROFIT_FACTOR
-        and (
+    conv_n = max(min_sample, CONVERGENCE_SAMPLE)
+    if min_sample <= metrics.n < conv_n:
+        # Phase 1 (Fast Falsification, N=15..34): catch negative expectancy or
+        # below-breakeven win rate early so bad configs don't waste 200 trades.
+        if (
+            metrics.expectancy_r < 0.0
+            or metrics.profit_factor < 1.0
+            or ladder["realized_wr"] < ladder["breakeven_wr"]
+        ):
+            trigger_reasons.append(
+                f"fast_falsification(N={metrics.n}, E={metrics.expectancy_r:.3f}R, WR={ladder['realized_wr']:.1f}%<{ladder['breakeven_wr']:.1f}% BE)"
+            )
+    elif metrics.n >= conv_n:
+        # Phase 2 (Active Sampling & Convergence, N>=35): enforce R-gate + WR/RR targets.
+        if (
+            metrics.expectancy_r < TARGET_EXPECTANCY_R
+            or metrics.profit_factor < MIN_PROFIT_FACTOR
+        ):
+            trigger_reasons.append(
+                f"r_gate_degraded(N={metrics.n}, E={metrics.expectancy_r:.3f}R, PF={metrics.profit_factor:.2f}, last50={metrics.last_50_expectancy_r:.3f}R)"
+            )
+        if ladder["target_wr"] > 0 and ladder["realized_wr"] < ladder["target_wr"]:
+            trigger_reasons.append(
+                f"wr_below_target({ladder['realized_wr']:.1f}%<{ladder['target_wr']:.1f}%)"
+            )
+        if (
+            ladder["target_rr"] > 0
+            and ladder["realized_rr"] > 0
+            and ladder["realized_rr"] < ladder["target_rr"] * 0.85
+        ):
+            trigger_reasons.append(
+                f"rr_below_target({ladder['realized_rr']:.2f}R<{ladder['target_rr']:.2f}R)"
+            )
+        if (
             metrics.max_drawdown_pct > REVIEW_DRAWDOWN_PCT
             or metrics.last_50_expectancy_r < 0
-        )
-    ):
-        trigger_reasons.append(
-            f"r_gate_degraded(E={metrics.expectancy_r:.3f}R, PF={metrics.profit_factor:.2f}, last50={metrics.last_50_expectancy_r:.3f}R)"
-        )
+        ) and not trigger_reasons:
+            trigger_reasons.append(
+                f"drawdown_or_tail_degraded(DD={metrics.max_drawdown_pct:.1f}%, last50={metrics.last_50_expectancy_r:.3f}R)"
+            )
     if rewrite_cluster >= 3:
         trigger_reasons.append(f"postmortem_rewrite_cluster({rewrite_cluster}/10)")
 
@@ -121,6 +222,7 @@ def evaluate_rsi_trigger(
             "live_workspace_id": live_id,
             "metrics": _safe_metrics_dict(metrics),
             "postmortem_counts": pm_counts,
+            "sampling_ladder": ladder,
         }
 
     instrument = str(workspace.get("instrument") or "BTCUSD").upper()
@@ -156,6 +258,7 @@ def evaluate_rsi_trigger(
         ),
         "workspace": workspace,
         "metrics": _safe_metrics_dict(metrics),
+        "sampling_ladder": ladder,
         "postmortem_counts": pm_counts,
         "macro_bias": macro,
         "market_snapshot": snapshot,

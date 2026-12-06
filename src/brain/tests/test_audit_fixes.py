@@ -242,6 +242,85 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(rep_bad.passed)
         self.assertTrue(any("lookahead" in e for e in rep_bad.errors))
 
+    def test_phased_rsi_ladder_fast_falsification_and_convergence(self) -> None:
+        class LadderClient:
+            def __init__(self, rs: list[float], cycles: list[dict] | None = None):
+                self._rs = rs
+                self._cycles = cycles or []
+
+            def state(self):
+                return {"live_workspace_id": 1}
+
+            def workspace(self):
+                return {
+                    "id": 1,
+                    "instrument": "BTCUSD",
+                    "symbol": "BTCUSDm",
+                    "timeframe": "M5",
+                    "strategy_family": "dv-zscore-regime",
+                    "target_wr": 45.0,
+                    "target_rr": 1.6,
+                }
+
+            def trades(self, limit: int = 500, scope: str = "live"):
+                # API returns closed_at DESC
+                return [{"r_multiple": r} for r in reversed(self._rs)][:limit]
+
+            def rsi_cycles(self):
+                return self._cycles
+
+            def postmortems(self, limit: int = 50):
+                return []
+
+            def macro_bias(self, _inst: str):
+                return {"stale": True, "directional_bias": 0.0}
+
+            def bars(self, _s: str, _tf: str, _n: int):
+                return []
+
+            def price(self, _s: str):
+                return {"bid": 43500.0, "ask": 43506.0}
+
+            def symbol(self, _s: str):
+                return {"tick_size": 0.01, "digits": 2}
+
+            def knowledge_cards(self, **_kw):
+                return []
+
+        # N=14 (<15): bootstrap collecting, must NOT trigger yet
+        r14 = evaluate_rsi_trigger(LadderClient([-1.0] * 14), min_sample=15)
+        self.assertFalse(r14["pending"])
+        self.assertEqual(r14["sampling_ladder"]["phase"], "collecting_bootstrap")
+        self.assertEqual(r14["sampling_ladder"]["next_milestone"], 15)
+
+        # N=15 negative expectancy -> Phase 1 fast falsification fires!
+        r15_bad = evaluate_rsi_trigger(
+            LadderClient([-1.0] * 10 + [1.5] * 5), min_sample=15
+        )
+        self.assertTrue(r15_bad["pending"])
+        self.assertEqual(r15_bad["sampling_ladder"]["phase"], "fast_falsification")
+        self.assertTrue(
+            any("fast_falsification" in x for x in r15_bad["trigger_reasons"])
+        )
+
+        # N=15 healthy (+0.3R, 53% WR) -> stays NOOP!
+        r15_ok = evaluate_rsi_trigger(
+            LadderClient([1.5] * 8 + [-1.0] * 7), min_sample=15
+        )
+        self.assertFalse(r15_ok["pending"])
+
+        # N=35 slightly positive (+0.08R) but below target WR (45%) & R-gate (0.15R) -> Phase 2 fires!
+        # Even if an earlier cycle ran at N=15, crossing milestone 35 unlocks cooldown!
+        rs35 = [1.7] * 14 + [-1.0] * 21  # 40% WR, E=+0.08R
+        r35 = evaluate_rsi_trigger(
+            LadderClient(rs35, cycles=[{"live_workspace_id": 1, "sample_size": 15}]),
+            min_sample=15,
+        )
+        self.assertTrue(r35["pending"])
+        self.assertEqual(r35["sampling_ladder"]["phase"], "active_sampling")
+        self.assertEqual(r35["sampling_ladder"]["reached_milestone"], 35)
+        self.assertTrue(any("wr_below_target" in x for x in r35["trigger_reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

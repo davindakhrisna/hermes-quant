@@ -158,7 +158,7 @@ def quant_backtest_wfo(params: dict) -> str:
 
 
 def quant_rsi_pending(params: dict | None = None) -> str:
-    min_sample = _opt_int(params, "min_sample", 30)
+    min_sample = _opt_int(params, "min_sample", 15)
     return json.dumps(
         _brain("GET", f"/rsi/pending?min_sample={min_sample}", timeout=20.0)
     )
