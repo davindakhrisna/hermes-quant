@@ -91,6 +91,26 @@ grep '^PASSWORD=' .env
 Use those exact values at <http://127.0.0.1:9119>. After changing them:
 `docker compose --profile hermes up -d hermes` and hard-refresh the page.
 
+## Recover a workspace configuration from a backup
+
+If a workspace was deleted or a destructive run removed it, the configuration is
+still in the dumps.
+
+```bash
+bash scripts/restore.sh backups/hermes-quant-<stamp>.sql.gz recover_restore
+docker compose exec -T postgres psql -U cloudquant -d recover_restore -c \
+  "SELECT w.id, w.name, w.status, c.instrument, c.broker_symbol, c.timeframe,
+          c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr,
+          c.daily_dd_pct, c.strategy_family, c.params
+   FROM workspaces w JOIN workspace_configs c ON c.workspace_id = w.id
+   ORDER BY w.id"
+docker compose exec -T postgres psql -U cloudquant -d postgres -c "DROP DATABASE recover_restore"
+```
+
+Recreate the workspace from the dashboard (or `POST /api/workspaces`) with those
+values. Activation stays manual and requires a flat account. Configs are
+immutable, so this is a clone, not an edit.
+
 ## Data
 
 ### Never run e2e against live data
