@@ -4,6 +4,13 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# This suite truncates every table. Require an explicit opt-in so it can never
+# wipe a database that holds workspaces the operator cares about.
+if [[ "${E2E_CONFIRM:-}" != "yes" ]]; then
+  echo "e2e: destructive (truncates the database); rerun with E2E_CONFIRM=yes" >&2
+  exit 1
+fi
+
 ENV_FILE="${ENV_FILE:-$( [ -f .env ] && echo .env || echo .env.example )}"
 DC=(docker compose --env-file "$ENV_FILE")
 

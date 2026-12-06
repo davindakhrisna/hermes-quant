@@ -93,6 +93,12 @@ Use those exact values at <http://127.0.0.1:9119>. After changing them:
 
 ## Data
 
+### Never run e2e against live data
+
+`scripts/e2e.sh` truncates every table and now refuses to start without
+`E2E_CONFIRM=yes`. Take a backup first; restore it afterwards if the workspaces
+or trade history still matter.
+
 ### Verify a backup
 ```bash
 bash scripts/restore.sh backups/hermes-quant-<stamp>.sql.gz verify_restore

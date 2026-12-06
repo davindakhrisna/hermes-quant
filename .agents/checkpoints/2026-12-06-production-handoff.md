@@ -62,9 +62,10 @@ cd src/brain && python -m unittest discover -s tests -t .
 
 ## Open items
 
-- CI: shellcheck issues were fixed; confirm the next push is green.
+- CI is green (shellcheck, go vet/test, Python, compose config).
 - 24-hour soak still needs wall-clock time.
 - Outbound alerts need `ALERT_WEBHOOK_URL` from the operator.
 - E2E should eventually run against an isolated database instead of truncating
   the operator's.
 - Dashboard daily-DD field needs a visual check after refresh.
+- `e2e.sh` now requires `E2E_CONFIRM=yes`; full database isolation is still open.

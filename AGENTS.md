@@ -81,7 +81,7 @@ cd src/brain && python -m unittest discover -s tests -t .   # Python tests
 cd src/brain && ruff check .            # lint
 
 scripts/verify.sh                       # stack smoke: config, fail-loud, ports, health
-scripts/e2e.sh                          # phase 3 e2e (RESETS the local database)
+E2E_CONFIRM=yes scripts/e2e.sh          # phase 3 e2e (RESETS the local database)
 scripts/check-theme.sh                  # dashboard plugin carries no palette
 scripts/backup.sh                       # pg_dump into backups/ (keeps 7)
 ```
