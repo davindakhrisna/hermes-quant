@@ -211,6 +211,12 @@ services:
       postgres:
         condition: service_healthy
     command: ["/bin/sh", "-c", "while true; do pg_dump | gzip > \"/backups/hermes-quant-$(date -u +%Y%m%dT%H%M%SZ).sql.gz\"; ls -1t /backups/hermes-quant-*.sql.gz 2>/dev/null | tail -n +8 | xargs -r rm --; sleep 86400; done"]
+    healthcheck:
+      test: ["CMD-SHELL", "ls -1t /backups/hermes-quant-*.sql.gz >/dev/null 2>&1 && find /backups -name 'hermes-quant-*.sql.gz' -mmin -1500 | head -1 | grep -q ."]
+      interval: 60s
+      timeout: 10s
+      retries: 2
+      start_period: 10s
 
 volumes:
   qdrantdata:

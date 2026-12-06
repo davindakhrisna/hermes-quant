@@ -55,6 +55,19 @@ If Qdrant is down the cycle records `rag_error` and still evaluates the grid; if
 no candidate beats the live sandbox, no workspace is created. That is a normal
 outcome, not a failure.
 
+## Daily status
+
+```bash
+scripts/daily-summary.sh
+```
+
+Prints one line (equity, day PnL, halt, open positions, 24h trades, gate, RSI
+cycles) and sends the same line to `ALERT_WEBHOOK_URL` when it is set. A daily
+cron entry is enough; without a webhook it only prints.
+
+The `backup` container is healthy only while a dump newer than 25 hours exists,
+so the normal health probe also catches a broken backup job.
+
 ## Hermes
 
 ### Chat says gateway sidecar disconnected

@@ -170,7 +170,8 @@ executes on the MT5 account (demo or live).
 ## Operations
 
 - Backups: the `backup` service dumps the database daily into `backups/` and keeps
-  seven files; `scripts/backup.sh` does the same on demand
+  seven files; it is healthy only while a dump newer than 25 hours exists
+- `scripts/backup.sh` does the same on demand
 - Restore: `scripts/restore.sh <dump> <db_with_restore_in_name>` rebuilds a scratch
   database and reports its table count
 - Migrations: recorded in `schema_migrations`; each file runs once, in a transaction
@@ -191,6 +192,7 @@ scripts/restore.sh <dump> <scratch_db>                # verify a dump safely
 scripts/loadtest.sh 50000                             # time SQL on a scratch DB
 scripts/loadtest-api.sh 200000                        # time API endpoints against a scratch DB
 scripts/loadtest-orders.sh 200                         # stress the order path with the fake broker
+scripts/daily-summary.sh                               # one-line status, also sent via the webhook
 CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
 ```
 
