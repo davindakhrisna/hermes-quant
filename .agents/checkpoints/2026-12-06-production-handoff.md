@@ -65,6 +65,8 @@ cd src/brain && python -m unittest discover -s tests -t .
 ## Open items
 
 - CI is green (shellcheck, go vet/test, Python, compose config).
+- Family validation is committed but not yet deployed; rebuild core after the
+  current soak and rerun the isolated e2e.
 - 24-hour soak still needs wall-clock time.
 - Outbound alerts need `ALERT_WEBHOOK_URL` from the operator.
 - E2E should eventually run against an isolated database instead of truncating
