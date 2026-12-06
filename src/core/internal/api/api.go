@@ -54,6 +54,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
 	mux.HandleFunc("POST /api/intents", s.intent)
 	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
+	mux.HandleFunc("POST /api/positions/close-all", s.closeAllPositions)
 	mux.HandleFunc("POST /api/halt", s.halt)
 	mux.HandleFunc("POST /api/resume", s.resume)
 	mux.HandleFunc("POST /api/accounts/sync", s.syncNow)
@@ -818,6 +819,46 @@ func (s *Server) recordRsiCycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
+}
+
+func (s *Server) closeAllPositions(w http.ResponseWriter, r *http.Request) {
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
+		return
+	}
+	rows, err := s.pool.Query(r.Context(), "SELECT ticket FROM positions")
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	var tickets []string
+	for rows.Next() {
+		var ticket string
+		if err := rows.Scan(&ticket); err != nil {
+			rows.Close()
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		tickets = append(tickets, ticket)
+	}
+	rows.Close()
+
+	closed := 0
+	for _, ticket := range tickets {
+		id, err := strconv.ParseInt(ticket, 10, 64)
+		if err != nil {
+			continue
+		}
+		price, err := s.market.Close(r.Context(), id)
+		if err != nil {
+			continue
+		}
+		if _, err := s.gw.RecordClose(r.Context(), ticket, price, "manual"); err != nil {
+			continue
+		}
+		closed++
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"closed": closed})
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {

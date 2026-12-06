@@ -175,6 +175,7 @@ services:
       - ./data/hermes:/opt/data
       - ./src/dashboard:/opt/data/plugins/pnl:ro
       - ./src/tools-plugin:/opt/data/plugins/mt5-tools:ro
+      - ./src/skills/strategy-improver:/opt/data/skills/strategy-improver:ro
     ports:
       - "127.0.0.1:9119:9119"
       - "[::1]:9119:9119"

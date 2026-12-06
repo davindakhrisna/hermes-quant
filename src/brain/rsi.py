@@ -64,6 +64,21 @@ def candidates(bars: list, spread: float, family: str) -> list[dict]:
     return results
 
 
+def sandbox(candidate: dict, current: dict) -> tuple[bool, dict]:
+    """A candidate may only be promoted if its held-out sample is real and not
+    worse than the live configuration on the same bars."""
+    out = candidate["out_of_sample"]
+    base = current["out_of_sample"]
+    details = {
+        "candidate_expectancy_r": out["expectancy_r"],
+        "current_expectancy_r": base["expectancy_r"],
+        "candidate_n": out["n"],
+    }
+    passed = out["n"] >= 5 and out["expectancy_r"] >= base["expectancy_r"]
+    details["passed"] = passed
+    return passed, details
+
+
 def best_candidate(results: list[dict]) -> dict | None:
     """Prefer a candidate with a real out-of-sample sample; otherwise the least bad."""
     eligible = [row for row in results if row["out_of_sample"]["n"] >= 5]
@@ -118,6 +133,20 @@ def run(client, rag_module=rag) -> int:
     chosen = best_candidate(results)
     if chosen is None:
         evidence["skipped"] = "no candidate"
+        return 0
+    current = propose.evaluate(bars, spread, family, workspace.get("params") or {})
+    passed, sandbox_details = sandbox(chosen, current)
+    evidence["sandbox"] = sandbox_details
+    if not passed:
+        print(f"rsi: sandbox rejected candidate (oos {sandbox_details['candidate_expectancy_r']:.3f}R)", flush=True)
+        client.record_rsi_cycle({
+            "live_workspace_id": workspace["id"],
+            "sample_size": len(trades),
+            "win_rate": round(rate, 2),
+            "target_wr": workspace["target_wr"],
+            "evidence": evidence,
+            "candidate_config": {"strategy_family": chosen["family"], "params": chosen["params"]},
+        })
         return 0
 
     config = {

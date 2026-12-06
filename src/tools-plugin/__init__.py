@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 
 CORE_URL = os.environ.get("HERMES_QUANT_CORE_URL", "http://core:8080")
+BRAIN_URL = os.environ.get("QUANT_BRAIN_URL", "http://brain:8081")
 SESSION_ID = str(int(time.time()))
 
 
@@ -70,6 +71,33 @@ def mt5_place_order(params: dict) -> str:
         "tp": tp,
     }
     return json.dumps(_request("POST", "/api/intents", intent))
+
+
+def _brain_request(payload: dict) -> dict:
+    request = urllib.request.Request(
+        BRAIN_URL + "/backtest",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return {"error": exc.read().decode(errors="replace"), "status": exc.code}
+    except Exception as exc:  # noqa: BLE001 - tool output must stay a string
+        return {"error": str(exc)}
+
+
+def quant_backtest(params: dict) -> str:
+    payload = {
+        "symbol": str(params.get("symbol", "")),
+        "timeframe": str(params.get("timeframe", "M15")),
+        "family": str(params.get("family", "donchian-breakout")),
+        "params": params.get("params") or {},
+        "limit": int(params.get("limit", 1000)),
+    }
+    return json.dumps(_brain_request(payload))
 
 
 def mt5_positions(params: dict | None = None) -> str:
@@ -156,6 +184,25 @@ CLOSE_SCHEMA = {
     },
 }
 
+BACKTEST_SCHEMA = {
+    "name": "quant_backtest",
+    "description": (
+        "Run an offline backtest on recorded bars and return full, in-sample and "
+        "out-of-sample metrics. Read-only: it never places orders or creates workspaces."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string"},
+            "timeframe": {"type": "string", "enum": ["M1", "M5", "M15", "H1", "H4"]},
+            "family": {"type": "string", "enum": ["donchian-breakout", "mean-reversion", "scalp-momentum"]},
+            "params": {"type": "object", "additionalProperties": {"type": "number"}},
+            "limit": {"type": "integer", "minimum": 50, "maximum": 3000},
+        },
+        "required": ["symbol"],
+    },
+}
+
 HALT_SCHEMA = {
     "name": "mt5_halt",
     "description": "Halt trading immediately and flatten open positions. There is no resume tool; a human resumes from the dashboard.",
@@ -171,6 +218,7 @@ def register(ctx) -> None:
     ctx.register_tool(name="mt5_bars", toolset="trading", schema=BARS_SCHEMA, handler=mt5_bars)
     ctx.register_tool(name="mt5_place_order", toolset="trading", schema=ORDER_SCHEMA, handler=mt5_place_order)
     ctx.register_tool(name="mt5_positions", toolset="trading", schema=POSITIONS_SCHEMA, handler=mt5_positions)
+    ctx.register_tool(name="quant_backtest", toolset="trading", schema=BACKTEST_SCHEMA, handler=quant_backtest)
     ctx.register_tool(name="mt5_gate", toolset="trading", schema=GATE_SCHEMA, handler=mt5_gate)
     ctx.register_tool(name="mt5_close", toolset="trading", schema=CLOSE_SCHEMA, handler=mt5_close)
     ctx.register_tool(name="mt5_halt", toolset="trading", schema=HALT_SCHEMA, handler=mt5_halt)

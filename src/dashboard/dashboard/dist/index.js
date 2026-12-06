@@ -164,14 +164,30 @@
       }).then(reload).catch(function () {});
     }
 
+    function explain(err) {
+      var text = String(err);
+      if (text.indexOf("open positions") >= 0) {
+        return "open positions are still running — use Flatten account first";
+      }
+      return text;
+    }
+
     function activate(id) {
       SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id + "/activate", { method: "POST" })
-        .then(reload).catch(function () {});
+        .then(function () { setNotice(""); reload(); })
+        .catch(function (err) { setNotice("activate failed: " + explain(err)); });
     }
 
     function removeWorkspace(id) {
       SDK.fetchJSON("/api/plugins/pnl/workspaces/" + id, { method: "DELETE" })
-        .then(reload).catch(function () {});
+        .then(function () { setNotice(""); reload(); })
+        .catch(function (err) { setNotice("delete failed: " + explain(err)); });
+    }
+
+    function flatten() {
+      SDK.fetchJSON("/api/plugins/pnl/positions/close-all", { method: "POST" })
+        .then(function (result) { setNotice("closed " + result.closed + " position(s)"); reload(); })
+        .catch(function (err) { setNotice("flatten failed: " + String(err)); });
     }
 
     var data = state.data;
@@ -206,7 +222,8 @@
         actionButton(showDraft[0] ? "Close new workspace" : "New workspace",
           function () { setShowDraft(!showDraft[0]); }, "new"),
         actionButton("Live trading: " + (settings.data && settings.data.allow_live ? "on" : "off"),
-          toggleLive, "live")),
+          toggleLive, "live"),
+        actionButton("Flatten account", flatten, "flatten")),
 
       notice[0] ? h("div", { key: "notice", className: "text-text-secondary", style: { fontSize: "12px" } }, notice[0]) : null,
 
@@ -277,7 +294,10 @@
             "#" + w.id + " " + w.name + " · " + w.symbol + " " + w.timeframe + " · " + w.status),
           w.status === "live"
             ? h("span", { key: "live", className: "text-text-primary", style: { fontSize: "12px" } }, "live")
-            : h("span", { key: "actions" }, [
+            : h("span", {
+                key: "actions",
+                style: { display: "inline-flex", gap: "24px", marginLeft: "10px" },
+              }, [
                 actionButton("Activate", function () { activate(w.id); }, "act" + w.id),
                 actionButton("Delete", function () { removeWorkspace(w.id); }, "del" + w.id),
               ]),

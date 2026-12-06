@@ -55,6 +55,11 @@ def create_workspace(payload: dict) -> dict:
     return _post("/api/workspaces", payload)
 
 
+@router.post("/positions/close-all")
+def close_all_positions() -> dict:
+    return _post("/api/positions/close-all", {})
+
+
 @router.get("/cycles")
 def cycles() -> dict:
     return _get("/api/rsi/cycles")

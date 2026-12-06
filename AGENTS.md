@@ -62,7 +62,8 @@ src/bridge/           MT5 HTTP bridge; the only RPyC client
 src/core/             Go: gateway, risk, store, recorder, account sync, API
 src/brain/            Python: backtest, strategy, runner, evaluator, SIL, news, tests
 src/dashboard/        Hermes dashboard plugin: manifest.json, dist/, plugin_api.py
-src/tools-plugin/     Hermes agent tools: mt5_state, mt5_bars, mt5_place_order, mt5_halt
+src/tools-plugin/     Hermes agent tools: state, bars, order, close, positions, gate, halt, backtest
+src/skills/           agent skill for strategy review (mounted read-only)
 data/                 Hermes home, host artifacts
 .agents/notes/        decision records (see conventions below)
 ```

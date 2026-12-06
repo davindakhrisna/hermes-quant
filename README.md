@@ -89,7 +89,9 @@ Qdrant runs in the stack. When the live workspace has at least 30 closed trades
 and its win rate is below the configured target, the RSI loop stores the recent
 outcomes as vectors, retrieves similar contexts, evaluates a small parameter
 grid, and creates a promoted draft workspace (`created_by = rsi-agent`) with the
-best candidate. No human approval is involved in promotion. A human only turns
+best candidate, and only promotes it after an offline sandbox comparison shows
+the candidate is not worse than the live configuration on the same bars. No
+human approval is involved in promotion. A human only turns
 live trading on or off and adds, deletes or activates workspaces; configuration
 is never edited in place.
 
@@ -97,8 +99,9 @@ is never edited in place.
 
 `scripts/agent.sh "use mt5_state and report the equity"` runs a one-shot query as
 the runtime user. Tools: `mt5_state`, `mt5_bars`, `mt5_place_order` (stop loss
-required), `mt5_positions`, `mt5_close`, `mt5_gate`, `mt5_halt`. There is no
-resume tool.
+required), `mt5_positions`, `mt5_close`, `mt5_gate`, `mt5_halt`, and
+`quant_backtest` (read-only metrics from recorded bars). There is no resume tool.
+The `strategy-improver` skill ships in `src/skills` and is mounted for the agent.
 
 BYOK lives in `data/hermes/config.yaml` (provider block) and `data/hermes/.env`
 (API token). Nothing is required in the repository's `.env` for the model.

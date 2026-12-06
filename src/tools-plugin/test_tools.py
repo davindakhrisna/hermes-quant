@@ -52,6 +52,25 @@ class ToolTests(unittest.TestCase):
         tools.mt5_halt({})
         self.assertEqual(self.fake.calls[-1][2]["reason"], "agent halt")
 
+    def test_backtest_shapes_payload(self):
+        captured = {}
+
+        def fake(payload):
+            captured.update(payload)
+            return {"metrics": {"n": 1}}
+
+        original = tools._brain_request
+        tools._brain_request = fake
+        try:
+            tools.quant_backtest({"symbol": "BTCUSDm", "timeframe": "M5",
+                                  "family": "mean-reversion", "params": {"period": 20}})
+        finally:
+            tools._brain_request = original
+        self.assertEqual(captured["symbol"], "BTCUSDm")
+        self.assertEqual(captured["family"], "mean-reversion")
+        self.assertEqual(captured["params"]["period"], 20)
+        self.assertEqual(captured["limit"], 1000)
+
     def test_zero_arg_tools_accept_empty_params(self):
         tools.mt5_state({})
         tools.mt5_gate(None)
