@@ -50,7 +50,7 @@ re-run; nothing here is a claim without a probe.
 
 `scripts/e2e-isolated.sh` covers: halt ownership, weekly breaker, gate refuse and
 pass, postmortems, proposal lifecycle, workspace delete guards, DD ceiling
-rejection, real MT5 order with server-side sizing, stop-loss rejection,
+rejection, runtime per-workspace DD rejection, real MT5 order with server-side sizing, stop-loss rejection,
 idempotency and conflict, close via API, monitor exit, one-live invariant,
 reconciliation, RSI promotion, backup and restore.
 

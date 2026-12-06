@@ -29,7 +29,7 @@ Date: 2026-12-06 (UTC). Stack runs locally on this host, loopback only.
 - Health: all 10 services healthy; backup healthy only with a dump < 25 h.
 - Security: loopback only, secrets untracked, images tagged/digested.
 - Restore live tested on the real DB (14 tables, workspace survived).
-- Soak: 10 samples, 0 failures; a 60-minute soak is run separately.
+- Soak: 10 samples, 0 failures; a 60-minute soak is restarted after e2e runs.
 - Agent: Hermes one-shot used the strategy-improver skill and quant_backtest
   (returned out-of-sample n=18, expectancy -0.519R) without trading.
 

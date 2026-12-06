@@ -113,7 +113,7 @@ req POST /api/accounts/sync >/dev/null
 [[ "$(jq -r .halted <<< "$(req GET /api/state)")" == "false" ]] || fail 'resume after weekly halt failed'
 pass 'weekly halt resumed'
 
-cfg_a='{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}'
+cfg_a='{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"daily_dd_pct":5,"strategy_family":"donchian-breakout"}'
 body_a=$(printf '{"name":"A","created_by":"operator","config":%s}' "$cfg_a")
 resp=$(req POST /api/workspaces "$body_a")
 id_a=$(jq -er .id <<< "$resp")
@@ -168,7 +168,20 @@ pass 'draft workspace can be deleted'
 [[ "$(status_of DELETE "/api/workspaces/$id_a")" == "409" ]] || fail 'live workspace was deleted'
 pass 'live workspace cannot be deleted'
 
-dd_high="${cfg_a/\"target_wr\":55/\"target_wr\":55,\"daily_dd_pct\":50}"
+# Per-workspace daily drawdown: a 6% day loss must reject orders on a workspace
+# capped at 5%, even though the account ceiling is 20%.
+equity=$(req GET /api/state | jq -r .equity)
+ask=$(req GET '/api/price?name=BTCUSDm' | jq -r .ask)
+psql_t "UPDATE accounts SET day_pnl = -($equity * 0.06) WHERE id = 1" >/dev/null
+sl=$(jq -n --argjson a "$ask" '$a * 0.99')
+dd_body=$(printf '{"workspace_id":%s,"idem_key":"e2e-dd","symbol":"BTCUSDm","side":"buy","volume":0.01,"risk_pct":0.25,"sl":%s}' "$id_a" "$sl")
+dd_resp=$(req POST /api/intents "$dd_body")
+[[ "$(jq -r .state <<< "$dd_resp")" == "rejected" ]] || fail "daily DD order was not rejected: $dd_resp"
+[[ "$(jq -r .reason <<< "$dd_resp")" == *"daily-dd"* ]] || fail "wrong daily DD reason: $dd_resp"
+psql_t "UPDATE accounts SET day_pnl = 0 WHERE id = 1" >/dev/null
+pass 'per-workspace daily DD rejects the order'
+
+dd_high='{"instrument":"BTCUSD","broker_symbol":"BTCUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"daily_dd_pct":50,"strategy_family":"donchian-breakout"}'
 dd_body=$(printf '{"name":"dd-high","created_by":"operator","config":%s}' "$dd_high")
 [[ "$(status_of POST /api/workspaces "$dd_body")" == "400" ]] || fail 'workspace above the account DD ceiling was accepted'
 pass 'daily DD above the account ceiling is rejected'
