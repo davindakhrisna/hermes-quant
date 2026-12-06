@@ -159,6 +159,7 @@ cd src/brain && python -m unittest discover -s tests -t .
 | `POSTGRES_PASSWORD` | required | Local database |
 | `POSTGRES_USER` / `POSTGRES_DB` | `cloudquant` | Database names |
 | `KILL_DD_PCT` | `20` | Peak drawdown hard kill |
+| `BACKUP_DIR` | `backups` | Host directory for dumps |
 | `ACCOUNT_EQUITY` | `10000` | Seed equity before the first broker sync |
 | `MT5_SERVER_PORT` | `8001` | RPyC bridge port |
 | `HERMES_IMAGE` | upstream tag | Image used by the `hermes` profile |
@@ -168,7 +169,10 @@ executes on the MT5 account (demo or live).
 
 ## Operations
 
-- Backups: `scripts/backup.sh` writes to `backups/` and prunes beyond seven files
+- Backups: the `backup` service dumps the database daily into `backups/` and keeps
+  seven files; `scripts/backup.sh` does the same on demand
+- Restore: `scripts/restore.sh <dump> <db_with_restore_in_name>` rebuilds a scratch
+  database and reports its table count
 - Migrations: recorded in `schema_migrations`; each file runs once, in a transaction
 - Bars: 5,000 most recent per symbol/timeframe, pruned every 30 minutes
 - Logs: json-file, 10 MB × 3 per service

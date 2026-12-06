@@ -303,3 +303,9 @@ bash scripts/backup.sh >/dev/null
 dump=$(ls -1t backups/hermes-quant-*.sql.gz | head -1)
 [[ -s "$dump" ]] || fail 'backup dump is empty'
 pass "backup written ($dump)"
+
+bash scripts/restore.sh "$dump" e2e_restore >/dev/null
+tables=$("${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d e2e_restore -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'")
+[[ "$tables" -ge 14 ]] || fail "restore produced only $tables tables"
+"${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d postgres -c "DROP DATABASE e2e_restore" >/dev/null
+pass "restore verified ($tables tables)"
