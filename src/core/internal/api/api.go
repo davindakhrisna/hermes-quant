@@ -30,6 +30,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	s := &Server{gw: gw, pool: pool, market: marketClient, syncFn: syncFn}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /api/state", s.state)
 	mux.HandleFunc("GET /api/pnl", s.pnl)
 	mux.HandleFunc("GET /api/bars", s.bars)
@@ -100,6 +101,18 @@ func statusFor(err error) int {
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "core"})
+}
+
+// ready proves the control plane can reach its database, not merely that the
+// process is alive.
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.pool.Ping(ctx); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready", "service": "core"})
 }
 
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
