@@ -70,7 +70,8 @@ scripts/daily-summary.sh
 ```
 
 Prints one line (equity, day PnL, halt, open positions, 24h trades, gate, RSI
-cycles) and sends the same line to `ALERT_WEBHOOK_URL` when it is set. A daily
+cycles, backup age in hours) and sends the same line to `ALERT_WEBHOOK_URL` when
+it is set. A `backup_age_h=-1` means no dump was found. A daily
 cron entry is enough; without a webhook it only prints.
 
 The `backup` container is healthy only while a dump newer than 25 hours exists,
