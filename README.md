@@ -194,6 +194,12 @@ CI runs shellcheck, `go vet`/`go test`, both Python test suites and
 service dumps the database daily; keep `watchdog.sh` on a five-minute cron so an
 unhealthy container is restarted without a human.
 
+## Runbook
+
+Incident procedures live in [`docs/runbook.md`](docs/runbook.md): stale feed,
+MT5 autotrading, halts, activation conflicts, RSI pauses, Hermes sidecar,
+backups and emergency restore.
+
 ## Security
 
 - Port 8001 has no authentication and allows arbitrary Python in the container.
