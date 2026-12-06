@@ -202,6 +202,11 @@ CI runs shellcheck, `go vet`/`go test`, both Python test suites and
 service dumps the database daily; keep `watchdog.sh` on a five-minute cron so an
 unhealthy container is restarted without a human.
 
+## Readiness
+
+See [`docs/production-readiness.md`](docs/production-readiness.md) for the
+evidence-backed checklist and the remaining gaps.
+
 ## Runbook
 
 Incident procedures live in [`docs/runbook.md`](docs/runbook.md): stale feed,

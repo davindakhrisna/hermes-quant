@@ -540,9 +540,7 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &allowLive); err != nil {
 		return cfg, limits, 0, 0, 0, false, false, err
 	}
-	if cfg.DailyDDPct > 0 && cfg.DailyDDPct < limits.DailyDDPct {
-		limits.DailyDDPct = cfg.DailyDDPct
-	}
+	limits.DailyDDPct = effectiveDailyDD(limits.DailyDDPct, cfg.DailyDDPct)
 	if err := tx.QueryRow(ctx, `SELECT equity, day_pnl, halted FROM accounts WHERE id = 1`).Scan(&equity, &dayPnL, &halted); err != nil {
 		return cfg, limits, 0, 0, 0, false, false, err
 	}
@@ -550,6 +548,15 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		return cfg, limits, 0, 0, 0, false, false, err
 	}
 	return cfg, limits, equity, dayPnL, open, halted, allowLive, nil
+}
+
+// effectiveDailyDD returns the tighter of the account ceiling and the
+// workspace limit. A zero workspace value means "inherit the ceiling".
+func effectiveDailyDD(accountCeiling, workspaceDD float64) float64 {
+	if workspaceDD > 0 && (accountCeiling <= 0 || workspaceDD < accountCeiling) {
+		return workspaceDD
+	}
+	return accountCeiling
 }
 
 func buildSession(cfg WorkspaceConfig, now time.Time) (risk.Session, error) {

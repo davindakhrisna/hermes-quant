@@ -18,6 +18,24 @@ func validConfig() WorkspaceConfig {
 	}
 }
 
+func TestEffectiveDailyDD(t *testing.T) {
+	cases := []struct {
+		ceiling, workspace, want float64
+	}{
+		{20, 10, 10},
+		{20, 0, 20},
+		{20, 20, 20},
+		{20, 50, 20},
+		{0, 10, 10},
+		{0, 0, 0},
+	}
+	for _, c := range cases {
+		if got := effectiveDailyDD(c.ceiling, c.workspace); got != c.want {
+			t.Errorf("effectiveDailyDD(%v, %v) = %v, want %v", c.ceiling, c.workspace, got, c.want)
+		}
+	}
+}
+
 func TestValidateAcceptsCoherentConfig(t *testing.T) {
 	if err := validConfig().Validate(); err != nil {
 		t.Fatalf("expected valid config, got %v", err)
