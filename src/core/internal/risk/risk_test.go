@@ -116,3 +116,15 @@ func TestDeniesNonPositiveEquity(t *testing.T) {
 		t.Fatal("expected fail-closed denial when equity <= 0")
 	}
 }
+
+
+func TestDeniesInsufficientFreeMargin(t *testing.T) {
+	s := baseState()
+	s.MarginFree = 100
+	if d := Check(s, Order{RiskPct: 0.25, RequiredMargin: 90}); d.Allow {
+		t.Fatal("expected denial when required margin exceeds 85% of free margin")
+	}
+	if d := Check(s, Order{RiskPct: 0.25, RequiredMargin: 50}); !d.Allow {
+		t.Fatalf("expected allow when margin is comfortable, got %q", d.Reason)
+	}
+}

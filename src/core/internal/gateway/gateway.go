@@ -201,6 +201,8 @@ type IntentRequest struct {
 	Volume           float64 `json:"volume"`
 	RiskPct          float64 `json:"risk_pct"`
 	EffectiveRiskPct float64 `json:"-"`
+	RequiredMargin   float64 `json:"-"`
+	MarginFree       float64 `json:"-"`
 	SL               float64 `json:"sl"`
 	TP               float64 `json:"tp"`
 	ContractSize     float64 `json:"contract_size"`
@@ -483,13 +485,14 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	}
 	decision := risk.Check(risk.State{
 		Equity:        equity,
+		MarginFree:    req.MarginFree,
 		DayPnL:        dayPnL,
 		OpenPositions: open,
 		ConsecLosses:  consecLosses,
 		Now:           g.now().UTC(),
 		Session:       session,
 		Limits:        limits,
-	}, risk.Order{RiskPct: req.RiskPct, EffectiveRiskPct: req.EffectiveRiskPct})
+	}, risk.Order{RiskPct: req.RiskPct, EffectiveRiskPct: req.EffectiveRiskPct, RequiredMargin: req.RequiredMargin})
 	if !decision.Allow {
 		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
 			return IntentResult{}, err

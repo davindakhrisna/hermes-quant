@@ -185,6 +185,73 @@
 		var postmortems = useJson(API + "/postmortems", rev);
 		var macro = useJson(API + "/macro-bias?instrument=" + macroInst, rev);
 		var rsiPending = useJson(API + "/rsi-pending", rev);
+		var viability = useJson(API + "/viability", rev);
+
+		var editGuardState = React.useState(false);
+		var showGuardForm = editGuardState[0];
+		var setShowGuardForm = editGuardState[1];
+
+		var guardDraftState = React.useState({
+			profile: "standard",
+			max_risk_pct: "0.5",
+			daily_dd_pct: "3.0",
+			weekly_dd_pct: "8.0",
+			kill_dd_pct: "20.0",
+			max_positions: "1",
+			max_consec_losses: "3",
+			dd_mode: "trailing",
+			profit_target_pct: "0",
+			reset_initial_equity: false,
+		});
+		var guardDraft = guardDraftState[0];
+		var setGuardDraft = guardDraftState[1];
+
+		function applyProfilePreset(presetName, resetAnchor) {
+			SDK.fetchJSON(API + "/settings/guardrails", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					profile: presetName,
+					reset_initial_equity: Boolean(resetAnchor),
+				}),
+			})
+				.then(function () {
+					flash("Account profile switched to " + presetName + ".", false);
+					setShowGuardForm(false);
+					reload();
+				})
+				.catch(function (err) {
+					flash("Profile update failed: " + explainError(err), true);
+				});
+		}
+
+		function saveCustomGuardrails(ev) {
+			ev.preventDefault();
+			SDK.fetchJSON(API + "/settings/guardrails", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					profile: "custom",
+					max_risk_pct: Number(guardDraft.max_risk_pct),
+					daily_dd_pct: Number(guardDraft.daily_dd_pct),
+					weekly_dd_pct: Number(guardDraft.weekly_dd_pct),
+					kill_dd_pct: Number(guardDraft.kill_dd_pct),
+					max_positions: Number(guardDraft.max_positions),
+					max_consec_losses: Number(guardDraft.max_consec_losses),
+					dd_mode: guardDraft.dd_mode,
+					profit_target_pct: Number(guardDraft.profit_target_pct),
+					reset_initial_equity: Boolean(guardDraft.reset_initial_equity),
+				}),
+			})
+				.then(function () {
+					flash("Custom account guardrails saved.", false);
+					setShowGuardForm(false);
+					reload();
+				})
+				.catch(function (err) {
+					flash("Guardrails update failed: " + explainError(err), true);
+				});
+		}
 
 		function reload() {
 			setRev(function (n) {
@@ -850,6 +917,316 @@
 			]);
 		}
 
+		function renderAccountProfilePanel() {
+			var s = settings.data;
+			var v = viability.data;
+			var presets = s && Array.isArray(s.presets) ? s.presets : [];
+			var curProfile = (s && s.profile) || "standard";
+			var curCurrency = (v && v.currency) || (s && s.currency) || "USD";
+			var initEq = s && Number(s.initial_equity || 0);
+			var targetPct = s && Number(s.profit_target_pct || 0);
+			var curProfitPct =
+				initEq > 0 ? ((Number(data.equity || 0) - initEq) / initEq) * 100 : 0;
+
+			return h("div", { key: "prof-card", className: "q-panel" }, [
+				h("div", { key: "ph", className: "q-panel-head" }, [
+					h(
+						"h3",
+						{ key: "pt", className: "q-panel-title" },
+						"Capital viability & account profile",
+					),
+					h(
+						"span",
+						{
+							key: "ps",
+							className:
+								"q-pill " +
+								(v && v.viable
+									? "q-pill-primary"
+									: v && !v.viable
+										? "q-pill-danger"
+										: "q-pill-muted"),
+						},
+						v
+							? v.viable
+								? "Viable"
+								: String(v.status || "Check").replace(/_/g, " ")
+							: curProfile,
+					),
+				]),
+				v && !v.viable && v.recommendation
+					? h(
+							"div",
+							{ key: "vw", className: "q-banner q-banner-danger" },
+							v.recommendation,
+						)
+					: null,
+				h("div", { key: "pkv", className: "q-kv-list" }, [
+					KvRow({
+						k: "prof",
+						label: "Active profile / DD mode",
+						value:
+							curProfile +
+							" / " +
+							((s && s.dd_mode) || "trailing").toUpperCase(),
+					}),
+					KvRow({
+						k: "lims",
+						label: "Risk / Daily / Weekly / Kill",
+						value: s
+							? fmtNum(s.max_risk_pct, 2) +
+								"% / " +
+								fmtNum(s.daily_dd_pct, 1) +
+								"% / " +
+								fmtNum(s.weekly_dd_pct, 1) +
+								"% / " +
+								fmtNum(s.kill_dd_pct, 1) +
+								"%"
+							: "-",
+					}),
+					targetPct > 0
+						? KvRow({
+								k: "tgt",
+								label: "Prop profit target (auto-lock)",
+								value:
+									fmtSigned(curProfitPct, 2, "%") +
+									" / +" +
+									fmtNum(targetPct, 1) +
+									"% (anchor " +
+									fmtNum(initEq, 2) +
+									" " +
+									curCurrency +
+									")",
+							})
+						: null,
+					v
+						? KvRow({
+								k: "mincap",
+								label: "Min viable equity (" + (v.symbol || "-") + ")",
+								value:
+									fmtNum(v.min_viable_equity, 2) +
+									" " +
+									curCurrency +
+									" (min lot " +
+									fmtNum(v.min_lot_risk_pct, 2) +
+									"% risk)",
+							})
+						: null,
+					v && v.leverage
+						? KvRow({
+								k: "lev",
+								label: "Leverage / Min-lot margin",
+								value:
+									"1:" +
+									v.leverage +
+									" / " +
+									fmtNum(v.min_lot_margin, 2) +
+									" " +
+									curCurrency,
+							})
+						: null,
+				]),
+				presets.length
+					? h("div", { key: "pbtns", className: "q-actions" }, [
+							presets.map(function (p) {
+								var active = curProfile === p.profile;
+								return h(
+									"button",
+									{
+										key: p.profile,
+										type: "button",
+										className: active ? "q-btn q-btn-primary" : "q-btn",
+										title: p.description,
+										onClick: function () {
+											applyProfilePreset(p.profile, p.profit_target_pct > 0);
+										},
+									},
+									p.label,
+								);
+							}),
+							h(
+								"button",
+								{
+									key: "custom-toggle",
+									type: "button",
+									className: "q-btn q-btn-ghost",
+									onClick: function () {
+										if (!showGuardForm && s) {
+											setGuardDraft({
+												profile: "custom",
+												max_risk_pct: String(s.max_risk_pct || 0.5),
+												daily_dd_pct: String(s.daily_dd_pct || 3.0),
+												weekly_dd_pct: String(s.weekly_dd_pct || 8.0),
+												kill_dd_pct: String(s.kill_dd_pct || 20.0),
+												max_positions: String(s.max_positions || 1),
+												max_consec_losses: String(s.max_consec_losses || 3),
+												dd_mode: String(s.dd_mode || "trailing"),
+												profit_target_pct: String(s.profit_target_pct || 0),
+												reset_initial_equity: false,
+											});
+										}
+										setShowGuardForm(!showGuardForm);
+									},
+								},
+								showGuardForm ? "Close custom" : "Custom limits",
+							),
+						])
+					: null,
+				showGuardForm
+					? h(
+							"form",
+							{
+								key: "gform",
+								onSubmit: saveCustomGuardrails,
+								style: {
+									paddingTop: "10px",
+									borderTop: "1px solid var(--color-border)",
+									display: "flex",
+									flexDirection: "column",
+									gap: "10px",
+								},
+							},
+							[
+								h("div", { key: "gg", className: "q-form-grid" }, [
+									h("label", { key: "mr", className: "q-field" }, [
+										"Max risk %",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											step: "0.05",
+											value: guardDraft.max_risk_pct,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														max_risk_pct: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
+									h("label", { key: "dd", className: "q-field" }, [
+										"Daily DD %",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											step: "0.1",
+											value: guardDraft.daily_dd_pct,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														daily_dd_pct: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
+									h("label", { key: "wd", className: "q-field" }, [
+										"Weekly DD %",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											step: "0.1",
+											value: guardDraft.weekly_dd_pct,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														weekly_dd_pct: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
+									h("label", { key: "kd", className: "q-field" }, [
+										"Kill DD %",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											step: "0.1",
+											value: guardDraft.kill_dd_pct,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														kill_dd_pct: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
+									h("label", { key: "dm", className: "q-field" }, [
+										"DD mode",
+										h(
+											"select",
+											{
+												className: "q-select",
+												value: guardDraft.dd_mode,
+												onChange: function (e) {
+													setGuardDraft(
+														Object.assign({}, guardDraft, {
+															dd_mode: e.target.value,
+														}),
+													);
+												},
+											},
+											[
+												h(
+													"option",
+													{ key: "t", value: "trailing" },
+													"Trailing (peak)",
+												),
+												h(
+													"option",
+													{ key: "s", value: "static" },
+													"Static (initial)",
+												),
+											],
+										),
+									]),
+									h("label", { key: "ptg", className: "q-field" }, [
+										"Profit target %",
+										h("input", {
+											className: "q-input",
+											type: "number",
+											step: "0.5",
+											value: guardDraft.profit_target_pct,
+											onChange: function (e) {
+												setGuardDraft(
+													Object.assign({}, guardDraft, {
+														profit_target_pct: e.target.value,
+													}),
+												);
+											},
+										}),
+									]),
+								]),
+								h("div", { key: "ga", className: "q-actions" }, [
+									h(
+										"button",
+										{
+											key: "sv",
+											type: "submit",
+											className: "q-btn q-btn-primary",
+										},
+										"Save guardrails",
+									),
+									h(
+										"button",
+										{
+											key: "rs",
+											type: "button",
+											className: "q-btn",
+											onClick: function () {
+												applyProfilePreset(curProfile, true);
+											},
+										},
+										"Reset equity anchor",
+									),
+								]),
+							],
+						)
+					: null,
+			]);
+		}
+
 		// Tab views
 		var tabContent = null;
 
@@ -1038,6 +1415,7 @@
 						style: { display: "flex", flexDirection: "column", gap: "16px" },
 					},
 					[
+						renderAccountProfilePanel(),
 						renderMacroPanel(),
 						metrics.data
 							? h("div", { key: "sys-card", className: "q-panel" }, [

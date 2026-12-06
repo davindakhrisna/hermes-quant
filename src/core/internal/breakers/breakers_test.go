@@ -52,3 +52,42 @@ func TestDailyUnrealizedDrawdownHalt(t *testing.T) {
 		t.Fatalf("expected daily drawdown halt, got %+v", r)
 	}
 }
+
+
+func TestPropStaticDrawdownAndProfitTargetAutoLock(t *testing.T) {
+	propLimits := Limits{
+		DailyPct:        3.2,
+		WeeklyPct:       5.0,
+		ReviewPct:       5.0,
+		KillPct:         6.8,
+		DDMode:          "static",
+		ProfitTargetPct: 8.0,
+	}
+	// Equity rose to 5300 then pulled back to 4700: 6.0% below initial 5000 (<6.8% static kill),
+	// even though 11.3% below peak 5300 -> static mode must NOT kill yet.
+	rSafe := EvaluateWithLimits(
+		State{Equity: 4700, InitialEquity: 5000, DayStart: 4750, WeekStart: 4800, Peak: 5300},
+		propLimits,
+	)
+	if rSafe.Halt {
+		t.Fatalf("expected no static kill at 6.0%% below initial, got %+v", rSafe)
+	}
+
+	// Static breach at 4660 (6.8% below initial 5000) -> kills!
+	rKill := EvaluateWithLimits(
+		State{Equity: 4660, InitialEquity: 5000, DayStart: 4700, WeekStart: 4700, Peak: 5300},
+		propLimits,
+	)
+	if !rKill.Halt || rKill.Source != "account-sync" || rKill.Reason != "static drawdown kill" {
+		t.Fatalf("expected static drawdown kill, got %+v", rKill)
+	}
+
+	// Profit target reached (+8.0% = 5400 on 5000 initial) -> auto-locks challenge!
+	rTarget := EvaluateWithLimits(
+		State{Equity: 5400, InitialEquity: 5000, DayStart: 5300, WeekStart: 5200, Peak: 5400},
+		propLimits,
+	)
+	if !rTarget.Halt || rTarget.Source != "account-target" {
+		t.Fatalf("expected profit target auto-halt, got %+v", rTarget)
+	}
+}

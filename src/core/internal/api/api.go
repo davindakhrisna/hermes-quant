@@ -52,6 +52,8 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/postmortems", s.recordPostmortem)
 	mux.HandleFunc("GET /api/settings", s.settings)
 	mux.HandleFunc("POST /api/settings/live", s.adminOnly(s.setLive))
+	mux.HandleFunc("POST /api/settings/guardrails", s.adminOnly(s.updateGuardrails))
+	mux.HandleFunc("GET /api/account/viability", s.accountViability)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/symbol", s.symbol)
 	mux.HandleFunc("GET /api/price", s.price)
@@ -335,16 +337,40 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	var allowLive bool
-	var dailyDD, maxRisk float64
-	var maxPositions int
-	if err := s.pool.QueryRow(r.Context(), "SELECT allow_live, daily_dd_pct, max_risk_pct, max_positions FROM account_guardrails WHERE account_id = 1").
-		Scan(&allowLive, &dailyDD, &maxRisk, &maxPositions); err != nil {
+	var profile, ddMode, currency string
+	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
+	var initialEquity *float64
+	var maxPositions, maxConsecLosses int
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT g.allow_live, g.profile, g.dd_mode, g.daily_dd_pct, g.weekly_dd_pct,
+		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
+		       g.profit_target_pct, a.currency, a.initial_equity
+		FROM account_guardrails g
+		JOIN accounts a ON a.id = g.account_id
+		WHERE g.account_id = 1`).
+		Scan(&allowLive, &profile, &ddMode, &dailyDD, &weeklyDD,
+			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
+			&profitTarget, &currency, &initialEquity); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
+	initEq := 0.0
+	if initialEquity != nil {
+		initEq = *initialEquity
+	}
+	presets := []AccountProfilePreset{
+		accountProfilePresets["micro-cent"],
+		accountProfilePresets["standard"],
+		accountProfilePresets["prop-phase1"],
+		accountProfilePresets["prop-phase2"],
+		accountProfilePresets["prop-funded"],
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"allow_live": allowLive, "daily_dd_pct": dailyDD,
+		"allow_live": allowLive, "profile": profile, "dd_mode": ddMode,
+		"daily_dd_pct": dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
+		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,
+		"currency": currency, "initial_equity": initEq, "presets": presets,
 	})
 }
 
@@ -1264,6 +1290,10 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		req.TickValue = info.TickValue
 		req.Volume = volume
 		req.EffectiveRiskPct = sizing.ActualRiskPct(equity, volume, entry, req.SL, info.TickSize, info.TickValue)
+		if acc, aerr := s.market.Account(r.Context()); aerr == nil && acc.Leverage > 0 {
+			req.RequiredMargin = sizing.RequiredMargin(entry, info.ContractSize, volume, float64(acc.Leverage))
+			req.MarginFree = acc.MarginFree
+		}
 	}
 	res, err := s.gw.PlaceIntent(r.Context(), req)
 	if err != nil {

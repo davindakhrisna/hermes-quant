@@ -1,0 +1,48 @@
+package api
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestGuardrailsUpdateRequiresAdminToken(t *testing.T) {
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	h := New(nil, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/settings/guardrails", bytes.NewBufferString(`{"profile":"prop-phase1"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/settings/guardrails without token: expected 403, got %d", rec.Code)
+	}
+}
+
+func TestResolveGuardrailsPresetsAndValidation(t *testing.T) {
+	p1, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "prop-phase1"})
+	if err != nil {
+		t.Fatalf("prop-phase1 preset failed: %v", err)
+	}
+	if p1.DailyDDPct != 3.2 || p1.KillDDPct != 6.8 || p1.DDMode != "static" || p1.ProfitTargetPct != 8.0 {
+		t.Fatalf("unexpected prop-phase1 preset: %+v", p1)
+	}
+
+	cent, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "micro-cent"})
+	if err != nil {
+		t.Fatalf("micro-cent preset failed: %v", err)
+	}
+	if cent.MaxRiskPct != 1.0 || cent.DailyDDPct != 5.0 {
+		t.Fatalf("unexpected micro-cent preset: %+v", cent)
+	}
+
+	// Reject reckless max_risk_pct > 5% and inverted kill < daily
+	badRisk := 10.0
+	if _, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "standard", MaxRiskPct: &badRisk}); err == nil {
+		t.Fatal("expected error for max_risk_pct > 5%")
+	}
+	badKill := 2.0
+	if _, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "standard", KillDDPct: &badKill}); err == nil {
+		t.Fatal("expected error for kill_dd_pct < daily_dd_pct")
+	}
+}

@@ -80,11 +80,16 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 
 	var halted bool
 	var dayStart, weekStart, peak float64
+	var initialEquity *float64
 	var dayAt, weekAt *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT halted, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity
+	if err := s.pool.QueryRow(ctx, `SELECT halted, initial_equity, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity
 		FROM accounts WHERE id = 1`).
-		Scan(&halted, &dayStart, &dayAt, &weekStart, &weekAt, &peak); err != nil {
+		Scan(&halted, &initialEquity, &dayStart, &dayAt, &weekStart, &weekAt, &peak); err != nil {
 		return err
+	}
+	initEq := acc.Equity
+	if initialEquity != nil && *initialEquity > 0 {
+		initEq = *initialEquity
 	}
 
 	var sessionStart string
@@ -118,6 +123,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if dayRolled {
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
 			currency = COALESCE(NULLIF($3, ''), currency),
+			initial_equity = COALESCE(initial_equity, $1),
 			day_start_equity = $4, day_start_at = $5, day_pnl = 0,
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
 			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
@@ -127,6 +133,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		// Do not clobber day_pnl updated concurrently by RecordCloseWithCosts.
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
 			currency = COALESCE(NULLIF($3, ''), currency),
+			initial_equity = COALESCE(initial_equity, $1),
 			day_start_equity = $4, day_start_at = $5,
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
 			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
@@ -134,9 +141,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	var dailyDD, weeklyDD, killDD float64
-	if err := s.pool.QueryRow(ctx, `SELECT daily_dd_pct, weekly_dd_pct, kill_dd_pct FROM account_guardrails WHERE account_id = 1`).
-		Scan(&dailyDD, &weeklyDD, &killDD); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var dailyDD, weeklyDD, killDD, profitTarget float64
+	var ddMode string
+	if err := s.pool.QueryRow(ctx, `SELECT daily_dd_pct, weekly_dd_pct, kill_dd_pct, dd_mode, profit_target_pct FROM account_guardrails WHERE account_id = 1`).
+		Scan(&dailyDD, &weeklyDD, &killDD, &ddMode, &profitTarget); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	if killDD <= 0 {
@@ -144,12 +152,14 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 
 	result := breakers.EvaluateWithLimits(breakers.State{
-		Equity: acc.Equity, DayStart: dayStart, WeekStart: weekStart, Peak: peak,
+		Equity: acc.Equity, InitialEquity: initEq, DayStart: dayStart, WeekStart: weekStart, Peak: peak,
 	}, breakers.Limits{
-		DailyPct:  dailyDD,
-		WeeklyPct: weeklyDD,
-		ReviewPct: breakers.ReviewPct,
-		KillPct:   killDD,
+		DailyPct:        dailyDD,
+		WeeklyPct:       weeklyDD,
+		ReviewPct:       breakers.ReviewPct,
+		KillPct:         killDD,
+		DDMode:          ddMode,
+		ProfitTargetPct: profitTarget,
 	})
 	if result.Review {
 		log.Printf("account: drawdown review band, peak %.2f%% week %.2f%%", result.PeakPct, result.WeekPct)

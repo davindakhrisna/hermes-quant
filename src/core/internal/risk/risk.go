@@ -59,11 +59,13 @@ func (s Session) Contains(t time.Time) bool {
 type Order struct {
 	RiskPct          float64
 	EffectiveRiskPct float64
+	RequiredMargin   float64
 }
 
 // State is the account snapshot the checks run against.
 type State struct {
 	Equity        float64
+	MarginFree    float64
 	DayPnL        float64
 	OpenPositions int
 	ConsecLosses  int
@@ -75,6 +77,10 @@ type State struct {
 // MaxMinVolumeOvershoot is the maximum allowed ratio of realized risk (after
 // clamping to broker volume_min) over MaxRiskPct before the order is denied.
 const MaxMinVolumeOvershoot = 1.15
+
+// MaxMarginUtilization caps required margin as a share of broker free margin
+// so small accounts and low-leverage prop accounts fail closed before NO_MONEY.
+const MaxMarginUtilization = 0.85
 
 // Check runs every gate in a fixed order. The first denial wins and the reason
 // is machine-readable.
@@ -111,6 +117,9 @@ func Check(state State, order Order) Decision {
 	}
 	if order.EffectiveRiskPct > 0 && order.EffectiveRiskPct > state.Limits.MaxRiskPct*MaxMinVolumeOvershoot {
 		return Deny(fmt.Sprintf("risk:min-volume-exceeds-budget %.3f%% > %.3f%%", order.EffectiveRiskPct, state.Limits.MaxRiskPct*MaxMinVolumeOvershoot))
+	}
+	if order.RequiredMargin > 0 && state.MarginFree > 0 && order.RequiredMargin > state.MarginFree*MaxMarginUtilization {
+		return Deny(fmt.Sprintf("risk:insufficient-free-margin %.2f > %.2f", order.RequiredMargin, state.MarginFree*MaxMarginUtilization))
 	}
 	return Allow()
 }

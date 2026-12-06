@@ -69,3 +69,30 @@ func TestStandardCentAndBtcActualRisk(t *testing.T) {
 		t.Fatalf("btc min-lot actual risk mismatch: vol=%v risk=%v", btcVol, btcRisk)
 	}
 }
+
+
+func TestViabilityStandardCentAndPropLowLeverage(t *testing.T) {
+	// 1. $15 Standard BTCUSDm (min lot 0.01, $300 stop, 1% max risk, 1:2000 leverage):
+	// min-lot risk = $3.00 (20% of $15) -> NOT viable on Standard!
+	std := CheckViability(15, 1.0, 300, 0.01, 0.01, 0.01, 43500, 1.0, 2000, 15)
+	if std.Viable || std.Status != "insufficient_equity" {
+		t.Fatalf("expected insufficient_equity for $15 standard BTCUSDm, got %+v", std)
+	}
+	if std.MinViableEquity < 250 || std.MinViableEquity > 270 {
+		t.Fatalf("unexpected min viable equity for standard BTCUSDm: %.2f", std.MinViableEquity)
+	}
+
+	// 2. $15 Cent account = 1,500 USC on BTCUSDc (contract_size=0.01 -> tick_value=0.01 USC per 0.01 tick):
+	// 300pt stop * 0.01 lot = 3.00 USC (0.20% of 1,500 USC) -> VIABLE!
+	cent := CheckViability(1500, 1.0, 300, 0.01, 0.01, 0.01, 43500, 1.0, 2000, 1500)
+	if !cent.Viable || cent.Status != "viable" {
+		t.Fatalf("expected viable for $15 (1500 USC) cent account, got %+v", cent)
+	}
+
+	// 3. $5,000 Prop Firm account at 1:2 crypto leverage with 0.25 min lot ($43,500 BTC):
+	// required margin = 43500 * 1 * 0.25 / 2 = $5,437.50 > $5,000 -> insufficient_margin!
+	propLowLev := CheckViability(5000, 0.5, 100, 0.01, 0.01, 0.25, 43500, 1.0, 2, 5000)
+	if propLowLev.Viable || propLowLev.Status != "insufficient_margin" {
+		t.Fatalf("expected insufficient_margin for low-leverage prop account, got %+v", propLowLev)
+	}
+}

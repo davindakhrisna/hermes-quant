@@ -221,6 +221,17 @@ def set_live(payload: dict) -> dict:
     return _post("/api/settings/live", {"allow": bool(payload.get("allow"))})
 
 
+@router.post("/settings/guardrails")
+def update_guardrails(payload: dict) -> dict:
+    return _post("/api/settings/guardrails", dict(payload or {}))
+
+
+@router.get("/viability")
+def viability(symbol: str = "") -> dict:
+    suffix = f"?symbol={symbol}" if symbol else ""
+    return _get("/api/account/viability" + suffix, timeout=8.0)
+
+
 @router.post("/halt")
 def halt(payload: dict) -> dict:
     reason = str(payload.get("reason") or "manual dashboard halt")

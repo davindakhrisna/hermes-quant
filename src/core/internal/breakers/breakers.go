@@ -7,20 +7,30 @@ const (
 )
 
 type State struct {
-	Equity    float64
-	DayStart  float64
-	WeekStart float64
-	Peak      float64
+	Equity        float64
+	InitialEquity float64
+	DayStart      float64
+	WeekStart     float64
+	Peak          float64
 }
 
 type Result struct {
-	DayPct  float64
-	WeekPct float64
-	PeakPct float64
-	Halt    bool
-	Source  string
-	Reason  string
-	Review  bool
+	DayPct    float64
+	WeekPct   float64
+	PeakPct   float64
+	StaticPct float64
+	ProfitPct float64
+	Halt      bool
+	Source    string
+	Reason    string
+	Review    bool
+}
+
+func pctGain(start, equity float64) float64 {
+	if start <= 0 || equity <= start {
+		return 0
+	}
+	return (equity - start) / start * 100
 }
 
 func pctLoss(start, equity float64) float64 {
@@ -31,10 +41,12 @@ func pctLoss(start, equity float64) float64 {
 }
 
 type Limits struct {
-	DailyPct  float64
-	WeeklyPct float64
-	ReviewPct float64
-	KillPct   float64
+	DailyPct        float64
+	WeeklyPct       float64
+	ReviewPct       float64
+	KillPct         float64
+	DDMode          string  // "trailing" (default, from peak) or "static" (from InitialEquity)
+	ProfitTargetPct float64 // >0 locks gains and halts once reached (e.g. prop phase 1/2)
 }
 
 // Evaluate applies the ladder with default weekly/review bands.
@@ -58,15 +70,27 @@ func EvaluateWithLimits(state State, limits Limits) Result {
 		review = ReviewPct
 	}
 	result := Result{
-		DayPct:  pctLoss(state.DayStart, state.Equity),
-		WeekPct: pctLoss(state.WeekStart, state.Equity),
-		PeakPct: pctLoss(state.Peak, state.Equity),
+		DayPct:    pctLoss(state.DayStart, state.Equity),
+		WeekPct:   pctLoss(state.WeekStart, state.Equity),
+		PeakPct:   pctLoss(state.Peak, state.Equity),
+		StaticPct: pctLoss(state.InitialEquity, state.Equity),
+		ProfitPct: pctGain(state.InitialEquity, state.Equity),
+	}
+	maxDDPct := result.PeakPct
+	killReason := "peak drawdown kill"
+	if limits.DDMode == "static" && state.InitialEquity > 0 {
+		maxDDPct = result.StaticPct
+		killReason = "static drawdown kill"
 	}
 	switch {
-	case limits.KillPct > 0 && result.PeakPct >= limits.KillPct:
+	case limits.KillPct > 0 && maxDDPct >= limits.KillPct:
 		result.Halt = true
 		result.Source = "account-sync"
-		result.Reason = "peak drawdown kill"
+		result.Reason = killReason
+	case limits.ProfitTargetPct > 0 && state.InitialEquity > 0 && result.ProfitPct >= limits.ProfitTargetPct:
+		result.Halt = true
+		result.Source = "account-target"
+		result.Reason = "profit target reached"
 	case result.WeekPct >= weekly:
 		result.Halt = true
 		result.Source = "account-weekly"
@@ -75,7 +99,7 @@ func EvaluateWithLimits(state State, limits Limits) Result {
 		result.Halt = true
 		result.Source = "account-daily"
 		result.Reason = "daily drawdown halt"
-	case result.PeakPct >= review:
+	case maxDDPct >= review:
 		result.Review = true
 	}
 	return result

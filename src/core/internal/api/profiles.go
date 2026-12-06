@@ -1,0 +1,395 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+
+	"github.com/jackc/pgx/v5"
+
+	"hermes-quant/core/internal/sizing"
+)
+
+// AccountProfilePreset defines validated guardrail templates for small cent
+// accounts ($10-$50 USC), standard retail accounts, and $5k/$10k prop firm
+// challenges (Phase 1, Phase 2, Funded) with safety buffers inside firm rules.
+type AccountProfilePreset struct {
+	Name            string  `json:"profile"`
+	Label           string  `json:"label"`
+	Description     string  `json:"description"`
+	MaxRiskPct      float64 `json:"max_risk_pct"`
+	DailyDDPct      float64 `json:"daily_dd_pct"`
+	WeeklyDDPct     float64 `json:"weekly_dd_pct"`
+	KillDDPct       float64 `json:"kill_dd_pct"`
+	MaxPositions    int     `json:"max_positions"`
+	MaxConsecLosses int     `json:"max_consec_losses"`
+	DDMode          string  `json:"dd_mode"`
+	ProfitTargetPct float64 `json:"profit_target_pct"`
+}
+
+var accountProfilePresets = map[string]AccountProfilePreset{
+	"micro-cent": {
+		Name:            "micro-cent",
+		Label:           "Micro Cent ($10-$50 USC)",
+		Description:     "Cent account (1,000-5,000 USC): 1.0% risk/trade, 5% daily DD, 20% peak kill, no target halt.",
+		MaxRiskPct:      1.0,
+		DailyDDPct:      5.0,
+		WeeklyDDPct:     10.0,
+		KillDDPct:       20.0,
+		MaxPositions:    1,
+		MaxConsecLosses: 4,
+		DDMode:          "trailing",
+		ProfitTargetPct: 0,
+	},
+	"standard": {
+		Name:            "standard",
+		Label:           "Standard Personal ($500+)",
+		Description:     "Standard personal account: 0.5% risk/trade, 3% daily DD, 8% weekly, 20% peak kill.",
+		MaxRiskPct:      0.5,
+		DailyDDPct:      3.0,
+		WeeklyDDPct:     8.0,
+		KillDDPct:       20.0,
+		MaxPositions:    1,
+		MaxConsecLosses: 3,
+		DDMode:          "trailing",
+		ProfitTargetPct: 0,
+	},
+	"prop-phase1": {
+		Name:            "prop-phase1",
+		Label:           "Prop Phase 1 (4%/8% -> +8%)",
+		Description:     "$5k-$10k prop challenge Phase 1: 0.5% risk, 3.2% daily & 6.8% static kill buffer, auto-locks at +8%.",
+		MaxRiskPct:      0.5,
+		DailyDDPct:      3.2,
+		WeeklyDDPct:     5.0,
+		KillDDPct:       6.8,
+		MaxPositions:    1,
+		MaxConsecLosses: 3,
+		DDMode:          "static",
+		ProfitTargetPct: 8.0,
+	},
+	"prop-phase2": {
+		Name:            "prop-phase2",
+		Label:           "Prop Phase 2 (4%/8% -> +4%)",
+		Description:     "$5k-$10k prop verification Phase 2: 0.4% risk, 3.2% daily & 6.8% static kill buffer, auto-locks at +4%.",
+		MaxRiskPct:      0.4,
+		DailyDDPct:      3.2,
+		WeeklyDDPct:     5.0,
+		KillDDPct:       6.8,
+		MaxPositions:    1,
+		MaxConsecLosses: 3,
+		DDMode:          "static",
+		ProfitTargetPct: 4.0,
+	},
+	"prop-funded": {
+		Name:            "prop-funded",
+		Label:           "Prop Funded Live (3%/6.5%)",
+		Description:     "$5k-$10k funded account: 0.35% risk, 3.0% daily & 6.5% trailing kill buffer, continuous compounding.",
+		MaxRiskPct:      0.35,
+		DailyDDPct:      3.0,
+		WeeklyDDPct:     5.0,
+		KillDDPct:       6.5,
+		MaxPositions:    1,
+		MaxConsecLosses: 3,
+		DDMode:          "trailing",
+		ProfitTargetPct: 0,
+	},
+}
+
+type guardrailsUpdate struct {
+	Profile            string   `json:"profile"`
+	MaxRiskPct         *float64 `json:"max_risk_pct"`
+	DailyDDPct         *float64 `json:"daily_dd_pct"`
+	WeeklyDDPct        *float64 `json:"weekly_dd_pct"`
+	KillDDPct          *float64 `json:"kill_dd_pct"`
+	MaxPositions       *int     `json:"max_positions"`
+	MaxConsecLosses    *int     `json:"max_consec_losses"`
+	DDMode             string   `json:"dd_mode"`
+	ProfitTargetPct    *float64 `json:"profit_target_pct"`
+	ResetInitialEquity bool     `json:"reset_initial_equity"`
+}
+
+func resolveGuardrailsUpdate(in guardrailsUpdate) (AccountProfilePreset, error) {
+	var out AccountProfilePreset
+	if in.Profile != "" && in.Profile != "custom" {
+		preset, ok := accountProfilePresets[in.Profile]
+		if !ok {
+			return out, fmt.Errorf("api: unknown account profile %q", in.Profile)
+		}
+		out = preset
+	} else {
+		out = AccountProfilePreset{
+			Name:            "custom",
+			DDMode:          "trailing",
+			MaxPositions:    1,
+			MaxConsecLosses: 3,
+		}
+	}
+	if in.MaxRiskPct != nil {
+		out.MaxRiskPct = *in.MaxRiskPct
+	}
+	if in.DailyDDPct != nil {
+		out.DailyDDPct = *in.DailyDDPct
+	}
+	if in.WeeklyDDPct != nil {
+		out.WeeklyDDPct = *in.WeeklyDDPct
+	}
+	if in.KillDDPct != nil {
+		out.KillDDPct = *in.KillDDPct
+	}
+	if in.MaxPositions != nil {
+		out.MaxPositions = *in.MaxPositions
+	}
+	if in.MaxConsecLosses != nil {
+		out.MaxConsecLosses = *in.MaxConsecLosses
+	}
+	if in.DDMode != "" {
+		out.DDMode = in.DDMode
+	}
+	if in.ProfitTargetPct != nil {
+		out.ProfitTargetPct = *in.ProfitTargetPct
+	}
+
+	if out.MaxRiskPct <= 0 || out.MaxRiskPct > 5.0 {
+		return out, errors.New("api: max_risk_pct must be between 0.05 and 5.0")
+	}
+	if out.DailyDDPct <= 0 || out.DailyDDPct > 50.0 {
+		return out, errors.New("api: daily_dd_pct must be between 0.5 and 50.0")
+	}
+	if out.WeeklyDDPct <= 0 || out.WeeklyDDPct > 50.0 || out.WeeklyDDPct < out.DailyDDPct {
+		return out, errors.New("api: weekly_dd_pct must be >= daily_dd_pct and <= 50.0")
+	}
+	if out.KillDDPct <= 0 || out.KillDDPct > 50.0 || out.KillDDPct < out.DailyDDPct {
+		return out, errors.New("api: kill_dd_pct must be >= daily_dd_pct and <= 50.0")
+	}
+	if out.MaxPositions < 1 || out.MaxPositions > 10 {
+		return out, errors.New("api: max_positions must be 1..10")
+	}
+	if out.MaxConsecLosses < 0 || out.MaxConsecLosses > 20 {
+		return out, errors.New("api: max_consec_losses must be 0..20")
+	}
+	if out.DDMode != "trailing" && out.DDMode != "static" {
+		return out, errors.New("api: dd_mode must be 'trailing' or 'static'")
+	}
+	if out.ProfitTargetPct < 0 || out.ProfitTargetPct > 500.0 {
+		return out, errors.New("api: profit_target_pct must be 0..500")
+	}
+	return out, nil
+}
+
+func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
+	var body guardrailsUpdate
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	resolved, err := resolveGuardrailsUpdate(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE account_guardrails
+		SET profile = $1, max_risk_pct = $2, daily_dd_pct = $3, weekly_dd_pct = $4,
+		    kill_dd_pct = $5, max_positions = $6, max_consec_losses = $7,
+		    dd_mode = $8, profit_target_pct = $9, updated_at = now()
+		WHERE account_id = 1`,
+		resolved.Name, resolved.MaxRiskPct, resolved.DailyDDPct, resolved.WeeklyDDPct,
+		resolved.KillDDPct, resolved.MaxPositions, resolved.MaxConsecLosses,
+		resolved.DDMode, resolved.ProfitTargetPct); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if body.ResetInitialEquity {
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE accounts
+			SET initial_equity = equity, peak_equity = equity,
+			    day_start_equity = equity, week_start_equity = equity
+			WHERE id = 1`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	s.settings(w, r)
+}
+
+func (s *Server) accountViability(w http.ResponseWriter, r *http.Request) {
+	var equity float64
+	var currency string
+	if err := s.pool.QueryRow(r.Context(), "SELECT equity, currency FROM accounts WHERE id = 1").
+		Scan(&equity, &currency); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	var maxRiskPct float64
+	var profile string
+	if err := s.pool.QueryRow(r.Context(), "SELECT max_risk_pct, profile FROM account_guardrails WHERE account_id = 1").
+		Scan(&maxRiskPct, &profile); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+
+	symbol := r.URL.Query().Get("symbol")
+	timeframe := "M15"
+	stopATRMult := 1.5
+	if symbol == "" {
+		var rawParams []byte
+		err := s.pool.QueryRow(r.Context(), `
+			SELECT c.broker_symbol, c.timeframe, c.params
+			FROM workspaces w JOIN workspace_configs c ON c.workspace_id = w.id
+			WHERE w.status = 'live' LIMIT 1`).Scan(&symbol, &timeframe, &rawParams)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"viable": false, "status": "no_live_workspace",
+					"equity": equity, "currency": currency, "profile": profile,
+					"recommendation": "Activate a workspace to calculate minimum capital viability.",
+				})
+				return
+			}
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		var pm map[string]any
+		if json.Unmarshal(rawParams, &pm) == nil {
+			if v, ok := pm["stop_atr"].(float64); ok && v > 0 {
+				stopATRMult = v
+			}
+		}
+	}
+	if s.market == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"viable": false, "status": "no_broker",
+			"equity": equity, "currency": currency, "symbol": symbol, "profile": profile,
+			"recommendation": "Connect broker bridge to inspect live symbol_info() and leverage.",
+		})
+		return
+	}
+	info, err := s.market.Symbol(r.Context(), symbol)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	acc, err := s.market.Account(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if acc.Equity > 0 {
+		equity = acc.Equity
+	}
+	if acc.Currency != "" {
+		currency = acc.Currency
+	}
+
+	price := 0.0
+	if tick, terr := s.market.Price(r.Context(), symbol); terr == nil {
+		if tick.Ask > 0 && tick.Bid > 0 {
+			price = (tick.Ask + tick.Bid) / 2.0
+		} else if tick.Bid > 0 {
+			price = tick.Bid
+		} else if tick.Ask > 0 {
+			price = tick.Ask
+		}
+	}
+
+	// Estimate typical stop distance from the latest 20 recorded bars (true ATR),
+	// falling back to 0.35% of live price if no bars exist yet.
+	typicalStop := 0.0
+	if rows, berr := s.pool.Query(r.Context(), `
+		SELECT high, low, close FROM (
+			SELECT ts, high, low, close FROM bars
+			WHERE symbol = $1 AND timeframe = $2
+			ORDER BY ts DESC LIMIT 21
+		) sub ORDER BY ts ASC`, symbol, timeframe); berr == nil {
+		var prevClose float64
+		var sumTR float64
+		var count int
+		for rows.Next() {
+			var h, l, c float64
+			if rows.Scan(&h, &l, &c) == nil {
+				if price <= 0 && c > 0 {
+					price = c
+				}
+				tr := h - l
+				if prevClose > 0 {
+					tr = math.Max(tr, math.Max(math.Abs(h-prevClose), math.Abs(l-prevClose)))
+				}
+				if prevClose > 0 {
+					sumTR += tr
+					count++
+				}
+				prevClose = c
+			}
+		}
+		rows.Close()
+		if count > 0 {
+			typicalStop = (sumTR / float64(count)) * stopATRMult
+		}
+	}
+	if typicalStop <= 0 && price > 0 {
+		typicalStop = price * 0.0035
+	}
+
+	rep := sizing.CheckViability(
+		equity, maxRiskPct, typicalStop,
+		info.TickSize, info.TickValue, info.VolumeMin,
+		price, info.ContractSize, float64(acc.Leverage), acc.MarginFree,
+	)
+
+	rec := fmt.Sprintf("Account is capital-viable for %s at %.2f%% risk (min lot %.2f uses %.2f%% equity).",
+		symbol, maxRiskPct, info.VolumeMin, rep.MinLotRiskPct)
+	recTier := "standard"
+	if currency == "USC" {
+		recTier = "cent"
+	} else if equity >= 4000 {
+		recTier = "prop_or_standard"
+	}
+	if rep.Status == "insufficient_equity" {
+		recTier = "cent"
+		rec = fmt.Sprintf(
+			"Equity %.2f %s is below minimum ~%.2f %s required for %s min lot (%.2f) at %.2f%% risk (actual risk %.1f%%). Use a Cent account (USC, 1/100 lot) or increase equity.",
+			equity, currency, rep.MinViableEquity, currency, symbol, info.VolumeMin, maxRiskPct, rep.MinLotRiskPct,
+		)
+	} else if rep.Status == "insufficient_margin" {
+		rec = fmt.Sprintf(
+			"Free margin %.2f %s at 1:%d leverage is too tight for %s min lot margin (%.2f %s). Increase equity or leverage.",
+			acc.MarginFree, currency, acc.Leverage, symbol, rep.MinLotMargin, currency,
+		)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"viable":                   rep.Viable,
+		"status":                   rep.Status,
+		"profile":                  profile,
+		"symbol":                   symbol,
+		"timeframe":                timeframe,
+		"equity":                   equity,
+		"currency":                 currency,
+		"leverage":                 acc.Leverage,
+		"margin_free":              acc.MarginFree,
+		"volume_min":               info.VolumeMin,
+		"max_risk_pct":             maxRiskPct,
+		"typical_stop_distance":    math.Round(typicalStop*100) / 100,
+		"min_lot_risk_money":       rep.MinLotRiskMoney,
+		"min_lot_risk_pct":         rep.MinLotRiskPct,
+		"min_lot_margin":           rep.MinLotMargin,
+		"min_risk_equity":          rep.MinRiskEquity,
+		"min_margin_equity":        rep.MinMarginEquity,
+		"min_viable_equity":        rep.MinViableEquity,
+		"recommended_account_tier": recTier,
+		"recommendation":           rec,
+	})
+}
