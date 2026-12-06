@@ -186,6 +186,7 @@ scripts/health.sh           # every container healthy, core metrics fresh, bars 
 scripts/watchdog.sh         # cron-friendly: restart the services that are down
 scripts/security-check.sh   # secrets untracked, loopback only, images pinned
 scripts/restore.sh <dump> <scratch_db>                # verify a dump safely
+scripts/loadtest.sh 50000                             # time queries on a scratch DB
 CONFIRM_RESTORE=yes scripts/restore-live.sh <dump>    # destructive emergency restore
 ```
 

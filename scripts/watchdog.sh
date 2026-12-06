@@ -17,6 +17,7 @@ fi
 
 reason=$(bash scripts/health.sh 2>&1 | tail -1 || true)
 printf '%s unhealthy: %s\n' "$(date -u +%FT%TZ)" "$reason" >> "$LOG"
+bash scripts/alert.sh "hermes-quant unhealthy: $reason" critical || true
 
 for name in core brain runner news bridge qdrant postgres; do
   id=$("${DC[@]}" ps -q "$name" 2>/dev/null || true)
