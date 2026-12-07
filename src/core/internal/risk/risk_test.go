@@ -217,3 +217,99 @@ func TestCheckNoWeekendHoldingAllowDenyFailClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed on missing clock, got %+v", d)
 	}
 }
+
+func TestDailyCloseWindowDSTTransitionsUTC(t *testing.T) {
+	// Zero clock must fail closed on entry.
+	zero := DailyCloseWindow(time.Time{})
+	if !zero.BlockEntry || zero.Reason != "state:clock-missing" {
+		t.Fatalf("expected zero time to fail closed, got %+v", zero)
+	}
+
+	cases := []struct {
+		name          string
+		utc           time.Time
+		blockEntry    bool
+		shouldFlatten bool
+		forceFlatten  bool
+	}{
+		// Winter weekday (EST = UTC-5): Tue 2026-12-08
+		{"winter Tue 15:59 EST", time.Date(2026, 12, 8, 20, 59, 59, 0, time.UTC), false, false, false},
+		{"winter Tue 16:00 EST cutoff", time.Date(2026, 12, 8, 21, 0, 0, 0, time.UTC), true, false, false},
+		{"winter Tue 16:44:59 EST pre-flatten", time.Date(2026, 12, 8, 21, 44, 59, 0, time.UTC), true, false, false},
+		{"winter Tue 16:45:00 EST flatten (15m pre-close)", time.Date(2026, 12, 8, 21, 45, 0, 0, time.UTC), true, true, false},
+		{"winter Tue 16:55:00 EST force flatten", time.Date(2026, 12, 8, 21, 55, 0, 0, time.UTC), true, true, true},
+		{"winter Tue 17:00:00 EST close/rollover", time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC), true, true, true},
+		{"winter Tue 17:59:59 EST rollover end", time.Date(2026, 12, 8, 22, 59, 59, 0, time.UTC), true, true, true},
+		{"winter Tue 18:00:00 EST reopen", time.Date(2026, 12, 8, 23, 0, 0, 0, time.UTC), false, false, false},
+
+		// Summer weekday (EDT = UTC-4): Tue 2026-07-07
+		{"summer Tue 15:59 EDT", time.Date(2026, 7, 7, 19, 59, 59, 0, time.UTC), false, false, false},
+		{"summer Tue 16:00 EDT cutoff", time.Date(2026, 7, 7, 20, 0, 0, 0, time.UTC), true, false, false},
+		{"summer Tue 16:45 EDT flatten (15m pre-close)", time.Date(2026, 7, 7, 20, 45, 0, 0, time.UTC), true, true, false},
+		{"summer Tue 16:55 EDT force flatten", time.Date(2026, 7, 7, 20, 55, 0, 0, time.UTC), true, true, true},
+		{"summer Tue 17:00 EDT close/rollover", time.Date(2026, 7, 7, 21, 0, 0, 0, time.UTC), true, true, true},
+		{"summer Tue 17:59:59 EDT rollover end", time.Date(2026, 7, 7, 21, 59, 59, 0, time.UTC), true, true, true},
+		{"summer Tue 18:00 EDT reopen", time.Date(2026, 7, 7, 22, 0, 0, 0, time.UTC), false, false, false},
+
+		// DST Spring-Forward transition (Sun 2026-03-08 -> EDT UTC-4)
+		{"post spring-forward Mon 16:45 EDT", time.Date(2026, 3, 9, 20, 45, 0, 0, time.UTC), true, true, false},
+		{"post spring-forward Mon 18:00 EDT", time.Date(2026, 3, 9, 22, 0, 0, 0, time.UTC), false, false, false},
+
+		// DST Fall-Back transition (Sun 2026-11-01 -> EST UTC-5)
+		{"post fall-back Mon 15:45 EST (20:45 UTC not yet)", time.Date(2026, 11, 2, 20, 45, 0, 0, time.UTC), false, false, false},
+		{"post fall-back Mon 16:45 EST (21:45 UTC flatten)", time.Date(2026, 11, 2, 21, 45, 0, 0, time.UTC), true, true, false},
+		{"post fall-back Mon 18:00 EST reopen", time.Date(2026, 11, 2, 23, 0, 0, 0, time.UTC), false, false, false},
+	}
+
+	for _, tc := range cases {
+		got := DailyCloseWindow(tc.utc)
+		if got.BlockEntry != tc.blockEntry || got.ShouldFlatten != tc.shouldFlatten || got.ForceFlatten != tc.forceFlatten {
+			t.Errorf("%s (%s): got %+v, want block=%v flatten=%v force=%v",
+				tc.name, tc.utc.Format(time.RFC3339), got, tc.blockEntry, tc.shouldFlatten, tc.forceFlatten)
+		}
+		if tc.blockEntry && got.Reason != "risk:daily-preclose-cutoff" {
+			t.Errorf("%s: expected reason risk:daily-preclose-cutoff, got %q", tc.name, got.Reason)
+		}
+		if tc.shouldFlatten && got.FlattenReason != "daily-preclose-flatten" {
+			t.Errorf("%s: expected flatten reason daily-preclose-flatten, got %q", tc.name, got.FlattenReason)
+		}
+	}
+}
+
+func TestCombinedSchedulePolicyAndCheckDailyFlatten(t *testing.T) {
+	both := SchedulePolicy{NoWeekendHolding: true, NoOvernightHolding: true}
+
+	// Sunday 17:00 EST (22:00 UTC winter): weekend ended at 17:00 ET,
+	// daily window seamlessly holds until 18:00 ET CME/USTEC/XAUUSD reopen.
+	sun1700 := time.Date(2026, 12, 13, 22, 0, 0, 0, time.UTC)
+	got17 := ScheduleWindow(sun1700, both)
+	if !got17.BlockEntry || !got17.ShouldFlatten || !got17.ForceFlatten {
+		t.Fatalf("expected combined policy to stay blocked/flattening at Sun 17:00 ET, got %+v", got17)
+	}
+	sun1800 := time.Date(2026, 12, 13, 23, 0, 0, 0, time.UTC)
+	got18 := ScheduleWindow(sun1800, both)
+	if got18.BlockEntry || got18.ShouldFlatten {
+		t.Fatalf("expected combined policy to reopen at Sun 18:00 ET, got %+v", got18)
+	}
+
+	// Risk Check: Tuesday 16:10 EDT (20:10 UTC) inside 24/7 BTCUSD session.
+	tue := time.Date(2026, 7, 7, 20, 10, 0, 0, time.UTC)
+	s := baseState()
+	s.Now = tue
+	s.Session = Session{
+		Start: time.Date(2026, 7, 7, 0, 0, 0, 0, time.UTC),
+		End:   time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC),
+	}
+	s.Limits.NoOvernightHolding = false
+	if d := Check(s, Order{RiskPct: 0.25}); !d.Allow {
+		t.Fatalf("expected allow when NoOvernightHolding=false, got %q", d.Reason)
+	}
+	s.Limits.NoOvernightHolding = true
+	if d := Check(s, Order{RiskPct: 0.25}); d.Allow || d.Reason != "risk:daily-preclose-cutoff" {
+		t.Fatalf("expected risk:daily-preclose-cutoff denial, got %+v", d)
+	}
+	s.Now = time.Time{}
+	if d := Check(s, Order{RiskPct: 0.25}); d.Allow || d.Reason != "state:clock-missing" {
+		t.Fatalf("expected fail-closed on missing clock, got %+v", d)
+	}
+}

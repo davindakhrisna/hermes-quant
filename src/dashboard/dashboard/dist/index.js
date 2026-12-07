@@ -322,6 +322,7 @@
 					profit_target_pct: settings.data.profit_target_pct,
 					execution_mode: nextMode,
 					no_weekend_holding: Boolean(settings.data.no_weekend_holding),
+					no_overnight_holding: Boolean(settings.data.no_overnight_holding),
 				}),
 			})
 				.then(function () {
@@ -368,6 +369,7 @@
 			dd_mode: "trailing",
 			profit_target_pct: "0",
 			no_weekend_holding: false,
+			no_overnight_holding: false,
 			reset_initial_equity: false,
 		});
 		var guardDraft = guardDraftState[0];
@@ -408,6 +410,7 @@
 					dd_mode: guardDraft.dd_mode,
 					profit_target_pct: Number(guardDraft.profit_target_pct),
 					no_weekend_holding: Boolean(guardDraft.no_weekend_holding),
+					no_overnight_holding: Boolean(guardDraft.no_overnight_holding),
 					reset_initial_equity: Boolean(guardDraft.reset_initial_equity),
 				}),
 			})
@@ -1589,6 +1592,19 @@
 								: "Allowed"
 							: "-",
 					}),
+					KvRow({
+						k: "ovnt",
+						label: "Daily pre-close flatten",
+						value: s
+							? s.no_overnight_holding
+								? s.daily_should_flatten
+									? "Flatten window active (16:45-18:00 ET)"
+									: s.daily_block_entry
+										? "Pre-close cutoff active (16:00-18:00 ET)"
+										: "On (16:45 ET / 15m before 17:00 ET close)"
+								: "Off (overnight allowed)"
+							: "-",
+					}),
 					targetPct > 0
 						? KvRow({
 								k: "tgt",
@@ -1672,6 +1688,7 @@
 												dd_mode: String(s.dd_mode || "trailing"),
 												profit_target_pct: String(s.profit_target_pct || 0),
 												no_weekend_holding: Boolean(s.no_weekend_holding),
+												no_overnight_holding: Boolean(s.no_overnight_holding),
 												reset_initial_equity: false,
 											});
 										}
@@ -1870,6 +1887,38 @@
 													"option",
 													{ key: "block", value: "block" },
 													"Block & auto-flatten Fri (prop rule)",
+												),
+											],
+										),
+									]),
+									h("label", { key: "noh", className: "q-field" }, [
+										"Daily pre-close flatten",
+										h(
+											"select",
+											{
+												className: "q-select",
+												value: guardDraft.no_overnight_holding
+													? "flatten"
+													: "allow",
+												onChange: function (e) {
+													setGuardDraft(
+														Object.assign({}, guardDraft, {
+															no_overnight_holding:
+																e.target.value === "flatten",
+														}),
+													);
+												},
+											},
+											[
+												h(
+													"option",
+													{ key: "allow", value: "allow" },
+													"Off (allow overnight)",
+												),
+												h(
+													"option",
+													{ key: "flatten", value: "flatten" },
+													"Flatten 16:45 ET daily (15m pre-close)",
 												),
 											],
 										),

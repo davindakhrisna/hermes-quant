@@ -29,6 +29,11 @@ func New(pool *pgxpool.Pool, gw *gateway.Gateway, client *market.Client) *Monito
 }
 
 func (m *Monitor) Run(ctx context.Context, interval time.Duration) {
+	// Run immediately on startup so a restart right before daily/weekend close
+	// never misses an active flatten window.
+	if err := m.CheckOnce(ctx); err != nil {
+		log.Printf("monitor: %v", err)
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -43,13 +48,16 @@ func (m *Monitor) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// CheckOnce reconciles open positions against the broker. It never guesses an
-// exit price: without a closing deal the row is left untouched and logged.
+// CheckOnce reconciles open positions against the broker and enforces scheduled
+// pre-close / weekend auto-flatten. Pre-close flattening runs FIRST so a
+// transient /deals or reconciliation error can never cause a flatten to skip.
 func (m *Monitor) CheckOnce(ctx context.Context) error {
 	brokerPositions, err := m.market.Positions(ctx)
 	if err != nil {
 		return err
 	}
+	flattenErr := m.flattenForSchedule(ctx, brokerPositions)
+
 	open := make(map[string]bool, len(brokerPositions))
 	for _, position := range brokerPositions {
 		open[strconv.FormatInt(position.Ticket, 10)] = true
@@ -57,6 +65,9 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 
 	rows, err := m.pool.Query(ctx, "SELECT ticket FROM positions")
 	if err != nil {
+		if flattenErr != nil {
+			return flattenErr
+		}
 		return err
 	}
 	var tracked []string
@@ -64,12 +75,18 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		var ticket string
 		if err := rows.Scan(&ticket); err != nil {
 			rows.Close()
+			if flattenErr != nil {
+				return flattenErr
+			}
 			return err
 		}
 		tracked = append(tracked, ticket)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
+		if flattenErr != nil {
+			return flattenErr
+		}
 		return err
 	}
 	rows.Close()
@@ -81,11 +98,14 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		}
 	}
 	if len(missing) == 0 {
-		return m.flattenForWeekend(ctx, brokerPositions)
+		return flattenErr
 	}
 
 	deals, err := m.market.Deals(ctx, 30)
 	if err != nil {
+		if flattenErr != nil {
+			return flattenErr
+		}
 		return err
 	}
 	type aggregatedExit struct {
@@ -143,29 +163,29 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		log.Printf("monitor: recorded exit for %s at %v (profit=%.2f comm=%.2f swap=%.2f)",
 			ticket, exitPrice, agg.profit, agg.commission, agg.swap)
 	}
-	if werr := m.flattenForWeekend(ctx, brokerPositions); werr != nil && firstErr == nil {
-		firstErr = werr
+	if flattenErr != nil && firstErr == nil {
+		firstErr = flattenErr
 	}
 	return firstErr
 }
 
-// flattenForWeekend closes open broker positions during the Friday pre-close
-// and weekend window when no_weekend_holding is enabled and execution_mode is
-// autonomous. Co-Pilot mode never touches MT5 positions (the runner notifies
-// the trader on Telegram instead).
-func (m *Monitor) flattenForWeekend(ctx context.Context, brokerPositions []market.Position) error {
+// flattenForSchedule closes open broker positions during active daily pre-close
+// (16:45 ET, 15m before USTEC/XAUUSD 17:00 ET close) or Friday weekend flatten
+// windows when enabled and execution_mode is autonomous. Co-Pilot mode never
+// touches MT5 positions (the runner notifies the trader on Telegram instead).
+func (m *Monitor) flattenForSchedule(ctx context.Context, brokerPositions []market.Position) error {
 	if len(brokerPositions) == 0 {
 		return nil
 	}
-	var noWeekendHolding bool
+	var noWeekendHolding, noOvernightHolding bool
 	var executionMode string
 	if err := m.pool.QueryRow(ctx, `
-		SELECT no_weekend_holding, execution_mode
+		SELECT no_weekend_holding, no_overnight_holding, execution_mode
 		FROM account_guardrails
-		WHERE account_id = 1`).Scan(&noWeekendHolding, &executionMode); err != nil {
+		WHERE account_id = 1`).Scan(&noWeekendHolding, &noOvernightHolding, &executionMode); err != nil {
 		return err
 	}
-	if !noWeekendHolding || executionMode == "copilot" {
+	if (!noWeekendHolding && !noOvernightHolding) || executionMode == "copilot" {
 		return nil
 	}
 	nowFn := m.now
@@ -173,9 +193,16 @@ func (m *Monitor) flattenForWeekend(ctx context.Context, brokerPositions []marke
 		nowFn = time.Now
 	}
 	now := nowFn().UTC()
-	ws := risk.WeekendWindow(now)
-	if !ws.ShouldFlatten {
+	sw := risk.ScheduleWindow(now, risk.SchedulePolicy{
+		NoWeekendHolding:   noWeekendHolding,
+		NoOvernightHolding: noOvernightHolding,
+	})
+	if !sw.ShouldFlatten {
 		return nil
+	}
+	reason := sw.FlattenReason
+	if reason == "" {
+		reason = "schedule-flatten"
 	}
 
 	openedByTicket := make(map[string]time.Time, len(brokerPositions))
@@ -195,29 +222,29 @@ func (m *Monitor) flattenForWeekend(ctx context.Context, brokerPositions []marke
 		ticketStr := strconv.FormatInt(pos.Ticket, 10)
 		// Respect prop-firm 35s Quick Strike hold between 16:45-16:54 ET;
 		// from 16:55 ET onward ForceFlatten closes unconditionally before market close.
-		if !ws.ForceFlatten {
+		if !sw.ForceFlatten {
 			if openedAt, ok := openedByTicket[ticketStr]; ok && now.Sub(openedAt) < 35*time.Second {
-				log.Printf("monitor: weekend-flatten deferring %s (held %s < 35s Quick Strike floor)",
-					ticketStr, now.Sub(openedAt).Round(time.Second))
+				log.Printf("monitor: %s deferring %s (held %s < 35s Quick Strike floor)",
+					reason, ticketStr, now.Sub(openedAt).Round(time.Second))
 				continue
 			}
 		}
 		price, err := m.market.Close(ctx, pos.Ticket)
 		if err != nil {
-			log.Printf("monitor: weekend-flatten close %s failed: %v", ticketStr, err)
+			log.Printf("monitor: %s close %s failed: %v", reason, ticketStr, err)
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		if _, rerr := m.gw.RecordClose(ctx, ticketStr, price, "weekend-flatten"); rerr != nil && !errors.Is(rerr, gateway.ErrNotFound) {
-			log.Printf("monitor: weekend-flatten record close %s failed: %v", ticketStr, rerr)
+		if _, rerr := m.gw.RecordClose(ctx, ticketStr, price, reason); rerr != nil && !errors.Is(rerr, gateway.ErrNotFound) {
+			log.Printf("monitor: %s record close %s failed: %v", reason, ticketStr, rerr)
 			if firstErr == nil {
 				firstErr = rerr
 			}
 			continue
 		}
-		log.Printf("monitor: weekend-flatten closed %s (%s) at %v", ticketStr, pos.Symbol, price)
+		log.Printf("monitor: %s closed %s (%s) at %v", reason, ticketStr, pos.Symbol, price)
 	}
 	return firstErr
 }

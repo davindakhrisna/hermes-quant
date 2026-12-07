@@ -682,8 +682,8 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	if err := tx.QueryRow(ctx, `
-		SELECT max_risk_pct, daily_dd_pct, max_positions, max_consec_losses, allow_live, no_weekend_holding FROM account_guardrails WHERE account_id = 1`).
-		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &limits.MaxConsecLosses, &allowLive, &limits.NoWeekendHolding); err != nil {
+		SELECT max_risk_pct, daily_dd_pct, max_positions, max_consec_losses, allow_live, no_weekend_holding, no_overnight_holding FROM account_guardrails WHERE account_id = 1`).
+		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &limits.MaxConsecLosses, &allowLive, &limits.NoWeekendHolding, &limits.NoOvernightHolding); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	limits.DailyDDPct = effectiveDailyDD(limits.DailyDDPct, cfg.DailyDDPct)

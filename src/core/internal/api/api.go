@@ -362,7 +362,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
-	var allowLive, tgVerified, noWeekendHolding bool
+	var allowLive, tgVerified, noWeekendHolding, noOvernightHolding bool
 	var profile, ddMode, executionMode, currency string
 	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
 	var initialEquity *float64
@@ -370,14 +370,16 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if err := s.pool.QueryRow(r.Context(), `
 		SELECT g.allow_live, g.profile, g.dd_mode, g.execution_mode, g.daily_dd_pct, g.weekly_dd_pct,
 		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
-		       g.profit_target_pct, g.no_weekend_holding, a.currency, a.initial_equity,
+		       g.profit_target_pct, g.no_weekend_holding, g.no_overnight_holding,
+		       a.currency, a.initial_equity,
 		       COALESCE((SELECT verified FROM telegram_config WHERE id = 1), false)
 		FROM account_guardrails g
 		JOIN accounts a ON a.id = g.account_id
 		WHERE g.account_id = 1`).
 		Scan(&allowLive, &profile, &ddMode, &executionMode, &dailyDD, &weeklyDD,
 			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
-			&profitTarget, &noWeekendHolding, &currency, &initialEquity, &tgVerified); err != nil {
+			&profitTarget, &noWeekendHolding, &noOvernightHolding,
+			&currency, &initialEquity, &tgVerified); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
@@ -385,7 +387,13 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if initialEquity != nil {
 		initEq = *initialEquity
 	}
-	ws := risk.WeekendWindow(time.Now().UTC())
+	now := time.Now().UTC()
+	ws := risk.WeekendWindow(now)
+	ds := risk.DailyCloseWindow(now)
+	sw := risk.ScheduleWindow(now, risk.SchedulePolicy{
+		NoWeekendHolding:   noWeekendHolding,
+		NoOvernightHolding: noOvernightHolding,
+	})
 	presets := []AccountProfilePreset{
 		accountProfilePresets["micro-cent"],
 		accountProfilePresets["standard"],
@@ -396,10 +404,16 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allow_live": allowLive, "profile": profile, "dd_mode": ddMode,
 		"execution_mode": executionMode, "telegram_verified": tgVerified,
-		"no_weekend_holding":     noWeekendHolding,
-		"weekend_block_entry":    noWeekendHolding && ws.BlockEntry,
-		"weekend_should_flatten": noWeekendHolding && ws.ShouldFlatten,
-		"daily_dd_pct": dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
+		"no_weekend_holding":      noWeekendHolding,
+		"no_overnight_holding":    noOvernightHolding,
+		"weekend_block_entry":     noWeekendHolding && ws.BlockEntry,
+		"weekend_should_flatten":  noWeekendHolding && ws.ShouldFlatten,
+		"daily_block_entry":       noOvernightHolding && ds.BlockEntry,
+		"daily_should_flatten":    noOvernightHolding && ds.ShouldFlatten,
+		"schedule_block_entry":    sw.BlockEntry,
+		"schedule_should_flatten": sw.ShouldFlatten,
+		"schedule_flatten_reason": sw.FlattenReason,
+		"daily_dd_pct":            dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
 		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,
 		"currency": currency, "initial_equity": initEq, "presets": presets,
@@ -1065,34 +1079,36 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, errors.New("api: deactivate the live workspace before deleting it"))
 		return
 	}
-	var history int
-	if err := tx.QueryRow(r.Context(), `
-		SELECT (SELECT count(*) FROM intents WHERE workspace_id = $1 AND state <> 'rejected')
-		     + (SELECT count(*) FROM fills f JOIN intents i ON f.intent_id = i.id WHERE i.workspace_id = $1)
-		     + (SELECT count(*) FROM positions WHERE workspace_id = $1)
-		     + (SELECT count(*) FROM trades WHERE workspace_id = $1)`, id).Scan(&history); err != nil {
+	var openPositions int
+	if err := tx.QueryRow(r.Context(), "SELECT count(*) FROM positions WHERE workspace_id = $1", id).Scan(&openPositions); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if history > 0 {
-		writeErr(w, http.StatusConflict, errors.New("api: workspace has trading history"))
+	if openPositions > 0 {
+		writeErr(w, http.StatusConflict, errors.New("api: close open positions before deleting workspace"))
 		return
 	}
-	if _, err := tx.Exec(r.Context(), "DELETE FROM intents WHERE workspace_id = $1 AND state = 'rejected'", id); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
+	// Clean cascade delete of all history tied to this non-live workspace
+	// (postmortems, RSI cycles, proposals, Co-Pilot signals, trades, fills,
+	// intents, config, and workspace row) inside one atomic transaction.
+	cleanupStmts := []string{
+		"DELETE FROM postmortems WHERE workspace_id = $1 OR ticket IN (SELECT ticket FROM trades WHERE workspace_id = $1)",
+		"DELETE FROM rsi_cycles WHERE live_workspace_id = $1",
+		"UPDATE rsi_cycles SET created_workspace_id = NULL WHERE created_workspace_id = $1",
+		"DELETE FROM proposals WHERE workspace_id = $1",
+		"UPDATE proposals SET created_workspace_id = NULL WHERE created_workspace_id = $1",
+		"DELETE FROM copilot_signals WHERE workspace_id = $1",
+		"DELETE FROM trades WHERE workspace_id = $1",
+		"DELETE FROM fills WHERE intent_id IN (SELECT id FROM intents WHERE workspace_id = $1)",
+		"DELETE FROM intents WHERE workspace_id = $1",
+		"DELETE FROM workspace_configs WHERE workspace_id = $1",
+		"DELETE FROM workspaces WHERE id = $1",
 	}
-	if _, err := tx.Exec(r.Context(), "DELETE FROM proposals WHERE workspace_id = $1", id); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if _, err := tx.Exec(r.Context(), "DELETE FROM workspace_configs WHERE workspace_id = $1", id); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if _, err := tx.Exec(r.Context(), "DELETE FROM workspaces WHERE id = $1", id); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
+	for _, stmt := range cleanupStmts {
+		if _, err := tx.Exec(r.Context(), stmt, id); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)

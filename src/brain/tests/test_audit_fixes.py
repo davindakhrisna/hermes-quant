@@ -461,6 +461,29 @@ class AuditRegressionTests(unittest.TestCase):
             ),
             (True, True),
         )
+        self.assertEqual(
+            runner.schedule_guard_flags(
+                {
+                    "no_weekend_holding": False,
+                    "no_overnight_holding": True,
+                    "schedule_block_entry": True,
+                    "schedule_should_flatten": True,
+                    "schedule_flatten_reason": "daily-preclose-flatten",
+                }
+            ),
+            (True, True, "daily-preclose-flatten"),
+        )
+        self.assertEqual(
+            runner.schedule_guard_flags(
+                {
+                    "no_weekend_holding": False,
+                    "no_overnight_holding": False,
+                    "schedule_block_entry": True,
+                    "schedule_should_flatten": True,
+                }
+            ),
+            (False, False, ""),
+        )
 
 
 if __name__ == "__main__":

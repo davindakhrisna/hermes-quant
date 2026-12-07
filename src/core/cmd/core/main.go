@@ -75,7 +75,7 @@ func main() {
 		sync := account.New(st.Pool, marketClient, killDD)
 		syncFn = sync.SyncOnce
 		go sync.Run(runCtx, 30*time.Second)
-		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 20*time.Second)
+		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 10*time.Second)
 	}
 
 	srv := &http.Server{

@@ -47,18 +47,41 @@ def format_copilot_timestamp(epoch_utc: float) -> str:
     )
 
 
-def weekend_guard_flags(guardrails: dict | None) -> tuple[bool, bool]:
-    """Return (block_entry, should_flatten) from core /api/settings guardrails.
+def schedule_guard_flags(guardrails: dict | None) -> tuple[bool, bool, str]:
+    """Return (block_entry, should_flatten, flatten_reason) from core /api/settings.
 
-    Core computes the DST-aware America/New_York window with embedded tzdata so
-    Go and Python share a single source of truth.
+    Core computes the DST-aware America/New_York window (both Friday weekend and
+    daily 16:45 ET pre-close / 15m before USTEC/XAUUSD 17:00 ET close) using
+    embedded tzdata so Go and Python share a single source of truth.
     """
-    if not guardrails or not guardrails.get("no_weekend_holding"):
-        return False, False
-    return (
-        bool(guardrails.get("weekend_block_entry")),
-        bool(guardrails.get("weekend_should_flatten")),
-    )
+    if not guardrails:
+        return False, False, ""
+    weekend_on = bool(guardrails.get("no_weekend_holding"))
+    daily_on = bool(guardrails.get("no_overnight_holding"))
+    if not weekend_on and not daily_on:
+        return False, False, ""
+    if "schedule_block_entry" in guardrails or "schedule_should_flatten" in guardrails:
+        return (
+            bool(guardrails.get("schedule_block_entry")),
+            bool(guardrails.get("schedule_should_flatten")),
+            str(guardrails.get("schedule_flatten_reason") or ""),
+        )
+    w_block = weekend_on and bool(guardrails.get("weekend_block_entry"))
+    w_flat = weekend_on and bool(guardrails.get("weekend_should_flatten"))
+    d_block = daily_on and bool(guardrails.get("daily_block_entry"))
+    d_flat = daily_on and bool(guardrails.get("daily_should_flatten"))
+    reason = ""
+    if w_flat:
+        reason = "weekend-flatten"
+    elif d_flat:
+        reason = "daily-preclose-flatten"
+    return (w_block or d_block), (w_flat or d_flat), reason
+
+
+def weekend_guard_flags(guardrails: dict | None) -> tuple[bool, bool]:
+    """Backward-compatible wrapper returning (block_entry, should_flatten)."""
+    block_entry, should_flatten, _ = schedule_guard_flags(guardrails)
+    return block_entry, should_flatten
 
 
 def to_bars(rows: list[dict]) -> list[Bar]:
@@ -395,27 +418,40 @@ def main() -> int:
             except (OSError, ValueError, KeyError, RuntimeError):
                 guardrails = None
             execution_mode = str((guardrails or {}).get("execution_mode") or "auto")
-            weekend_block_entry, weekend_should_flatten = weekend_guard_flags(
-                guardrails
+            schedule_block_entry, schedule_should_flatten, flatten_reason = (
+                schedule_guard_flags(guardrails)
             )
             if (
                 execution_mode == "copilot"
-                and weekend_should_flatten
+                and schedule_should_flatten
                 and current.get("open_positions", 0) > 0
             ):
                 today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
-                if last_weekend_warned != today_utc:
+                warn_key = f"{flatten_reason or 'schedule'}:{today_utc}"
+                if last_weekend_warned != warn_key:
                     try:
                         tg = core_client.telegram_runtime()
                     except (OSError, ValueError, KeyError, RuntimeError):
                         tg = {"verified": False}
                     if tg.get("verified"):
+                        is_daily = flatten_reason == "daily-preclose-flatten"
+                        title = (
+                            "[DAILY FLATTEN REMINDER]"
+                            if is_daily
+                            else "[WEEKEND FLATTEN REMINDER]"
+                        )
+                        detail = (
+                            "Daily pre-close guardrail is active (15m before 17:00 ET USTEC/XAUUSD close / rollover).\n"
+                            "Close open positions manually in MT5 before 17:00 ET."
+                            if is_daily
+                            else "Prop-firm no-weekend-holding guardrail is active.\n"
+                            "Close open positions manually in MT5 before Friday 17:00 ET market close."
+                        )
                         msg = (
-                            f"[WEEKEND FLATTEN REMINDER] {workspace['symbol']}\n"
+                            f"{title} {workspace['symbol']}\n"
                             f"Time: {format_copilot_timestamp(time.time())}\n"
                             f"Open positions: {current.get('open_positions', 0)}\n"
-                            "Prop-firm no-weekend-holding guardrail is active.\n"
-                            "Close open positions manually in MT5 before Friday 17:00 ET market close."
+                            f"{detail}"
                         )
                         ok, err = core_client.send_telegram_message(
                             str(tg.get("bot_token") or ""),
@@ -423,14 +459,14 @@ def main() -> int:
                             msg,
                         )
                         if ok:
-                            last_weekend_warned = today_utc
+                            last_weekend_warned = warn_key
                             print(
-                                "runner: [co-pilot] sent weekend flatten reminder",
+                                f"runner: [co-pilot] sent {flatten_reason or 'schedule'} reminder",
                                 flush=True,
                             )
                         else:
                             print(
-                                f"runner: [co-pilot] weekend reminder failed ({err})",
+                                f"runner: [co-pilot] schedule reminder failed ({err})",
                                 flush=True,
                             )
 
@@ -473,7 +509,7 @@ def main() -> int:
                     )
                     if macro_note:
                         print(f"runner: {macro_note}", flush=True)
-            if not weekend_block_entry and should_act(
+            if not schedule_block_entry and should_act(
                 current, last_ts, last_acted, signal
             ):
                 symbol = core_client.symbol(workspace["symbol"])
@@ -583,7 +619,7 @@ def main() -> int:
                             else:
                                 raise
             elif (
-                not weekend_block_entry
+                not schedule_block_entry
                 and execution_mode == "copilot"
                 and current.get("allow_live")
                 and not current.get("halted")

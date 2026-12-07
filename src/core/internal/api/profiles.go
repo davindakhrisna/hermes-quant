@@ -25,10 +25,11 @@ type AccountProfilePreset struct {
 	KillDDPct       float64 `json:"kill_dd_pct"`
 	MaxPositions    int     `json:"max_positions"`
 	MaxConsecLosses int     `json:"max_consec_losses"`
-	DDMode           string  `json:"dd_mode"`
-	ProfitTargetPct  float64 `json:"profit_target_pct"`
-	ExecutionMode    string  `json:"execution_mode,omitempty"`
-	NoWeekendHolding bool    `json:"no_weekend_holding"`
+	DDMode             string  `json:"dd_mode"`
+	ProfitTargetPct    float64 `json:"profit_target_pct"`
+	ExecutionMode      string  `json:"execution_mode,omitempty"`
+	NoWeekendHolding   bool    `json:"no_weekend_holding"`
+	NoOvernightHolding bool    `json:"no_overnight_holding"`
 }
 
 var accountProfilePresets = map[string]AccountProfilePreset{
@@ -114,6 +115,7 @@ type guardrailsUpdate struct {
 	ProfitTargetPct    *float64 `json:"profit_target_pct"`
 	ExecutionMode      string   `json:"execution_mode"`
 	NoWeekendHolding   *bool    `json:"no_weekend_holding"`
+	NoOvernightHolding *bool    `json:"no_overnight_holding"`
 	ResetInitialEquity bool     `json:"reset_initial_equity"`
 }
 
@@ -165,6 +167,9 @@ func resolveGuardrailsUpdate(in guardrailsUpdate) (AccountProfilePreset, error) 
 	}
 	if in.NoWeekendHolding != nil {
 		out.NoWeekendHolding = *in.NoWeekendHolding
+	}
+	if in.NoOvernightHolding != nil {
+		out.NoOvernightHolding = *in.NoOvernightHolding
 	}
 
 	if out.MaxRiskPct <= 0 || out.MaxRiskPct > 5.0 {
@@ -233,12 +238,13 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		    dd_mode = $8, profit_target_pct = $9,
 		    execution_mode = COALESCE(NULLIF($10, ''), execution_mode),
 		    no_weekend_holding = $11,
+		    no_overnight_holding = $12,
 		    updated_at = now()
 		WHERE account_id = 1`,
 		resolved.Name, resolved.MaxRiskPct, resolved.DailyDDPct, resolved.WeeklyDDPct,
 		resolved.KillDDPct, resolved.MaxPositions, resolved.MaxConsecLosses,
 		resolved.DDMode, resolved.ProfitTargetPct, resolved.ExecutionMode,
-		resolved.NoWeekendHolding); err != nil {
+		resolved.NoWeekendHolding, resolved.NoOvernightHolding); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}

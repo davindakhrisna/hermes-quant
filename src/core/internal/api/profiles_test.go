@@ -120,4 +120,16 @@ func TestNoWeekendHoldingPresetsAndOverride(t *testing.T) {
 	if err != nil || propOverride.NoWeekendHolding {
 		t.Fatalf("expected explicit NoWeekendHolding=false override on prop-phase1, got %+v err=%v", propOverride, err)
 	}
+
+	dailyOn := true
+	withDaily, err := resolveGuardrailsUpdate(guardrailsUpdate{
+		Profile:            "prop-phase1",
+		NoOvernightHolding: &dailyOn,
+	})
+	if err != nil || !withDaily.NoOvernightHolding || !withDaily.NoWeekendHolding {
+		t.Fatalf("expected NoOvernightHolding=true with prop-phase1 preset, got %+v err=%v", withDaily, err)
+	}
+	if propOverride.NoOvernightHolding {
+		t.Fatal("expected NoOvernightHolding to default false")
+	}
 }
