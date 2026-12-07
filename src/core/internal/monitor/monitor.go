@@ -5,6 +5,7 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strconv"
 	"time"
@@ -13,16 +14,18 @@ import (
 
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
+	"hermes-quant/core/internal/risk"
 )
 
 type Monitor struct {
 	pool   *pgxpool.Pool
 	gw     *gateway.Gateway
 	market *market.Client
+	now    func() time.Time
 }
 
 func New(pool *pgxpool.Pool, gw *gateway.Gateway, client *market.Client) *Monitor {
-	return &Monitor{pool: pool, gw: gw, market: client}
+	return &Monitor{pool: pool, gw: gw, market: client, now: time.Now}
 }
 
 func (m *Monitor) Run(ctx context.Context, interval time.Duration) {
@@ -78,7 +81,7 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		}
 	}
 	if len(missing) == 0 {
-		return nil
+		return m.flattenForWeekend(ctx, brokerPositions)
 	}
 
 	deals, err := m.market.Deals(ctx, 30)
@@ -139,6 +142,82 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		}
 		log.Printf("monitor: recorded exit for %s at %v (profit=%.2f comm=%.2f swap=%.2f)",
 			ticket, exitPrice, agg.profit, agg.commission, agg.swap)
+	}
+	if werr := m.flattenForWeekend(ctx, brokerPositions); werr != nil && firstErr == nil {
+		firstErr = werr
+	}
+	return firstErr
+}
+
+// flattenForWeekend closes open broker positions during the Friday pre-close
+// and weekend window when no_weekend_holding is enabled and execution_mode is
+// autonomous. Co-Pilot mode never touches MT5 positions (the runner notifies
+// the trader on Telegram instead).
+func (m *Monitor) flattenForWeekend(ctx context.Context, brokerPositions []market.Position) error {
+	if len(brokerPositions) == 0 {
+		return nil
+	}
+	var noWeekendHolding bool
+	var executionMode string
+	if err := m.pool.QueryRow(ctx, `
+		SELECT no_weekend_holding, execution_mode
+		FROM account_guardrails
+		WHERE account_id = 1`).Scan(&noWeekendHolding, &executionMode); err != nil {
+		return err
+	}
+	if !noWeekendHolding || executionMode == "copilot" {
+		return nil
+	}
+	nowFn := m.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	ws := risk.WeekendWindow(now)
+	if !ws.ShouldFlatten {
+		return nil
+	}
+
+	openedByTicket := make(map[string]time.Time, len(brokerPositions))
+	if rows, err := m.pool.Query(ctx, "SELECT ticket, opened_at FROM positions"); err == nil {
+		for rows.Next() {
+			var t string
+			var openedAt time.Time
+			if rows.Scan(&t, &openedAt) == nil {
+				openedByTicket[t] = openedAt.UTC()
+			}
+		}
+		rows.Close()
+	}
+
+	var firstErr error
+	for _, pos := range brokerPositions {
+		ticketStr := strconv.FormatInt(pos.Ticket, 10)
+		// Respect prop-firm 35s Quick Strike hold between 16:45-16:54 ET;
+		// from 16:55 ET onward ForceFlatten closes unconditionally before market close.
+		if !ws.ForceFlatten {
+			if openedAt, ok := openedByTicket[ticketStr]; ok && now.Sub(openedAt) < 35*time.Second {
+				log.Printf("monitor: weekend-flatten deferring %s (held %s < 35s Quick Strike floor)",
+					ticketStr, now.Sub(openedAt).Round(time.Second))
+				continue
+			}
+		}
+		price, err := m.market.Close(ctx, pos.Ticket)
+		if err != nil {
+			log.Printf("monitor: weekend-flatten close %s failed: %v", ticketStr, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if _, rerr := m.gw.RecordClose(ctx, ticketStr, price, "weekend-flatten"); rerr != nil && !errors.Is(rerr, gateway.ErrNotFound) {
+			log.Printf("monitor: weekend-flatten record close %s failed: %v", ticketStr, rerr)
+			if firstErr == nil {
+				firstErr = rerr
+			}
+			continue
+		}
+		log.Printf("monitor: weekend-flatten closed %s (%s) at %v", ticketStr, pos.Symbol, price)
 	}
 	return firstErr
 }

@@ -19,10 +19,11 @@ func Deny(reason string) Decision { return Decision{Allow: false, Reason: reason
 // Limits are the configured guardrails. Zero values are invalid on purpose:
 // a missing limit must be an explicit configuration error, not a silent allow.
 type Limits struct {
-	MaxRiskPct      float64
-	DailyDDPct      float64
-	MaxPositions    int
-	MaxConsecLosses int
+	MaxRiskPct       float64
+	DailyDDPct       float64
+	MaxPositions     int
+	MaxConsecLosses  int
+	NoWeekendHolding bool
 }
 
 func (l Limits) Validate() error {
@@ -93,6 +94,11 @@ func Check(state State, order Order) Decision {
 	}
 	if !state.Session.Contains(state.Now) {
 		return Deny("session:closed")
+	}
+	if state.Limits.NoWeekendHolding {
+		if ws := WeekendWindow(state.Now); ws.BlockEntry {
+			return Deny(ws.Reason)
+		}
 	}
 	if state.OpenPositions >= state.Limits.MaxPositions {
 		return Deny("risk:max-positions")

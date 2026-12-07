@@ -21,6 +21,7 @@ import (
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/recon"
+	"hermes-quant/core/internal/risk"
 	"hermes-quant/core/internal/sizing"
 )
 
@@ -361,7 +362,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
-	var allowLive, tgVerified bool
+	var allowLive, tgVerified, noWeekendHolding bool
 	var profile, ddMode, executionMode, currency string
 	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
 	var initialEquity *float64
@@ -369,14 +370,14 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if err := s.pool.QueryRow(r.Context(), `
 		SELECT g.allow_live, g.profile, g.dd_mode, g.execution_mode, g.daily_dd_pct, g.weekly_dd_pct,
 		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
-		       g.profit_target_pct, a.currency, a.initial_equity,
+		       g.profit_target_pct, g.no_weekend_holding, a.currency, a.initial_equity,
 		       COALESCE((SELECT verified FROM telegram_config WHERE id = 1), false)
 		FROM account_guardrails g
 		JOIN accounts a ON a.id = g.account_id
 		WHERE g.account_id = 1`).
 		Scan(&allowLive, &profile, &ddMode, &executionMode, &dailyDD, &weeklyDD,
 			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
-			&profitTarget, &currency, &initialEquity, &tgVerified); err != nil {
+			&profitTarget, &noWeekendHolding, &currency, &initialEquity, &tgVerified); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
@@ -384,6 +385,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if initialEquity != nil {
 		initEq = *initialEquity
 	}
+	ws := risk.WeekendWindow(time.Now().UTC())
 	presets := []AccountProfilePreset{
 		accountProfilePresets["micro-cent"],
 		accountProfilePresets["standard"],
@@ -394,6 +396,9 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allow_live": allowLive, "profile": profile, "dd_mode": ddMode,
 		"execution_mode": executionMode, "telegram_verified": tgVerified,
+		"no_weekend_holding":     noWeekendHolding,
+		"weekend_block_entry":    noWeekendHolding && ws.BlockEntry,
+		"weekend_should_flatten": noWeekendHolding && ws.ShouldFlatten,
 		"daily_dd_pct": dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
 		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,

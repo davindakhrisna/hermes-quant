@@ -82,3 +82,42 @@ func TestTelegramConfigRequiresAdminTokenAndMasksSecret(t *testing.T) {
 		t.Fatalf("unexpected masked token: %q", got)
 	}
 }
+
+func TestNoWeekendHoldingPresetsAndOverride(t *testing.T) {
+	for _, prop := range []string{"prop-phase1", "prop-phase2", "prop-funded"} {
+		got, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: prop})
+		if err != nil {
+			t.Fatalf("%s failed: %v", prop, err)
+		}
+		if !got.NoWeekendHolding {
+			t.Fatalf("expected %s to default NoWeekendHolding=true", prop)
+		}
+	}
+	for _, retail := range []string{"micro-cent", "standard"} {
+		got, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: retail})
+		if err != nil {
+			t.Fatalf("%s failed: %v", retail, err)
+		}
+		if got.NoWeekendHolding {
+			t.Fatalf("expected %s to default NoWeekendHolding=false", retail)
+		}
+	}
+
+	enable := true
+	stdWithGuard, err := resolveGuardrailsUpdate(guardrailsUpdate{
+		Profile:          "standard",
+		NoWeekendHolding: &enable,
+	})
+	if err != nil || !stdWithGuard.NoWeekendHolding {
+		t.Fatalf("expected explicit NoWeekendHolding=true override on standard, got %+v err=%v", stdWithGuard, err)
+	}
+
+	disable := false
+	propOverride, err := resolveGuardrailsUpdate(guardrailsUpdate{
+		Profile:          "prop-phase1",
+		NoWeekendHolding: &disable,
+	})
+	if err != nil || propOverride.NoWeekendHolding {
+		t.Fatalf("expected explicit NoWeekendHolding=false override on prop-phase1, got %+v err=%v", propOverride, err)
+	}
+}

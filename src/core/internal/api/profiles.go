@@ -25,9 +25,10 @@ type AccountProfilePreset struct {
 	KillDDPct       float64 `json:"kill_dd_pct"`
 	MaxPositions    int     `json:"max_positions"`
 	MaxConsecLosses int     `json:"max_consec_losses"`
-	DDMode          string  `json:"dd_mode"`
-	ProfitTargetPct float64 `json:"profit_target_pct"`
-	ExecutionMode   string  `json:"execution_mode,omitempty"`
+	DDMode           string  `json:"dd_mode"`
+	ProfitTargetPct  float64 `json:"profit_target_pct"`
+	ExecutionMode    string  `json:"execution_mode,omitempty"`
+	NoWeekendHolding bool    `json:"no_weekend_holding"`
 }
 
 var accountProfilePresets = map[string]AccountProfilePreset{
@@ -58,43 +59,46 @@ var accountProfilePresets = map[string]AccountProfilePreset{
 		ProfitTargetPct: 0,
 	},
 	"prop-phase1": {
-		Name:            "prop-phase1",
-		Label:           "Prop Phase 1 (4%/8% -> +8%)",
-		Description:     "$5k-$10k prop challenge Phase 1: 0.5% risk, 3.2% daily & 6.8% static kill buffer, auto-locks at +8%.",
-		MaxRiskPct:      0.5,
-		DailyDDPct:      3.2,
-		WeeklyDDPct:     5.0,
-		KillDDPct:       6.8,
-		MaxPositions:    1,
-		MaxConsecLosses: 3,
-		DDMode:          "static",
-		ProfitTargetPct: 8.0,
+		Name:             "prop-phase1",
+		Label:            "Prop Phase 1 (4%/8% -> +8%)",
+		Description:      "$5k-$10k prop challenge Phase 1: 0.5% risk, 3.2% daily & 6.8% static kill buffer, auto-locks at +8%, no weekend holding.",
+		MaxRiskPct:       0.5,
+		DailyDDPct:       3.2,
+		WeeklyDDPct:      5.0,
+		KillDDPct:        6.8,
+		MaxPositions:     1,
+		MaxConsecLosses:  3,
+		DDMode:           "static",
+		ProfitTargetPct:  8.0,
+		NoWeekendHolding: true,
 	},
 	"prop-phase2": {
-		Name:            "prop-phase2",
-		Label:           "Prop Phase 2 (4%/8% -> +4%)",
-		Description:     "$5k-$10k prop verification Phase 2: 0.4% risk, 3.2% daily & 6.8% static kill buffer, auto-locks at +4%.",
-		MaxRiskPct:      0.4,
-		DailyDDPct:      3.2,
-		WeeklyDDPct:     5.0,
-		KillDDPct:       6.8,
-		MaxPositions:    1,
-		MaxConsecLosses: 3,
-		DDMode:          "static",
-		ProfitTargetPct: 4.0,
+		Name:             "prop-phase2",
+		Label:            "Prop Phase 2 (4%/8% -> +4%)",
+		Description:      "$5k-$10k prop verification Phase 2: 0.4% risk, 3.2% daily & 6.8% static kill buffer, auto-locks at +4%, no weekend holding.",
+		MaxRiskPct:       0.4,
+		DailyDDPct:       3.2,
+		WeeklyDDPct:      5.0,
+		KillDDPct:        6.8,
+		MaxPositions:     1,
+		MaxConsecLosses:  3,
+		DDMode:           "static",
+		ProfitTargetPct:  4.0,
+		NoWeekendHolding: true,
 	},
 	"prop-funded": {
-		Name:            "prop-funded",
-		Label:           "Prop Funded (4%/8% Static)",
-		Description:     "$5k-$10k Stellar Lite funded account: 0.35% risk, 3.2% static daily & 6.8% static kill buffer, 10-day cycle compounding.",
-		MaxRiskPct:      0.35,
-		DailyDDPct:      3.2,
-		WeeklyDDPct:     5.0,
-		KillDDPct:       6.8,
-		MaxPositions:    1,
-		MaxConsecLosses: 3,
-		DDMode:          "static",
-		ProfitTargetPct: 0,
+		Name:             "prop-funded",
+		Label:            "Prop Funded (4%/8% Static)",
+		Description:      "$5k-$10k Stellar Lite funded account: 0.35% risk, 3.2% static daily & 6.8% static kill buffer, 10-day cycle compounding, no weekend holding.",
+		MaxRiskPct:       0.35,
+		DailyDDPct:       3.2,
+		WeeklyDDPct:      5.0,
+		KillDDPct:        6.8,
+		MaxPositions:     1,
+		MaxConsecLosses:  3,
+		DDMode:           "static",
+		ProfitTargetPct:  0,
+		NoWeekendHolding: true,
 	},
 }
 
@@ -109,6 +113,7 @@ type guardrailsUpdate struct {
 	DDMode             string   `json:"dd_mode"`
 	ProfitTargetPct    *float64 `json:"profit_target_pct"`
 	ExecutionMode      string   `json:"execution_mode"`
+	NoWeekendHolding   *bool    `json:"no_weekend_holding"`
 	ResetInitialEquity bool     `json:"reset_initial_equity"`
 }
 
@@ -157,6 +162,9 @@ func resolveGuardrailsUpdate(in guardrailsUpdate) (AccountProfilePreset, error) 
 			return out, errors.New("api: execution_mode must be 'auto' or 'copilot'")
 		}
 		out.ExecutionMode = in.ExecutionMode
+	}
+	if in.NoWeekendHolding != nil {
+		out.NoWeekendHolding = *in.NoWeekendHolding
 	}
 
 	if out.MaxRiskPct <= 0 || out.MaxRiskPct > 5.0 {
@@ -224,11 +232,13 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		    kill_dd_pct = $5, max_positions = $6, max_consec_losses = $7,
 		    dd_mode = $8, profit_target_pct = $9,
 		    execution_mode = COALESCE(NULLIF($10, ''), execution_mode),
+		    no_weekend_holding = $11,
 		    updated_at = now()
 		WHERE account_id = 1`,
 		resolved.Name, resolved.MaxRiskPct, resolved.DailyDDPct, resolved.WeeklyDDPct,
 		resolved.KillDDPct, resolved.MaxPositions, resolved.MaxConsecLosses,
-		resolved.DDMode, resolved.ProfitTargetPct, resolved.ExecutionMode); err != nil {
+		resolved.DDMode, resolved.ProfitTargetPct, resolved.ExecutionMode,
+		resolved.NoWeekendHolding); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}

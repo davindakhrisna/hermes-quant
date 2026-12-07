@@ -321,6 +321,7 @@
 					dd_mode: settings.data.dd_mode,
 					profit_target_pct: settings.data.profit_target_pct,
 					execution_mode: nextMode,
+					no_weekend_holding: Boolean(settings.data.no_weekend_holding),
 				}),
 			})
 				.then(function () {
@@ -366,6 +367,7 @@
 			max_consec_losses: "3",
 			dd_mode: "trailing",
 			profit_target_pct: "0",
+			no_weekend_holding: false,
 			reset_initial_equity: false,
 		});
 		var guardDraft = guardDraftState[0];
@@ -405,6 +407,7 @@
 					max_consec_losses: Number(guardDraft.max_consec_losses),
 					dd_mode: guardDraft.dd_mode,
 					profit_target_pct: Number(guardDraft.profit_target_pct),
+					no_weekend_holding: Boolean(guardDraft.no_weekend_holding),
 					reset_initial_equity: Boolean(guardDraft.reset_initial_equity),
 				}),
 			})
@@ -1573,6 +1576,19 @@
 									: "Off")
 							: "-",
 					}),
+					KvRow({
+						k: "wknd",
+						label: "Weekend holding",
+						value: s
+							? s.no_weekend_holding
+								? s.weekend_should_flatten
+									? "Blocked (flatten window active)"
+									: s.weekend_block_entry
+										? "Blocked (weekend cutoff active)"
+										: "Blocked (Fri 16:00 ET cutoff / 16:45 flatten)"
+								: "Allowed"
+							: "-",
+					}),
 					targetPct > 0
 						? KvRow({
 								k: "tgt",
@@ -1655,6 +1671,7 @@
 												),
 												dd_mode: String(s.dd_mode || "trailing"),
 												profit_target_pct: String(s.profit_target_pct || 0),
+												no_weekend_holding: Boolean(s.no_weekend_holding),
 												reset_initial_equity: false,
 											});
 										}
@@ -1825,6 +1842,37 @@
 												);
 											},
 										}),
+									]),
+									h("label", { key: "nwh", className: "q-field" }, [
+										"Weekend holding",
+										h(
+											"select",
+											{
+												className: "q-select",
+												value: guardDraft.no_weekend_holding
+													? "block"
+													: "allow",
+												onChange: function (e) {
+													setGuardDraft(
+														Object.assign({}, guardDraft, {
+															no_weekend_holding: e.target.value === "block",
+														}),
+													);
+												},
+											},
+											[
+												h(
+													"option",
+													{ key: "allow", value: "allow" },
+													"Allow weekend holding",
+												),
+												h(
+													"option",
+													{ key: "block", value: "block" },
+													"Block & auto-flatten Fri (prop rule)",
+												),
+											],
+										),
 									]),
 								]),
 								h("div", { key: "ga", className: "q-actions" }, [

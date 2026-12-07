@@ -429,6 +429,39 @@ class AuditRegressionTests(unittest.TestCase):
         formatted = runner.format_copilot_timestamp(ts)
         self.assertEqual(formatted, "2026-12-06 22:30:02 WIB (15:30:02 UTC)")
 
+    def test_weekend_guard_flags_respects_toggle(self) -> None:
+        self.assertEqual(runner.weekend_guard_flags(None), (False, False))
+        self.assertEqual(
+            runner.weekend_guard_flags(
+                {
+                    "no_weekend_holding": False,
+                    "weekend_block_entry": True,
+                    "weekend_should_flatten": True,
+                }
+            ),
+            (False, False),
+        )
+        self.assertEqual(
+            runner.weekend_guard_flags(
+                {
+                    "no_weekend_holding": True,
+                    "weekend_block_entry": True,
+                    "weekend_should_flatten": False,
+                }
+            ),
+            (True, False),
+        )
+        self.assertEqual(
+            runner.weekend_guard_flags(
+                {
+                    "no_weekend_holding": True,
+                    "weekend_block_entry": True,
+                    "weekend_should_flatten": True,
+                }
+            ),
+            (True, True),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

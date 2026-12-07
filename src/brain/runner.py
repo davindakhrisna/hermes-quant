@@ -47,6 +47,20 @@ def format_copilot_timestamp(epoch_utc: float) -> str:
     )
 
 
+def weekend_guard_flags(guardrails: dict | None) -> tuple[bool, bool]:
+    """Return (block_entry, should_flatten) from core /api/settings guardrails.
+
+    Core computes the DST-aware America/New_York window with embedded tzdata so
+    Go and Python share a single source of truth.
+    """
+    if not guardrails or not guardrails.get("no_weekend_holding"):
+        return False, False
+    return (
+        bool(guardrails.get("weekend_block_entry")),
+        bool(guardrails.get("weekend_should_flatten")),
+    )
+
+
 def to_bars(rows: list[dict]) -> list[Bar]:
     return [
         Bar(
@@ -314,6 +328,7 @@ def manage_open_positions(
 def main() -> int:
     last_acted: int | None = None
     last_pre_alerted: int | None = None
+    last_weekend_warned: str | None = None
     last_review = 0.0
     last_proposal = 0.0
     last_rsi = 0.0
@@ -380,6 +395,44 @@ def main() -> int:
             except (OSError, ValueError, KeyError, RuntimeError):
                 guardrails = None
             execution_mode = str((guardrails or {}).get("execution_mode") or "auto")
+            weekend_block_entry, weekend_should_flatten = weekend_guard_flags(
+                guardrails
+            )
+            if (
+                execution_mode == "copilot"
+                and weekend_should_flatten
+                and current.get("open_positions", 0) > 0
+            ):
+                today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
+                if last_weekend_warned != today_utc:
+                    try:
+                        tg = core_client.telegram_runtime()
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        tg = {"verified": False}
+                    if tg.get("verified"):
+                        msg = (
+                            f"[WEEKEND FLATTEN REMINDER] {workspace['symbol']}\n"
+                            f"Time: {format_copilot_timestamp(time.time())}\n"
+                            f"Open positions: {current.get('open_positions', 0)}\n"
+                            "Prop-firm no-weekend-holding guardrail is active.\n"
+                            "Close open positions manually in MT5 before Friday 17:00 ET market close."
+                        )
+                        ok, err = core_client.send_telegram_message(
+                            str(tg.get("bot_token") or ""),
+                            str(tg.get("chat_id") or ""),
+                            msg,
+                        )
+                        if ok:
+                            last_weekend_warned = today_utc
+                            print(
+                                "runner: [co-pilot] sent weekend flatten reminder",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"runner: [co-pilot] weekend reminder failed ({err})",
+                                flush=True,
+                            )
 
             raw_signal = signal_for(snapshot, strategy)
             if execution_mode != "copilot" and current.get("open_positions", 0) > 0:
@@ -420,7 +473,9 @@ def main() -> int:
                     )
                     if macro_note:
                         print(f"runner: {macro_note}", flush=True)
-            if should_act(current, last_ts, last_acted, signal):
+            if not weekend_block_entry and should_act(
+                current, last_ts, last_acted, signal
+            ):
                 symbol = core_client.symbol(workspace["symbol"])
                 stop_distance = strategy.stop_distance(to_bars(snapshot))
                 try:
@@ -528,7 +583,8 @@ def main() -> int:
                             else:
                                 raise
             elif (
-                execution_mode == "copilot"
+                not weekend_block_entry
+                and execution_mode == "copilot"
                 and current.get("allow_live")
                 and not current.get("halted")
                 and current.get("open_positions", 0) == 0
