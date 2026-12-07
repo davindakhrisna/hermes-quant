@@ -1062,7 +1062,8 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	var history int
 	if err := tx.QueryRow(r.Context(), `
-		SELECT (SELECT count(*) FROM intents WHERE workspace_id = $1)
+		SELECT (SELECT count(*) FROM intents WHERE workspace_id = $1 AND state <> 'rejected')
+		     + (SELECT count(*) FROM fills f JOIN intents i ON f.intent_id = i.id WHERE i.workspace_id = $1)
 		     + (SELECT count(*) FROM positions WHERE workspace_id = $1)
 		     + (SELECT count(*) FROM trades WHERE workspace_id = $1)`, id).Scan(&history); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
@@ -1070,6 +1071,10 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if history > 0 {
 		writeErr(w, http.StatusConflict, errors.New("api: workspace has trading history"))
+		return
+	}
+	if _, err := tx.Exec(r.Context(), "DELETE FROM intents WHERE workspace_id = $1 AND state = 'rejected'", id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	if _, err := tx.Exec(r.Context(), "DELETE FROM proposals WHERE workspace_id = $1", id); err != nil {
