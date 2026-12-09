@@ -2,20 +2,6 @@
 
 Single Docker Compose stack for a 24/7, single-account autonomous and Co-Pilot trading system.
 
-## Architecture
-
-| Service | Image | Responsibility |
-|---|---|---|
-| `mt5` | `ghcr.io/davindakhrisna/hermes-quant/mt5` | MetaTrader 5 under Wine + KasmVNC (`127.0.0.1:3000`) + `mt5linux` RPyC server (`127.0.0.1:8001`) |
-| `bridge` | `ghcr.io/davindakhrisna/hermes-quant/bridge` | HTTP-to-RPyC proxy; sole MT5 client on the `execution` network |
-| `core` | `ghcr.io/davindakhrisna/hermes-quant/core` | Go control plane: gateway, risk checks, sizing, order ledger, reconciliation, account guardrails, Telegram config store, HTTP API (no published port) |
-| `brain` / `runner` / `news` | `ghcr.io/davindakhrisna/hermes-quant/brain` | Python strategy plane: backtest/WFO, live runner (Auto and Co-Pilot), postmortem classifier, phased RSI loop, macro/derivatives engine, ForexFactory/RSS news halt service |
-| `postgres` / `backup` | `postgres:17-alpine` | Primary state store (`schema_migrations`) and verified daily `pg_dump` rotation (keeps 7) |
-| `qdrant` | `qdrant/qdrant` (digest-pinned) | Vector memory for RSI trade postmortems and macro-regime history |
-| `hermes` (`--profile hermes`) | `nousresearch/hermes-agent:latest` | Agent gateway, chat UI, and Quant dashboard plugin (`/quant` on `127.0.0.1:9119`) |
-
-Detailed module boundaries, invariants, and data flow: [`docs/codebase-map.md`](docs/codebase-map.md).
-
 ## Hard Invariants
 
 1. Exactly one live workspace at a time (enforced by Postgres partial unique index and order gateway).
@@ -93,41 +79,6 @@ The Hermes container supervises both the gateway and dashboard (`HERMES_DASHBOAR
 - **Phased RSI ladder:** evaluates live workspace performance at `N = 15 -> 35 -> 75 -> 120 -> 160 -> 200` closed trades. Triggered cycles run walk-forward out-of-sample validation (`src/brain/backtest/`) with spread, commission, swap, and macro-bias parity before creating a new candidate draft workspace (`created_by = rsi-agent`).
 - **News & Macro:** ForexFactory weekly calendar halts new entries around high-impact USD events; public RSS and derivatives/rates feeds compute advisory directional bias and volatility regime.
 - **Agent tools & skills:** `src/tools-plugin` (`mt5_state`, `mt5_bars`, `mt5_place_order`, `mt5_positions`, `mt5_close`, `mt5_gate`, `mt5_halt`, `quant_backtest`) and read-only skills in `src/skills/` (`quant-doctrine`, `macro-regime-analyst`, `strategy-architect`, `risk-auditor`, `usd-instrument-playbooks`). BYOK model credentials belong in `data/hermes/config.yaml` and `data/hermes/.env`.
-
-## Configuration
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `CUSTOM_USER` | required | KasmVNC desktop and Hermes dashboard login |
-| `PASSWORD` | required | KasmVNC desktop and Hermes dashboard password |
-| `POSTGRES_PASSWORD` | required | Postgres password |
-| `POSTGRES_USER` / `POSTGRES_DB` | `cloudquant` | Postgres user and database name |
-| `CORE_ADMIN_TOKEN` | empty (dev) | Shared token required for human-only control-plane writes (`live`, `guardrails`, `workspaces`, `telegram`, `resume`) |
-| `KILL_DD_PCT` | `20` | Peak-drawdown hard kill threshold |
-| `BROKER_TZ_OFFSET_SECONDS` | `0` | Broker server offset from UTC in seconds (e.g. `0` for UTC, `7200`/`10800` for GMT+2/+3) |
-| `HERMES_QUANT_{MT5,BRIDGE,CORE,BRAIN}_IMAGE` | `hermes-quant-*` | Override service images with pinned GHCR release tags |
-| `HERMES_IMAGE` | `nousresearch/hermes-agent:latest` | Hermes agent container image |
-
-See [`.env.example`](.env.example) for the complete annotated template.
-
-## Verification & Operations
-
-```bash
-# Static and unit test suites
-cd src/core && go vet ./... && go test ./...
-cd src/brain && ruff check . && python3 -m unittest discover -s tests -t .
-python3 -m unittest discover -s src/tools-plugin -p "test_*.py"
-docker compose --env-file .env.example config -q
-
-# Runtime verification and operations
-scripts/verify/verify.sh          # config, fail-loud env, loopback ports, health, plugin & theme
-scripts/verify/security-check.sh  # untracked secrets, loopback only, pinned images, non-root
-scripts/verify/check-theme.sh     # dashboard CSS token compliance
-scripts/ops/health.sh             # container health, fresh metrics, bar recency
-scripts/ops/watchdog.sh           # cron-friendly auto-restart for unhealthy services
-scripts/ops/backup.sh             # on-demand verified pg_dump into backups/
-scripts/ops/restore.sh <dump> <scratch_db>
-```
 
 ## Documentation
 
