@@ -1,4 +1,4 @@
-# hermes-quant
+# Hermes Quant
 
 Single Docker Compose stack for a 24/7, single-account autonomous and Co-Pilot trading system.
 
