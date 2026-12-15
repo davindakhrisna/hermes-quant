@@ -320,7 +320,10 @@ done
 [[ "$(psql_t "SELECT exit_reason FROM trades WHERE ticket = '$ticket_b'")" == "sl/tp" ]] || fail 'exit reason is not sl/tp'
 pass 'monitor recorded the broker-side exit'
 
-stale="${intent//\"e2e-1\"/\"e2e-2\"}"
+price_stale=$(req GET "/api/price?name=BTCUSDm" | jq -er .ask)
+sl_stale=$(jq -n "$price_stale - 500")
+tp_stale=$(jq -n "$price_stale + 1000")
+stale=$(printf '{"workspace_id":%s,"idem_key":"e2e-2","symbol":"BTCUSDm","side":"buy","volume":1.0,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_a" "$sl_stale" "$tp_stale")
 [[ "$(status_of POST /api/intents "$stale")" == "409" ]] || fail 'order from an archived workspace must be rejected'
 pass 'archived workspace cannot place orders'
 
