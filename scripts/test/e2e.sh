@@ -35,7 +35,7 @@ run_py() {
 	if [[ "$E2E_RUNNER_MODE" == "docker" ]]; then
 		docker run --rm --network "$E2E_NET" -e CORE_URL="$E2E_CORE_INTERNAL" "$E2E_RUNNER_IMAGE" python -c "$code"
 	else
-		"${DC[@]}" exec -T runner python -c "$code"
+		"${DC[@]}" exec -T brain python -c "$code"
 	fi
 }
 

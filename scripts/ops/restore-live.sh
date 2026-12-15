@@ -26,7 +26,7 @@ gzip -t "$DUMP" || {
 }
 
 echo "restore-live: stopping writers"
-"${DC[@]}" stop core brain runner news backup >/dev/null
+"${DC[@]}" stop core brain backup >/dev/null
 
 echo "restore-live: replacing $DB from $DUMP"
 "${DC[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U "$USER" -d postgres -c \
@@ -36,7 +36,7 @@ echo "restore-live: replacing $DB from $DUMP"
 gunzip -c "$DUMP" | "${DC[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U "$USER" -d "$DB" >/dev/null
 
 echo "restore-live: restarting writers"
-"${DC[@]}" start backup core brain runner news >/dev/null
+"${DC[@]}" start backup core brain >/dev/null
 sleep 8
 tables=$("${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -tAc \
 	"SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'")

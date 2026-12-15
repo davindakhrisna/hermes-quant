@@ -35,7 +35,7 @@ if [[ "$reason" != "$last" ]]; then
 	printf '%s' "$reason" >"$STATE"
 fi
 
-for name in core brain runner news bridge qdrant postgres; do
+for name in core brain bridge qdrant postgres; do
 	id=$("${DC[@]}" ps -a -q "$name" 2>/dev/null || true)
 	[[ -n "$id" ]] || continue
 	state=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")

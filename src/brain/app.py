@@ -8,12 +8,17 @@ writes orders or workspaces.
 import json
 import math
 import os
+import signal
 import sys
+import threading
+import time
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import core_client
+import news_service
+import runner
 from backtest.wfo import evaluate_wfo_gate, walk_forward
 from engine import Bar, Costs, run
 from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
@@ -300,6 +305,84 @@ def test_telegram(_payload: dict) -> dict:
     }
 
 
+class WorkerSupervisor:
+    """Supervises background worker threads so /healthz fails loud if one exits."""
+
+    def __init__(self, workers: list[tuple[str, object]]) -> None:
+        self._specs = workers
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._threads: dict[str, threading.Thread] = {}
+        self._heartbeats: dict[str, float] = {}
+        self._errors: dict[str, str] = {}
+        self._exited: dict[str, bool] = {}
+
+    def start(self) -> None:
+        for name, target in self._specs:
+            with self._lock:
+                self._exited[name] = False
+                self._errors.pop(name, None)
+
+            def _run(worker_name: str = name, fn=target) -> None:
+                def _beat() -> None:
+                    with self._lock:
+                        self._heartbeats[worker_name] = time.time()
+
+                completed = False
+                try:
+                    _beat()
+                    rc = fn(stop_event=self._stop_event, on_heartbeat=_beat)
+                    completed = True
+                    if not self._stop_event.is_set():
+                        with self._lock:
+                            self._errors[worker_name] = (
+                                f"exited unexpectedly (code={rc})"
+                            )
+                finally:
+                    with self._lock:
+                        self._exited[worker_name] = True
+                        if not completed and not self._stop_event.is_set():
+                            self._errors.setdefault(
+                                worker_name, "crashed (see stderr traceback)"
+                            )
+
+            t = threading.Thread(target=_run, name=f"brain-{name}", daemon=True)
+            self._threads[name] = t
+            t.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        deadline = time.monotonic() + timeout
+        for t in self._threads.values():
+            remaining = max(0.0, deadline - time.monotonic())
+            t.join(timeout=remaining)
+
+    def health(self) -> tuple[bool, dict[str, dict]]:
+        with self._lock:
+            status: dict[str, dict] = {}
+            all_ok = True
+            for name, _ in self._specs:
+                thread = self._threads.get(name)
+                alive = bool(thread is not None and thread.is_alive())
+                err = self._errors.get(name, "")
+                exited = self._exited.get(name, False)
+                ok = alive and not exited and not err
+                if not ok:
+                    all_ok = False
+                entry: dict[str, object] = {
+                    "alive": alive,
+                    "last_heartbeat": self._heartbeats.get(name),
+                }
+                if err:
+                    entry["error"] = err
+                status[name] = entry
+            return all_ok, status
+
+
+class BrainHTTPServer(ThreadingHTTPServer):
+    supervisor: WorkerSupervisor | None = None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hermes-quant-brain/" + VERSION
 
@@ -316,9 +399,23 @@ class Handler(BaseHTTPRequestHandler):
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         try:
             if parsed.path == "/healthz":
-                self._json(
-                    200, {"status": "ok", "service": "brain", "version": VERSION}
-                )
+                sup = getattr(self.server, "supervisor", None)
+                if sup is None:
+                    self._json(
+                        200, {"status": "ok", "service": "brain", "version": VERSION}
+                    )
+                else:
+                    ok, workers = sup.health()
+                    code = 200 if ok else 503
+                    self._json(
+                        code,
+                        {
+                            "status": "ok" if ok else "degraded",
+                            "service": "brain",
+                            "version": VERSION,
+                            "workers": workers,
+                        },
+                    )
             elif parsed.path == "/macro/bias":
                 inst = query.get("instrument", "BTCUSD")
                 self._json(200, core_client.macro_bias(inst))
@@ -375,13 +472,45 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def _workers_enabled() -> bool:
+    return os.environ.get("BRAIN_RUN_WORKERS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def main() -> int:
     if not os.environ.get("CORE_URL"):
         print("brain: CORE_URL is required", file=sys.stderr)
         return 1
     port = int(os.environ.get("PORT", "8081"))
+    server = BrainHTTPServer(("0.0.0.0", port), Handler)
+    supervisor: WorkerSupervisor | None = None
+    if _workers_enabled():
+        supervisor = WorkerSupervisor(
+            [("runner", runner.main), ("news", news_service.main)]
+        )
+        supervisor.start()
+        server.supervisor = supervisor
+        print("brain: runner and news workers started", flush=True)
+
+    def _shutdown(_signum, _frame) -> None:
+        if supervisor is not None:
+            supervisor._stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
+
     print(f"brain listening on :{port}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if supervisor is not None:
+            supervisor.stop()
+        server.server_close()
     return 0
 
 

@@ -348,7 +348,17 @@ def manage_open_positions(
     return updated
 
 
-def main() -> int:
+def _wait(stop_event: threading.Event | None, seconds: float) -> bool:
+    if stop_event is not None:
+        return stop_event.wait(seconds)
+    time.sleep(seconds)
+    return False
+
+
+def main(
+    stop_event: threading.Event | None = None,
+    on_heartbeat=None,
+) -> int:
     last_acted: int | None = None
     last_pre_alerted: int | None = None
     last_weekend_warned: str | None = None
@@ -369,7 +379,9 @@ def main() -> int:
         finally:
             proposal_running.release()
 
-    while True:
+    while not (stop_event and stop_event.is_set()):
+        if on_heartbeat is not None:
+            on_heartbeat()
         try:
             if time.time() - last_proposal >= 21600 and proposal_running.acquire(
                 blocking=False
@@ -402,7 +414,8 @@ def main() -> int:
                 workspace["symbol"], workspace["timeframe"], 500
             )
             if not snapshot:
-                time.sleep(interval)
+                if _wait(stop_event, interval):
+                    break
                 continue
             strategy = make_strategy(
                 workspace.get("params"),
@@ -411,7 +424,8 @@ def main() -> int:
             last_ts = int(snapshot[-1]["ts"])
             if not bars_fresh(last_ts, int(time.time()), workspace["timeframe"]):
                 print(f"runner: stale bars last={last_ts}, skipping", flush=True)
-                time.sleep(interval)
+                if _wait(stop_event, interval):
+                    break
                 continue
             try:
                 guardrails = core_client.settings()
@@ -545,7 +559,8 @@ def main() -> int:
                                 "runner: [co-pilot] blocked — Telegram bot not verified",
                                 flush=True,
                             )
-                            time.sleep(interval)
+                            if _wait(stop_event, interval):
+                                break
                             continue
                         entry_px = (
                             float(tick["ask"])
@@ -747,7 +762,8 @@ def main() -> int:
                             )
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             print(f"runner: {exc}", flush=True)
-        time.sleep(interval)
+        if _wait(stop_event, interval):
+            break
     return 0
 
 

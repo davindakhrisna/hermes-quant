@@ -7,7 +7,7 @@ add flat top-level scripts or monolithic files to `src/brain/`.
 ## Top-Level Layout
 
 ```text
-compose.yaml          Single runtime stack (all 10 services; never add a 2nd compose)
+compose.yaml          Single runtime stack (all 8 services; never add a 2nd compose)
 AGENTS.md             Hard invariants, commands, review & verification gates
 docs/                 Operator guides & architectural standards (this map, runbook, readiness)
 ops/                  Host systemd units & cron examples (watchdogs, daily summaries)
@@ -22,7 +22,7 @@ src/                  Application source code (6 planes)
 |---|---|---|
 | `scripts/ops/` | Live operations, health, alerting, backups & restores | `health.sh`, `watchdog.sh`, `daily-summary.sh`, `alert.sh`, `backup.sh`, `backup-loop.sh`, `restore.sh`, `restore-live.sh` |
 | `scripts/verify/` | Static, security, theme, plugin & agent smoke gates | `verify.sh`, `verify-plugin.sh`, `check-theme.sh`, `security-check.sh`, `agent-smoke.sh` |
-| `scripts/test/` | E2E suites, load tests & long-running soak harnesses | `e2e.sh`, `e2e-isolated.sh`, `e2e-safe.sh`, `loadtest.sh`, `loadtest-api.sh`, `loadtest-orders.sh`, `soak.sh` |
+| `scripts/test/` | E2E suites, offline unit runner, load tests & long-running soak harnesses | `unit.sh`, `e2e.sh`, `e2e-isolated.sh`, `e2e-safe.sh`, `loadtest.sh`, `loadtest-api.sh`, `loadtest-orders.sh`, `soak.sh` |
 | `scripts/agent/` | One-shot Hermes CLI helpers | `agent.sh` |
 
 Rule: Every script inside `scripts/<bucket>/` resolves the repo root via

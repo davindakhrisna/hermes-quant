@@ -2,9 +2,10 @@ import io
 import unittest
 import urllib.error
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
 from news import Event, halt_state
-from news_service import sync_news_halt
+from news_service import AtrRatioCache, needs_atr_ratio, sync_news_halt
 
 T0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 
@@ -75,3 +76,23 @@ class NewsTests(unittest.TestCase):
         )
         self.assertFalse(still2)
         self.assertEqual(c2.resumed, 1)
+
+    def test_needs_atr_ratio_only_in_tier1_post_cooldown_window(self) -> None:
+        t1 = [Event("CPI", T0, 1)]
+        t2 = [Event("PMI", T0, 2)]
+        self.assertFalse(needs_atr_ratio(T0 - timedelta(minutes=10), t1))
+        self.assertFalse(needs_atr_ratio(T0 + timedelta(minutes=20), t1))
+        self.assertTrue(needs_atr_ratio(T0 + timedelta(minutes=45), t1))
+        self.assertFalse(needs_atr_ratio(T0 + timedelta(minutes=95), t1))
+        self.assertFalse(needs_atr_ratio(T0 + timedelta(minutes=45), t2))
+
+    def test_atr_ratio_cache_reuses_within_ttl_and_refreshes_after(self) -> None:
+        cache = AtrRatioCache(ttl_seconds=60.0)
+        with mock.patch(
+            "news_service.current_atr_ratio", side_effect=[1.25, 1.80]
+        ) as patched:
+            self.assertEqual(cache.get(object(), now_mono=100.0), 1.25)
+            self.assertEqual(cache.get(object(), now_mono=130.0), 1.25)
+            self.assertEqual(patched.call_count, 1)
+            self.assertEqual(cache.get(object(), now_mono=161.0), 1.80)
+            self.assertEqual(patched.call_count, 2)

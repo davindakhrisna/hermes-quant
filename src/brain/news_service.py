@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import zlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import core_client
 from engine import Bar
@@ -22,11 +23,12 @@ from macro import (
     fetch_btc_derivatives,
     fetch_fomc_odds,
 )
-from news import Event, halt_state
+from news import COOLDOWN, Event, halt_state
 from news_feed import fetch as fetch_feed
 
 CALENDAR = os.environ.get("NEWS_CALENDAR", "/app/news/calendar.json")
-INTERVAL = float(os.environ.get("NEWS_INTERVAL", "30"))
+INTERVAL = float(os.environ.get("NEWS_INTERVAL", "60"))
+ATR_CACHE_SECONDS = float(os.environ.get("NEWS_ATR_CACHE_SECONDS", "60"))
 SOURCE = os.environ.get("NEWS_SOURCE", "forexfactory")
 
 
@@ -69,6 +71,39 @@ def events_now() -> list[Event]:
         if _cache_events:
             return _cache_events
     return load()
+
+
+def needs_atr_ratio(now_utc: datetime, events: list[Event]) -> bool:
+    """Return True only during the 1h post-cooldown window after a Tier-1 event."""
+    for event in events:
+        if (
+            event.tier == 1
+            and event.at + COOLDOWN
+            < now_utc
+            <= event.at + COOLDOWN + timedelta(hours=1)
+        ):
+            return True
+    return False
+
+
+class AtrRatioCache:
+    """Caches ATR5/ATR20 across ticks so closed-bar ratios are not recomputed redundantly."""
+
+    def __init__(self, ttl_seconds: float = ATR_CACHE_SECONDS) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self._cached_at: float = 0.0
+        self._cached_ratio: float = 1.0
+        self._has_value: bool = False
+
+    def get(self, client, now_mono: float | None = None) -> float:
+        now = time.monotonic() if now_mono is None else now_mono
+        if self._has_value and now - self._cached_at < self.ttl_seconds:
+            return self._cached_ratio
+        ratio = current_atr_ratio(client)
+        self._cached_ratio = ratio
+        self._cached_at = now
+        self._has_value = True
+        return ratio
 
 
 def current_atr_ratio(client) -> float:
@@ -256,19 +291,28 @@ def sync_news_halt(
     return halted_by_news
 
 
-def main() -> int:
+def main(
+    stop_event: threading.Event | None = None,
+    on_heartbeat=None,
+) -> int:
     halted_by_news = False
     last_macro = 0.0
     prev_fomc: dict | None = None
-    while True:
+    atr_cache = AtrRatioCache()
+    while not (stop_event and stop_event.is_set()):
+        if on_heartbeat is not None:
+            on_heartbeat()
         try:
             if time.time() - last_macro >= 900:
                 last_macro = time.time()
                 prev_fomc = publish_macro_snapshots(core_client, prev_fomc=prev_fomc)
+            now_utc = datetime.now(UTC)
             events = events_now()
-            ratio = current_atr_ratio(core_client)
+            ratio = (
+                atr_cache.get(core_client) if needs_atr_ratio(now_utc, events) else 0.0
+            )
             halted_by_news = sync_news_halt(
-                core_client, datetime.now(UTC), events, halted_by_news, atr_ratio=ratio
+                core_client, now_utc, events, halted_by_news, atr_ratio=ratio
             )
         except (
             OSError,
@@ -279,7 +323,11 @@ def main() -> int:
             zlib.error,
         ) as exc:
             print(f"news: {exc}", flush=True)
-        time.sleep(INTERVAL)
+        if stop_event is not None:
+            if stop_event.wait(INTERVAL):
+                break
+        else:
+            time.sleep(INTERVAL)
     return 0
 
 
