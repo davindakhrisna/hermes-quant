@@ -6,13 +6,30 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
 HERMES_BIN="/opt/hermes/.venv/bin/hermes"
+RSI_MODEL="${RSI_MODEL:-deepseek-v4.1-flash}"
+RSI_PROVIDER="${RSI_PROVIDER:-opencode-go}"
+RSI_REASONING_EFFORT="${RSI_REASONING_EFFORT:-high}"
+
+if docker compose version >/dev/null 2>&1; then
+	DC=(docker compose)
+else
+	DC=(docker-compose)
+fi
 
 run_hermes() {
-	docker compose --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
+	"${DC[@]}" --profile hermes --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
 		"$HERMES_BIN" "$@"
 }
 
-existing=$(run_hermes cron list 2>/dev/null || true)
+# Wait briefly for stage2-hook UID/GID setup when invoked right after `up -d`.
+existing=""
+for _ in $(seq 1 15); do
+	if existing="$(run_hermes cron list 2>/dev/null)"; then
+		break
+	fi
+	existing=""
+	sleep 2
+done
 
 if ! grep -q "quant-rsi-cycle" <<<"$existing"; then
 	run_hermes cron create "30m" \
@@ -20,6 +37,9 @@ if ! grep -q "quant-rsi-cycle" <<<"$existing"; then
 		--deliver local \
 		--catch-up off \
 		--timezone UTC \
+		--model "$RSI_MODEL" \
+		--provider "$RSI_PROVIDER" \
+		--reasoning-effort "$RSI_REASONING_EFFORT" \
 		--skill quant-doctrine \
 		--skill strategy-architect \
 		--skill risk-auditor \
@@ -46,11 +66,14 @@ else
 	echo "setup-cron: quant-macro-curation already exists"
 fi
 
-# Enforce strict least-privilege toolsets on autonomous cron jobs (no terminal,
-# file, code_execution, browser, or cronjob tools — Hard Invariants #3 & #8).
-docker compose --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
-	/opt/hermes/.venv/bin/python -c '
-import json, pathlib
+# Keep quant-rsi-cycle pinned to its dedicated model/effort and enforce strict
+# least-privilege toolsets on autonomous cron jobs (no terminal, file,
+# code_execution, browser, or cronjob tools — Hard Invariants #3 & #8).
+rsi_id="$(
+	"${DC[@]}" --profile hermes --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
+		/opt/hermes/.venv/bin/python - "$RSI_MODEL" "$RSI_PROVIDER" "$RSI_REASONING_EFFORT" <<'PY'
+import json, pathlib, sys
+rsi_model, rsi_provider, rsi_effort = sys.argv[1:4]
 p = pathlib.Path("/opt/data/cron/jobs.json")
 if not p.exists():
     raise SystemExit(0)
@@ -60,21 +83,39 @@ policy = {
     "quant-macro-curation": ["trading", "skills", "web", "memory"],
 }
 changed = False
+rsi_job_id = ""
 for job in data.get("jobs", []):
     name = job.get("name", "")
     want = policy.get(name)
     if want and job.get("enabled_toolsets") != want:
         job["enabled_toolsets"] = want
         changed = True
-    if name == "quant-rsi-cycle" and "min_sample=30" in str(job.get("prompt", "")):
-        job["prompt"] = str(job["prompt"]).replace(
-            "min_sample=30",
-            "min_sample=15 (Phased RSI Ladder: 15->35->75->120->160->200)",
-        )
-        changed = True
+    if name == "quant-rsi-cycle":
+        if (
+            job.get("model") != rsi_model
+            or job.get("provider") != rsi_provider
+            or job.get("reasoning_effort") != rsi_effort
+        ):
+            rsi_job_id = str(job.get("id", ""))
+        if "min_sample=30" in str(job.get("prompt", "")):
+            job["prompt"] = str(job.get("prompt")).replace(
+                "min_sample=30",
+                "min_sample=15 (Phased RSI Ladder: 15->35->75->120->160->200)",
+            )
+            changed = True
 if changed:
     p.write_text(json.dumps(data, indent=2) + "\n")
-    print("setup-cron: locked enabled_toolsets for autonomous quant jobs")
-'
+if rsi_job_id:
+    print(rsi_job_id)
+PY
+)"
+
+if [ -n "$rsi_id" ]; then
+	run_hermes cron edit "$rsi_id" \
+		--model "$RSI_MODEL" \
+		--provider "$RSI_PROVIDER" \
+		--reasoning-effort "$RSI_REASONING_EFFORT"
+	echo "setup-cron: pinned quant-rsi-cycle ($rsi_id) to $RSI_PROVIDER/$RSI_MODEL (effort=$RSI_REASONING_EFFORT)"
+fi
 
 run_hermes cron list
