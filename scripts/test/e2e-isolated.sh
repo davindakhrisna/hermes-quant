@@ -9,9 +9,19 @@ DC=(docker compose --env-file "$ENV_FILE")
 USER="${POSTGRES_USER:-$(sed -n 's/^POSTGRES_USER=//p' "$ENV_FILE" | head -1)}"
 USER="${USER:-cloudquant}"
 PASS="${POSTGRES_PASSWORD:-$(sed -n 's/^POSTGRES_PASSWORD=//p' "$ENV_FILE" | head -1)}"
+ENV_CORE_IMAGE=$(sed -n 's/^HERMES_QUANT_CORE_IMAGE=//p' "$ENV_FILE" | head -1 || true)
+ENV_BRAIN_IMAGE=$(sed -n 's/^HERMES_QUANT_BRAIN_IMAGE=//p' "$ENV_FILE" | head -1 || true)
+CORE_IMAGE="${HERMES_QUANT_CORE_IMAGE:-${ENV_CORE_IMAGE:-hermes-quant-core}}"
+BRAIN_IMAGE="${HERMES_QUANT_BRAIN_IMAGE:-${ENV_BRAIN_IMAGE:-hermes-quant-brain}}"
 DB="cloudquant_e2e"
 CORE="e2e-core"
-NET=$(docker inspect hermes-quant-postgres-1 --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+PG_CTR=$("${DC[@]}" ps -q postgres)
+BR_CTR=$("${DC[@]}" ps -q bridge || true)
+NET=$(docker inspect "$PG_CTR" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+EXEC_NET=""
+if [[ -n "$BR_CTR" ]]; then
+	EXEC_NET=$(docker inspect "$BR_CTR" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+fi
 
 [[ "${E2E_CONFIRM:-}" == "yes" ]] || {
 	echo "e2e-isolated: set E2E_CONFIRM=yes (the shared demo account will trade)" >&2
@@ -42,7 +52,10 @@ docker run -d --rm --name "$CORE" --network "$NET" \
 	-e "DATABASE_URL=postgres://$USER:$PASS@postgres:5432/$DB?sslmode=disable" \
 	-e BROKER=http -e BRIDGE_URL=http://bridge:8090 \
 	-e ACCOUNT_EQUITY=10000 -e ACCOUNT_MODE=hedging \
-	hermes-quant-core >/dev/null
+	"$CORE_IMAGE" >/dev/null
+if [[ -n "$EXEC_NET" && "$EXEC_NET" != "$NET" ]]; then
+	docker network connect "$EXEC_NET" "$CORE"
+fi
 for _ in $(seq 1 30); do
 	docker exec "$CORE" curl -sf http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break
 	sleep 1
@@ -63,5 +76,6 @@ export E2E_CORE_CTR="$CORE"
 export E2E_RUNNER_MODE=docker
 export E2E_CORE_INTERNAL="http://$CORE:8080"
 export E2E_NET="$NET"
+export E2E_RUNNER_IMAGE="$BRAIN_IMAGE"
 echo "e2e-isolated: running suite against $DB"
 bash scripts/test/e2e.sh
