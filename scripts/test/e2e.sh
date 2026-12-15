@@ -342,6 +342,11 @@ pass 'live trading disabled again'
 # Recursive self improvement: a win rate below target must promote a new draft
 # workspace automatically, without any human approval.
 live_id=$(psql_t "SELECT id FROM workspaces WHERE status = 'live'")
+for _ in $(seq 1 25); do
+	bar_count=$(psql_t "SELECT count(*) FROM bars WHERE symbol = 'ETHUSDm' AND timeframe = 'M15'")
+	[[ "$bar_count" -ge 100 ]] && break
+	sleep 3
+done
 psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
   SELECT $live_id, 'rsi-sim-' || g, 'ETHUSDm', 'buy', 0.01, 100, 100, -1, -1, 'sl/tp'
   FROM generate_series(1, 30) AS g" >/dev/null
