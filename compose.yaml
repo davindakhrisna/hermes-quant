@@ -15,6 +15,7 @@ services:
     image: postgres:17-alpine
     restart: unless-stopped
     mem_limit: 256m
+    memswap_limit: 512m
     logging: *logs
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cloudquant}
@@ -33,7 +34,8 @@ services:
     image: ${HERMES_QUANT_MT5_IMAGE:-hermes-quant-mt5}
     container_name: mt5
     restart: unless-stopped
-    mem_limit: 1200m
+    mem_limit: 512m
+    memswap_limit: 1536m
     logging: *logs
     networks:
       - execution
@@ -48,6 +50,8 @@ services:
       - GID=${GID:-1000}
       - CUSTOM_USER=${CUSTOM_USER:?Set CUSTOM_USER in .env (copy .env.example)}
       - PASSWORD=${PASSWORD:?Set PASSWORD in .env (copy .env.example)}
+      - MT5_ENABLE_VNC=${MT5_ENABLE_VNC:-1}
+      - MT5_XVFB_SCREEN=${MT5_XVFB_SCREEN:-}
       - MT5_CMD_OPTIONS=${MT5_CMD_OPTIONS:-}
       - MT5_SERVER_HOST=${MT5_SERVER_HOST:-0.0.0.0}
       - MT5_SERVER_PORT=${MT5_SERVER_PORT:-8001}
@@ -58,6 +62,7 @@ services:
     image: ${HERMES_QUANT_BRIDGE_IMAGE:-hermes-quant-bridge}
     restart: unless-stopped
     mem_limit: 128m
+    memswap_limit: 256m
     logging: *logs
     networks:
       - execution
@@ -83,6 +88,7 @@ services:
     image: ${HERMES_QUANT_CORE_IMAGE:-hermes-quant-core}
     restart: unless-stopped
     mem_limit: 128m
+    memswap_limit: 256m
     logging: *logs
     networks:
       - default
@@ -111,6 +117,7 @@ services:
     image: qdrant/qdrant@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
     restart: unless-stopped
     mem_limit: 128m
+    memswap_limit: 256m
     logging: *logs
     volumes:
       - qdrantdata:/qdrant/storage
@@ -128,6 +135,7 @@ services:
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
     mem_limit: 224m
+    memswap_limit: 512m
     logging: *logs
     environment:
       - PORT=8081
@@ -154,17 +162,13 @@ services:
     profiles: ["hermes"]
     image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
     restart: unless-stopped
-    mem_limit: 1024m
+    mem_limit: 512m
+    memswap_limit: 1280m
     logging: *logs
     environment:
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}
-      # The image supervises the dashboard next to the gateway in this one
-      # container. Two containers on the same /opt/data fight over the runtime
-      # profile lock and the chat sidecar never stays connected.
-      - HERMES_DASHBOARD=1
-      - HERMES_DASHBOARD_HOST=0.0.0.0
-      - HERMES_DASHBOARD_PORT=9119
+      - HERMES_DASHBOARD=0
       - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${CUSTOM_USER:?Set CUSTOM_USER in .env}
       - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${PASSWORD:?Set PASSWORD in .env}
       - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:-}
@@ -196,6 +200,8 @@ services:
     <<: *hardening
     image: postgres:17-alpine
     restart: unless-stopped
+    mem_limit: 64m
+    memswap_limit: 128m
     logging: *logs
     environment:
       - PGPASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}

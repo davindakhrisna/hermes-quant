@@ -4,6 +4,7 @@ set -uo pipefail
 
 readonly KASM_PORT="${CUSTOM_PORT:-3000}"
 readonly MT5_SERVER_PORT="${MT5_SERVER_PORT:-8001}"
+readonly MT5_ENABLE_VNC="${MT5_ENABLE_VNC:-1}"
 
 port_is_open() {
 	local host="$1"
@@ -12,10 +13,14 @@ port_is_open() {
 }
 
 status=0
-if ! port_is_open 127.0.0.1 "$KASM_PORT"; then
-	printf 'KasmVNC is not listening on port %s\n' "$KASM_PORT" >&2
-	status=1
-fi
+case "$MT5_ENABLE_VNC" in
+1 | true | TRUE | True | yes | YES | Yes)
+	if ! port_is_open 127.0.0.1 "$KASM_PORT"; then
+		printf 'KasmVNC is not listening on port %s\n' "$KASM_PORT" >&2
+		status=1
+	fi
+	;;
+esac
 if ! port_is_open 127.0.0.1 "$MT5_SERVER_PORT"; then
 	printf 'mt5linux is not listening on port %s\n' "$MT5_SERVER_PORT" >&2
 	status=1

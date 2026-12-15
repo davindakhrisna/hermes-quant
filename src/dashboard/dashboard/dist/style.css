@@ -9,19 +9,19 @@
  */
 
 .q-root {
-  --q-ink: var(--color-card-foreground, var(--midground));
-  --q-muted-ink: var(--color-muted-foreground, var(--color-text-secondary));
-  --q-surface: var(--color-card);
-  --q-surface-inset: var(--color-muted);
-  --q-surface-base: var(--background-base, var(--background));
-  --q-border: var(--color-border);
+  --q-ink: var(--color-card-foreground, var(--ui-text-primary, var(--midground)));
+  --q-muted-ink: var(--color-muted-foreground, var(--ui-text-secondary, var(--color-text-secondary)));
+  --q-surface: var(--color-card, var(--ui-bg-card));
+  --q-surface-inset: var(--color-muted, var(--ui-bg-secondary));
+  --q-surface-base: var(--background-base, var(--ui-bg-primary, var(--background)));
+  --q-border: var(--color-border, var(--ui-border));
   --q-border-strong: color-mix(in srgb, var(--q-ink) 35%, transparent);
-  --q-primary: var(--color-primary);
-  --q-primary-ink: var(--color-primary-foreground);
-  --q-danger: var(--color-destructive);
-  --q-danger-ink: var(--color-destructive-foreground);
-  --q-success: var(--color-success);
-  --q-warning: var(--color-warning);
+  --q-primary: var(--color-primary, var(--ui-accent));
+  --q-primary-ink: var(--color-primary-foreground, var(--ui-bg-primary));
+  --q-danger: var(--color-destructive, var(--ui-danger));
+  --q-danger-ink: var(--color-destructive-foreground, var(--ui-text-primary));
+  --q-success: var(--color-success, var(--ui-success, var(--ui-green)));
+  --q-warning: var(--color-warning, var(--ui-warning));
 
   display: flex;
   flex-direction: column;
