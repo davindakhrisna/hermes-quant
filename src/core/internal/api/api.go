@@ -207,7 +207,7 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 || parsed > 5000 {
-			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..5000"))
+			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..20000"))
 			return
 		}
 		limit = parsed
@@ -881,9 +881,9 @@ func (s *Server) proposals(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createProposal(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		WorkspaceID int64                  `json:"workspace_id"`
+		WorkspaceID int64                   `json:"workspace_id"`
 		Config      gateway.WorkspaceConfig `json:"config"`
-		Metrics     json.RawMessage        `json:"metrics"`
+		Metrics     json.RawMessage         `json:"metrics"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1074,6 +1074,10 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	// Clean cascade delete of all history tied to this non-live workspace
 	// (postmortems, RSI cycles, proposals, Co-Pilot signals, forward tests,
 	// trades, fills, intents, config, and workspace row).
+	if err := gateway.RecordWorkspaceLearningTx(r.Context(), tx, id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	if err := gateway.PurgeWorkspaceTx(r.Context(), tx, id); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -1112,7 +1116,7 @@ func (s *Server) rsiCycles(w http.ResponseWriter, r *http.Request) {
 			"win_rate": winRate, "target_wr": target,
 			"evidence": json.RawMessage(evidence), "candidate_config": json.RawMessage(config),
 			"created_workspace_id": createdID,
-			"created_at": createdAt.UTC().Format(time.RFC3339),
+			"created_at":           createdAt.UTC().Format(time.RFC3339),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cycles": out})

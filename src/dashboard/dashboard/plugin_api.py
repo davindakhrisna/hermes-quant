@@ -65,22 +65,43 @@ def _hermes_send_whatsapp(text: str, chat_id: str = "") -> tuple[bool, str]:
     return False, detail
 
 
+_WORKER_STATE: dict[str, object] = {
+    "running": False,
+    "started_at": None,
+    "last_poll_at": None,
+    "last_sent_at": None,
+    "last_error": "",
+}
+
+
 def _notify_worker_loop() -> None:
+    _WORKER_STATE["running"] = True
     while True:
         time.sleep(2.0)
+        _WORKER_STATE["last_poll_at"] = datetime.now(UTC).isoformat()
         try:
             claimed = _post("/api/notifications/claim", {}, timeout=10.0)
             note = claimed.get("notification")
             if not note:
+                if claimed.get("blocked"):
+                    _WORKER_STATE["last_error"] = str(claimed.get("blocked"))
                 continue
             chat_id = str(note.get("chat_id") or "")
             ok, err = _hermes_send_whatsapp(str(note.get("text") or ""), chat_id)
             _post(
                 f"/api/notifications/{int(note['id'])}/ack",
-                {"ok": ok, "error": "" if ok else err},
+                {
+                    "ok": ok,
+                    "error": "" if ok else err,
+                    "claim_token": str(note.get("claim_token") or ""),
+                },
                 timeout=10.0,
             )
-            if not ok:
+            if ok:
+                _WORKER_STATE["last_sent_at"] = datetime.now(UTC).isoformat()
+                _WORKER_STATE["last_error"] = ""
+            else:
+                _WORKER_STATE["last_error"] = err
                 print(
                     f"quant: whatsapp notification #{note['id']} failed: {err}",
                     flush=True,
@@ -91,20 +112,35 @@ def _notify_worker_loop() -> None:
             ValueError,
             KeyError,
             RuntimeError,
+            TypeError,
+            AttributeError,
             urllib.error.URLError,
         ) as exc:
+            _WORKER_STATE["last_error"] = str(exc)
             print(f"quant: whatsapp outbox poll skipped ({exc})", flush=True)
+    _WORKER_STATE["running"] = False
 
 
-def _start_notify_worker() -> None:
+def _start_notify_worker() -> bool:
     if os.environ.get("QUANT_NOTIFY_WORKER", "1") != "1":
-        return
+        print(
+            "quant: whatsapp outbox worker disabled by QUANT_NOTIFY_WORKER", flush=True
+        )
+        return False
     if not os.path.exists(HERMES_BIN):
-        return
+        print(
+            f"quant: ERROR whatsapp outbox worker not started: Hermes CLI missing at {HERMES_BIN}",
+            flush=True,
+        )
+        _WORKER_STATE["last_error"] = f"Hermes CLI missing at {HERMES_BIN}"
+        return False
+    _WORKER_STATE["started_at"] = datetime.now(UTC).isoformat()
     worker = threading.Thread(
         target=_notify_worker_loop, name="quant-whatsapp-outbox", daemon=True
     )
     worker.start()
+    print("quant: whatsapp outbox worker started", flush=True)
+    return True
 
 
 def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -382,6 +418,11 @@ def copilot_whatsapp_test() -> dict:
 @router.get("/notifications")
 def notifications(limit: int = 50) -> dict:
     return _get(f"/api/notifications?limit={int(limit)}")
+
+
+@router.get("/notifications/worker")
+def notifications_worker() -> dict:
+    return {"hermes_bin": HERMES_BIN, "worker": dict(_WORKER_STATE)}
 
 
 @router.post("/halt")

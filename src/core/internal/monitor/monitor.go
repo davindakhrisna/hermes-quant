@@ -171,8 +171,8 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 
 // flattenForSchedule closes open broker positions during active daily pre-close
 // (16:45 ET, 15m before USTEC/XAUUSD 17:00 ET close) or Friday weekend flatten
-// windows when enabled and execution_mode is autonomous. Co-Pilot mode never
-// touches MT5 positions (the runner notifies the trader on Telegram instead).
+// windows when enabled and execution_mode is autonomous/full. Assist mode never
+// touches MT5 positions (the runner notifies the trader on WhatsApp instead).
 func (m *Monitor) flattenForSchedule(ctx context.Context, brokerPositions []market.Position) error {
 	if len(brokerPositions) == 0 {
 		return nil
@@ -185,7 +185,7 @@ func (m *Monitor) flattenForSchedule(ctx context.Context, brokerPositions []mark
 		WHERE account_id = 1`).Scan(&noWeekendHolding, &noOvernightHolding, &executionMode); err != nil {
 		return err
 	}
-	if (!noWeekendHolding && !noOvernightHolding) || executionMode == "copilot" {
+	if (!noWeekendHolding && !noOvernightHolding) || executionMode == "assist" {
 		return nil
 	}
 	nowFn := m.now

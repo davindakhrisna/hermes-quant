@@ -19,7 +19,7 @@ from strategies.spec import parse_strategy_spec
 from strategy import make_strategy
 
 INTERVAL_SECONDS = float(os.environ.get("FORWARD_TEST_INTERVAL", "30"))
-BARS_LIMIT = 5000
+BARS_LIMIT = 20000
 
 
 def _parse_ts(raw: str) -> int:
@@ -155,6 +155,13 @@ def poll_once(client=None) -> int:
             payload = simulate_forward(test, core)
             if payload["last_bar_ts"] <= 0:
                 continue
+            stored_last = test.get("last_bar_ts")
+            if stored_last:
+                try:
+                    if _parse_ts(str(stored_last)) == int(payload["last_bar_ts"]):
+                        continue
+                except ValueError:
+                    pass
             result = core.record_forward_result(
                 test_id, payload["trades"], payload["last_bar_ts"]
             )

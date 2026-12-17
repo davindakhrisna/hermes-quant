@@ -54,6 +54,7 @@ def bars(
     return _request(
         "GET",
         f"/api/bars?symbol={symbol}&timeframe={timeframe}&limit={limit}{suffix}",
+        timeout=15.0,
     )["bars"]
 
 

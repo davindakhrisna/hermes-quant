@@ -42,10 +42,12 @@
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
 
+.q-root.text-text-primary,
 .q-root .text-text-primary {
   color: var(--q-ink) !important;
 }
 
+.q-root.text-text-secondary,
 .q-root .text-text-secondary {
   color: var(--q-muted-ink) !important;
 }
@@ -661,7 +663,7 @@
   color: var(--q-primary-ink);
 }
 
-/* Sequential Setup Guide (Co-Pilot Telegram Onboarding) */
+/* Sequential Setup Guide (Assist / Full WhatsApp Onboarding) */
 .q-steps {
   display: flex;
   flex-direction: column;

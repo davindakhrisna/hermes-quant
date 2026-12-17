@@ -23,13 +23,13 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("gateway: not found")
-	ErrNoLiveWorkspace   = errors.New("gateway: no live workspace")
-	ErrWorkspaceNotLive  = errors.New("gateway: workspace is not the live one")
-	ErrNotFlat           = errors.New("gateway: workspace has open positions")
-	ErrIntentConflict    = errors.New("gateway: idempotency key reused with a different payload")
-	ErrDuplicateConfig   = errors.New("gateway: a workspace with this config already exists")
-	ErrWorkspaceStatus   = errors.New("gateway: workspace status does not allow this action")
+	ErrNotFound         = errors.New("gateway: not found")
+	ErrNoLiveWorkspace  = errors.New("gateway: no live workspace")
+	ErrWorkspaceNotLive = errors.New("gateway: workspace is not the live one")
+	ErrNotFlat          = errors.New("gateway: workspace has open positions")
+	ErrIntentConflict   = errors.New("gateway: idempotency key reused with a different payload")
+	ErrDuplicateConfig  = errors.New("gateway: a workspace with this config already exists")
+	ErrWorkspaceStatus  = errors.New("gateway: workspace status does not allow this action")
 )
 
 // GateTargetTrades is the sample window from the evaluation gate.
@@ -615,8 +615,13 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	if _, err := tx2.Exec(postCtx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
 		return IntentResult{}, err
 	}
-	if err := notifyIfFullMode(
-		postCtx, tx2, req.WorkspaceID, "trade_executed",
+	if err := tx2.Commit(postCtx); err != nil {
+		return IntentResult{}, err
+	}
+	nctx, ncancel := notifyCtx(postCtx)
+	defer ncancel()
+	g.notifyIfFullMode(
+		nctx, req.WorkspaceID, "trade_executed",
 		fmt.Sprintf("[TRADE EXECUTED] %s %s %.4g lot @ %.5f | SL %.5f | TP %.5f | ticket %s",
 			strings.ToUpper(req.Side), req.Symbol, req.Volume, fill.Price, req.SL, req.TP, fill.Ticket),
 		map[string]any{
@@ -624,12 +629,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			"volume": req.Volume, "price": fill.Price, "sl": req.SL, "tp": req.TP,
 			"ticket": fill.Ticket,
 		},
-	); err != nil {
-		return IntentResult{}, err
-	}
-	if err := tx2.Commit(postCtx); err != nil {
-		return IntentResult{}, err
-	}
+	)
 	return IntentResult{IntentID: intentID, State: "filled", Ticket: fill.Ticket, Price: fill.Price}, nil
 }
 
@@ -693,12 +693,21 @@ func (g *Gateway) RecordCloseWithCosts(
 	if _, err := tx.Exec(ctx, `DELETE FROM positions WHERE id = $1`, id); err != nil {
 		return CloseResult{}, err
 	}
+	closedNew := false
 	if tag.RowsAffected() > 0 {
+		closedNew = true
 		if _, err := tx.Exec(ctx, `UPDATE accounts SET day_pnl = day_pnl + $1 WHERE id = 1`, pnl); err != nil {
 			return CloseResult{}, err
 		}
-		if err := notifyIfFullMode(
-			ctx, tx, workspaceID, "trade_closed",
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CloseResult{}, err
+	}
+	if closedNew {
+		nctx, ncancel := notifyCtx(ctx)
+		defer ncancel()
+		g.notifyIfFullMode(
+			nctx, workspaceID, "trade_closed",
 			fmt.Sprintf("[TRADE CLOSED] %s %s %.4g lot %.5f -> %.5f | PnL %.2f | R %+.2f | %s | ticket %s",
 				strings.ToUpper(side), symbol, volume, openPrice, closePrice, pnl, r, reason, ticket),
 			map[string]any{
@@ -706,12 +715,7 @@ func (g *Gateway) RecordCloseWithCosts(
 				"volume": volume, "open_price": openPrice, "close_price": closePrice,
 				"pnl": pnl, "r_multiple": r, "exit_reason": reason, "ticket": ticket,
 			},
-		); err != nil {
-			return CloseResult{}, err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return CloseResult{}, err
+		)
 	}
 	return CloseResult{Ticket: ticket, PnL: pnl, R: r, Reason: reason}, nil
 }

@@ -108,6 +108,14 @@ func (s *Server) saveWhatsAppConfig(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE notifications
+			SET status = 'failed', attempts = 3, last_error = 'whatsapp target changed',
+			    claimed_at = NULL, claim_token = ''
+			WHERE status IN ('pending', 'sending') OR (status = 'failed' AND attempts < 3)`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
 	} else if _, err := tx.Exec(r.Context(), `
 		UPDATE whatsapp_config
 		SET chat_id = $1, lead_seconds = $2, verified = $3, updated_at = now()
@@ -149,6 +157,14 @@ func (s *Server) markWhatsAppVerified(w http.ResponseWriter, r *http.Request) {
 		if _, err := s.pool.Exec(r.Context(), `
 			UPDATE account_guardrails SET execution_mode = 'auto', updated_at = now()
 			WHERE account_id = 1 AND execution_mode IN ('assist', 'full')`); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if _, err := s.pool.Exec(r.Context(), `
+			UPDATE notifications
+			SET status = 'failed', attempts = 3, last_error = 'whatsapp verification revoked',
+			    claimed_at = NULL, claim_token = ''
+			WHERE status IN ('pending', 'sending') OR (status = 'failed' AND attempts < 3)`); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}

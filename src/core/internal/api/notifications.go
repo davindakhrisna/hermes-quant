@@ -30,8 +30,10 @@ func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 	}
 	var id int64
 	if err := s.pool.QueryRow(r.Context(), `
-		INSERT INTO notifications (workspace_id, kind, text, payload)
-		VALUES (NULLIF($1, 0), $2, $3, $4) RETURNING id`,
+		INSERT INTO notifications (workspace_id, kind, text, payload, chat_id)
+		VALUES (NULLIF($1, 0), $2, $3, $4,
+		        COALESCE((SELECT chat_id FROM whatsapp_config WHERE id = 1), ''))
+		RETURNING id`,
 		body.WorkspaceID, body.Kind, body.Text, body.Payload).Scan(&id); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -47,28 +49,54 @@ func (s *Server) claimNotification(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
+	var configuredChat string
+	var verified bool
+	if err := tx.QueryRow(r.Context(), `
+		SELECT chat_id, verified FROM whatsapp_config WHERE id = 1`).
+		Scan(&configuredChat, &verified); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if !verified {
+		if err := tx.Commit(r.Context()); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"notification": nil, "blocked": "whatsapp_unverified",
+		})
+		return
+	}
+
 	var (
 		id          int64
 		workspaceID *int64
 		kind, text  string
 		payload     []byte
+		chatID      string
+		claimToken  string
 	)
 	err = tx.QueryRow(r.Context(), `
 		WITH candidate AS (
 			SELECT id FROM notifications
-			WHERE status = 'pending'
-			   OR (status = 'failed' AND attempts < 3)
-			   OR (status = 'sending' AND claimed_at < now() - interval '5 minutes')
+			WHERE (
+				status = 'pending'
+				OR (status = 'failed' AND attempts < 3)
+				OR (status = 'sending' AND claimed_at < now() - interval '5 minutes' AND attempts < 3)
+			)
+			AND chat_id = $1
 			ORDER BY id ASC
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE notifications n
-		SET status = 'sending', claimed_at = now(), attempts = attempts + 1
+		SET status = 'sending', claimed_at = now(), attempts = attempts + 1,
+		    claim_token = md5(random()::text || clock_timestamp()::text)
 		FROM candidate c
 		WHERE n.id = c.id
-		RETURNING n.id, n.workspace_id, n.kind, n.text, n.payload`).
-		Scan(&id, &workspaceID, &kind, &text, &payload)
+		RETURNING n.id, n.workspace_id, n.kind, n.text, n.payload, n.chat_id, n.claim_token`,
+		configuredChat).
+		Scan(&id, &workspaceID, &kind, &text, &payload, &chatID, &claimToken)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			if err := tx.Commit(r.Context()); err != nil {
@@ -81,11 +109,6 @@ func (s *Server) claimNotification(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	var chatID string
-	if err := tx.QueryRow(r.Context(), `SELECT chat_id FROM whatsapp_config WHERE id = 1`).Scan(&chatID); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -94,6 +117,7 @@ func (s *Server) claimNotification(w http.ResponseWriter, r *http.Request) {
 		"notification": map[string]any{
 			"id": id, "workspace_id": workspaceID, "kind": kind, "text": text,
 			"payload": json.RawMessage(payload), "chat_id": chatID,
+			"claim_token": claimToken,
 		},
 	})
 }
@@ -105,11 +129,16 @@ func (s *Server) ackNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
+		OK         bool   `json:"ok"`
+		Error      string `json:"error"`
+		ClaimToken string `json:"claim_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.ClaimToken == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: claim_token is required"))
 		return
 	}
 	tag, err := s.pool.Exec(r.Context(), `
@@ -117,14 +146,15 @@ func (s *Server) ackNotification(w http.ResponseWriter, r *http.Request) {
 		SET status = CASE WHEN $2 THEN 'sent' ELSE 'failed' END,
 		    sent_at = CASE WHEN $2 THEN now() ELSE NULL END,
 		    last_error = CASE WHEN $2 THEN '' ELSE $3 END,
-		    claimed_at = NULL
-		WHERE id = $1`, id, body.OK, body.Error)
+		    claimed_at = NULL, claim_token = ''
+		WHERE id = $1 AND status = 'sending' AND claim_token = $4`,
+		id, body.OK, body.Error, body.ClaimToken)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		writeErr(w, http.StatusNotFound, errors.New("api: notification not found"))
+		writeErr(w, http.StatusConflict, errors.New("api: notification claim is stale or not active"))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": map[bool]string{true: "sent", false: "failed"}[body.OK]})

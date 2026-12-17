@@ -27,9 +27,11 @@ CREATE TABLE IF NOT EXISTS notifications (
     kind         TEXT NOT NULL,
     text         TEXT NOT NULL,
     payload      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    chat_id      TEXT NOT NULL DEFAULT '',
     status       TEXT NOT NULL DEFAULT 'pending'
                  CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
     attempts     INT NOT NULL DEFAULT 0,
+    claim_token  TEXT NOT NULL DEFAULT '',
     last_error   TEXT NOT NULL DEFAULT '',
     claimed_at   TIMESTAMPTZ,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),

@@ -45,11 +45,13 @@ def normalize_execution_mode(value: str | None) -> str:
 
 def enqueue_whatsapp_notification(
     kind: str, text: str, workspace_id: int | None = None, payload: dict | None = None
-) -> None:
+) -> bool:
     try:
         core_client.enqueue_notification(kind, text, workspace_id, payload)
+        return True
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"runner: whatsapp notification skipped ({exc})", flush=True)
+        return False
 
 
 def format_copilot_timestamp(epoch_utc: float) -> str:
@@ -616,9 +618,16 @@ def main(
                             f"Strategy: {workspace.get('strategy_family')}\n"
                             f"Mode: {execution_mode.upper()}"
                         )
-                        enqueue_whatsapp_notification(
+                        if not enqueue_whatsapp_notification(
                             "signal", msg, workspace.get("id"), sig_payload
-                        )
+                        ):
+                            print(
+                                f"runner: [{execution_mode}] signal queue failed; deferring action",
+                                flush=True,
+                            )
+                            if _wait(stop_event, interval):
+                                break
+                            continue
                         print(
                             f"runner: [{execution_mode}] {sig_payload['side']} {sig_payload['symbol']} vol={sig_payload['volume']} bar={last_ts}",
                             flush=True,

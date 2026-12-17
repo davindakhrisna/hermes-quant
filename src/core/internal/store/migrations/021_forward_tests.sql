@@ -2,7 +2,7 @@
 -- bounded archived history. All promotion decisions are gated in core from
 -- durable forward-test samples, never by an LLM prompt.
 
-ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS clone_of BIGINT REFERENCES workspaces(id);
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS clone_of BIGINT REFERENCES workspaces(id) ON DELETE SET NULL;
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ;
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS pause_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;

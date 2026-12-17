@@ -34,6 +34,7 @@ func PurgeWorkspaceTx(ctx context.Context, tx pgx.Tx, id int64) error {
 		"DELETE FROM fills WHERE intent_id IN (SELECT id FROM intents WHERE workspace_id = $1)",
 		"DELETE FROM intents WHERE workspace_id = $1",
 		"DELETE FROM workspace_configs WHERE workspace_id = $1",
+		"UPDATE workspaces SET clone_of = NULL WHERE clone_of = $1",
 		"DELETE FROM workspaces WHERE id = $1",
 	}
 	for _, stmt := range cleanup {
@@ -197,6 +198,11 @@ func pruneArchivedTx(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+// RecordWorkspaceLearningTx exports the distiller for transactional deletes.
+func RecordWorkspaceLearningTx(ctx context.Context, tx pgx.Tx, id int64) error {
+	return recordWorkspaceLearningCardTx(ctx, tx, id)
+}
+
 // RecordWorkspaceLearning exports the distiller for manual deletes.
 func (g *Gateway) RecordWorkspaceLearning(ctx context.Context, id int64) error {
 	tx, err := g.pool.Begin(ctx)
@@ -314,14 +320,6 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var open int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
-		return false, err
-	}
-	if open > 0 {
-		return false, nil
-	}
-
 	var testID, candidateID int64
 	err = tx.QueryRow(ctx, `
 		SELECT ft.id, ft.workspace_id
@@ -384,6 +382,16 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		hasLive = false
 	} else if err != nil {
 		return false, err
+	}
+	// Check flat after locking the live row (same lock order as Activate and
+	// PlaceIntent) so a concurrent fill cannot race promotion into archiving
+	// a workspace that holds an open position.
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
+		return false, err
+	}
+	if open > 0 {
+		return false, nil
 	}
 	if hasLive {
 		if err := archiveWorkspaceTx(ctx, tx, liveID, now); err != nil {
