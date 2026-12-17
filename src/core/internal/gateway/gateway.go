@@ -226,6 +226,8 @@ type StateView struct {
 	OpenPositions   int     `json:"open_positions"`
 	Trades          int     `json:"trades"`
 	GateTarget      int     `json:"gate_target"`
+	Paused          bool    `json:"paused"`
+	PauseReason     string  `json:"pause_reason,omitempty"`
 }
 
 type PnlView struct {
@@ -267,6 +269,44 @@ func (g *Gateway) SeedAccount(ctx context.Context, equity float64, mode string) 
 }
 
 func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg WorkspaceConfig, createdBy string) (int64, error) {
+	return g.createWorkspace(ctx, name, cfg, createdBy, nil)
+}
+
+// CloneWorkspace copies an immutable archived or draft config into a fresh
+// draft workspace with lineage and a new zero-sample forward test.
+func (g *Gateway) CloneWorkspace(ctx context.Context, sourceID int64, name, createdBy string) (int64, error) {
+	var instrument, symbol, timeframe, start, end, family string
+	var targetWR, targetRR, dailyDD float64
+	var params []byte
+	err := g.pool.QueryRow(ctx, `
+		SELECT instrument, broker_symbol, timeframe, session_start_utc, session_end_utc,
+		       target_wr, target_rr, daily_dd_pct, strategy_family, params
+		FROM workspace_configs WHERE workspace_id = $1`, sourceID).
+		Scan(&instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &dailyDD, &family, &params)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+	parsed := map[string]any{}
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &parsed); err != nil {
+			return 0, err
+		}
+	}
+	if name == "" {
+		name = fmt.Sprintf("clone-%d", sourceID)
+	}
+	cfg := WorkspaceConfig{
+		Instrument: instrument, BrokerSymbol: symbol, Timeframe: timeframe,
+		SessionStartUTC: start, SessionEndUTC: end, TargetWR: targetWR,
+		TargetRR: targetRR, DailyDDPct: dailyDD, StrategyFamily: family, Params: parsed,
+	}
+	return g.createWorkspace(ctx, name, cfg, createdBy, &sourceID)
+}
+
+func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg WorkspaceConfig, createdBy string, cloneOf *int64) (int64, error) {
 	if name == "" || createdBy == "" {
 		return 0, errors.New("gateway: name and created_by are required")
 	}
@@ -302,8 +342,8 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 
 	var id int64
 	err = tx.QueryRow(ctx, `
-		INSERT INTO workspaces (name, status, config_hash, created_by)
-		VALUES ($1, 'draft', $2, $3) RETURNING id`, name, hash, createdBy).Scan(&id)
+		INSERT INTO workspaces (name, status, config_hash, created_by, clone_of)
+		VALUES ($1, 'draft', $2, $3, $4) RETURNING id`, name, hash, createdBy, cloneOf).Scan(&id)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return 0, ErrDuplicateConfig
@@ -318,6 +358,12 @@ func (g *Gateway) CreateWorkspace(ctx context.Context, name string, cfg Workspac
 		id, cfg.Instrument, cfg.BrokerSymbol, cfg.Timeframe, cfg.SessionStartUTC,
 		cfg.SessionEndUTC, cfg.TargetWR, cfg.TargetRR, cfg.DailyDDPct, cfg.StrategyFamily, paramsJSON)
 	if err != nil {
+		return 0, err
+	}
+	now := g.now().UTC()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO forward_tests (workspace_id, created_at, start_bar_ts, deadline_at)
+		VALUES ($1, $2, $2, $3)`, id, now, now.Add(ForwardTestDuration)); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -365,13 +411,28 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 		return ErrNotFlat
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE workspaces SET status = 'archived' WHERE status = 'live'`); err != nil {
-		return err
+	if currentLiveID != 0 {
+		if err := archiveWorkspaceTx(ctx, tx, currentLiveID, g.now().UTC()); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE workspaces SET status = 'live' WHERE id = $1`, id); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE workspaces
+		SET status = 'live', paused_at = NULL, pause_reason = '', archived_at = NULL
+		WHERE id = $1`, id); err != nil {
 		if isUniqueViolation(err) {
 			return ErrWorkspaceNotLive
 		}
+		return err
+	}
+	// Manual activation overrides any unfinished forward test for this draft.
+	if _, err := tx.Exec(ctx, `
+		UPDATE forward_tests
+		SET status = 'cancelled', finished_at = $2, error = 'manual_activation_override'
+		WHERE workspace_id = $1 AND status = 'running'`, id, g.now().UTC()); err != nil {
+		return err
+	}
+	if err := pruneArchivedTx(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -392,7 +453,9 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var liveID int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live' FOR UPDATE`).Scan(&liveID); err != nil {
+	var livePausedAt *time.Time
+	if err := tx.QueryRow(ctx, `SELECT id, paused_at FROM workspaces WHERE status = 'live' FOR UPDATE`).
+		Scan(&liveID, &livePausedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return IntentResult{}, ErrNoLiveWorkspace
 		}
@@ -444,6 +507,15 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	cfg, limits, equity, dayPnL, open, consecLosses, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID)
 	if err != nil {
 		return IntentResult{}, err
+	}
+	if livePausedAt != nil {
+		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
+			return IntentResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return IntentResult{}, err
+		}
+		return IntentResult{IntentID: intentID, State: "rejected", Reason: "workspace:paused"}, nil
 	}
 	if halted {
 		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
@@ -543,6 +615,18 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	if _, err := tx2.Exec(postCtx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
 		return IntentResult{}, err
 	}
+	if err := notifyIfFullMode(
+		postCtx, tx2, req.WorkspaceID, "trade_executed",
+		fmt.Sprintf("[TRADE EXECUTED] %s %s %.4g lot @ %.5f | SL %.5f | TP %.5f | ticket %s",
+			strings.ToUpper(req.Side), req.Symbol, req.Volume, fill.Price, req.SL, req.TP, fill.Ticket),
+		map[string]any{
+			"workspace_id": req.WorkspaceID, "symbol": req.Symbol, "side": req.Side,
+			"volume": req.Volume, "price": fill.Price, "sl": req.SL, "tp": req.TP,
+			"ticket": fill.Ticket,
+		},
+	); err != nil {
+		return IntentResult{}, err
+	}
 	if err := tx2.Commit(postCtx); err != nil {
 		return IntentResult{}, err
 	}
@@ -613,6 +697,18 @@ func (g *Gateway) RecordCloseWithCosts(
 		if _, err := tx.Exec(ctx, `UPDATE accounts SET day_pnl = day_pnl + $1 WHERE id = 1`, pnl); err != nil {
 			return CloseResult{}, err
 		}
+		if err := notifyIfFullMode(
+			ctx, tx, workspaceID, "trade_closed",
+			fmt.Sprintf("[TRADE CLOSED] %s %s %.4g lot %.5f -> %.5f | PnL %.2f | R %+.2f | %s | ticket %s",
+				strings.ToUpper(side), symbol, volume, openPrice, closePrice, pnl, r, reason, ticket),
+			map[string]any{
+				"workspace_id": workspaceID, "symbol": symbol, "side": side,
+				"volume": volume, "open_price": openPrice, "close_price": closePrice,
+				"pnl": pnl, "r_multiple": r, "exit_reason": reason, "ticket": ticket,
+			},
+		); err != nil {
+			return CloseResult{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return CloseResult{}, err
@@ -631,8 +727,14 @@ func (g *Gateway) State(ctx context.Context) (StateView, error) {
 	var v StateView
 	v.GateTarget = GateTargetTrades
 	var id *int64
-	if err := g.pool.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live'`).Scan(&id); err == nil && id != nil {
+	var pausedAt *time.Time
+	var pauseReason string
+	err := g.pool.QueryRow(ctx, `SELECT id, paused_at, pause_reason FROM workspaces WHERE status = 'live'`).
+		Scan(&id, &pausedAt, &pauseReason)
+	if err == nil && id != nil {
 		v.LiveWorkspaceID = *id
+		v.Paused = pausedAt != nil
+		v.PauseReason = pauseReason
 	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return v, err
 	}

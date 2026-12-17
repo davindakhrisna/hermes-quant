@@ -85,6 +85,28 @@ def delete_workspace(workspace_id: int) -> dict:
     return _request("DELETE", f"/api/workspaces/{workspace_id}")
 
 
+def forward_tests() -> list[dict]:
+    return _request("GET", "/api/forward-tests?status=running")["forward_tests"]
+
+
+def record_forward_result(test_id: int, trades: list[dict], last_bar_ts: int) -> dict:
+    return _request(
+        "POST",
+        f"/api/forward-tests/{test_id}/result",
+        {"trades": trades, "last_bar_ts": last_bar_ts},
+        timeout=20.0,
+    )
+
+
+def pause_live_workspace(workspace_id: int, reasons: list[str]) -> dict:
+    return _request(
+        "POST",
+        "/api/rsi/pause",
+        {"workspace_id": workspace_id, "reasons": reasons},
+        timeout=20.0,
+    )
+
+
 def rsi_cycles() -> list[dict]:
     return _request("GET", "/api/rsi/cycles")["cycles"]
 
@@ -158,69 +180,20 @@ def record_copilot_signal(signal: dict) -> dict:
     return _request("POST", "/api/copilot/signals", signal)
 
 
-def telegram_runtime() -> dict:
-    return _request("GET", "/api/copilot/telegram/runtime")
+def whatsapp_runtime() -> dict:
+    return _request("GET", "/api/copilot/whatsapp/runtime")
 
 
-def mark_telegram_verified(verified: bool) -> dict:
-    return _request(
-        "POST", "/api/copilot/telegram/verify", {"verified": bool(verified)}
-    )
-
-
-def send_telegram_message(bot_token: str, chat_id: str, text: str) -> tuple[bool, str]:
-    """Send a Telegram Bot API message directly using the user's own bot token."""
-    token = bot_token.strip()
-    chat = chat_id.strip()
-    if not token or not chat:
-        return False, "telegram bot_token and chat_id are required"
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    body = json.dumps(
-        {
-            "chat_id": chat,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        }
-    ).encode()
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "hermes-quant/0.5"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            parsed = json.loads(resp.read() or b"{}")
-            if parsed.get("ok"):
-                return True, ""
-            return False, str(parsed.get("description") or "telegram returned ok=false")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
-        try:
-            desc = json.loads(detail).get("description")
-            if desc:
-                return False, f"Telegram HTTP {exc.code}: {desc}"
-        except ValueError:
-            pass
-        return False, f"Telegram HTTP {exc.code}: {detail or exc.reason}"
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        return False, str(exc)
-
-
-def notify_telegram(text: str) -> tuple[bool, str]:
-    """Deliver a notification via the verified Telegram bot stored in core."""
-    try:
-        cfg = telegram_runtime()
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
-        return False, str(exc)
-    if not cfg.get("verified"):
-        return False, "telegram bot is not verified"
-    return send_telegram_message(
-        str(cfg.get("bot_token") or ""),
-        str(cfg.get("chat_id") or ""),
-        text,
-    )
+def enqueue_notification(
+    kind: str,
+    text: str,
+    workspace_id: int | None = None,
+    payload: dict | None = None,
+) -> dict:
+    body: dict = {"kind": kind, "text": text, "payload": payload or {}}
+    if workspace_id:
+        body["workspace_id"] = int(workspace_id)
+    return _request("POST", "/api/notifications", body, timeout=10.0)
 
 
 def record_macro_bias(snapshot: dict) -> dict:

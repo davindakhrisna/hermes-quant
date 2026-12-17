@@ -9,19 +9,19 @@
  */
 
 .q-root {
-  --q-ink: var(--color-card-foreground, var(--ui-text-primary, var(--midground)));
-  --q-muted-ink: var(--color-muted-foreground, var(--ui-text-secondary, var(--color-text-secondary)));
-  --q-surface: var(--color-card, var(--ui-bg-card));
-  --q-surface-inset: var(--color-muted, var(--ui-bg-secondary));
-  --q-surface-base: var(--background-base, var(--ui-bg-primary, var(--background)));
-  --q-border: var(--color-border, var(--ui-border));
-  --q-border-strong: color-mix(in srgb, var(--q-ink) 35%, transparent);
-  --q-primary: var(--color-primary, var(--ui-accent));
-  --q-primary-ink: var(--color-primary-foreground, var(--ui-bg-primary));
-  --q-danger: var(--color-destructive, var(--ui-danger));
-  --q-danger-ink: var(--color-destructive-foreground, var(--ui-text-primary));
-  --q-success: var(--color-success, var(--ui-success, var(--ui-green)));
-  --q-warning: var(--color-warning, var(--ui-warning));
+  --q-surface-base: var(--background-base, var(--background));
+  --q-ink: var(--midground-base, var(--midground));
+  --q-muted-ink: color-mix(in srgb, var(--q-ink) 78%, var(--q-surface-base));
+  --q-surface: var(--color-card, color-mix(in srgb, var(--q-ink) 5%, var(--q-surface-base)));
+  --q-surface-inset: var(--color-muted, color-mix(in srgb, var(--q-ink) 9%, var(--q-surface-base)));
+  --q-border: var(--color-border, color-mix(in srgb, var(--q-ink) 22%, var(--q-surface-base)));
+  --q-border-strong: color-mix(in srgb, var(--q-ink) 38%, transparent);
+  --q-primary: var(--color-primary, var(--q-ink));
+  --q-primary-ink: var(--background-base, var(--background, var(--q-surface-base)));
+  --q-danger: var(--color-destructive, var(--q-ink));
+  --q-danger-ink: var(--color-destructive-foreground, var(--q-surface-base));
+  --q-success: var(--color-success, var(--q-ink));
+  --q-warning: var(--color-warning, var(--q-ink));
 
   display: flex;
   flex-direction: column;
@@ -42,12 +42,20 @@
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
 
+.q-root .text-text-primary {
+  color: var(--q-ink) !important;
+}
+
 .q-root .text-text-secondary {
-  color: var(--q-muted-ink);
+  color: var(--q-muted-ink) !important;
+}
+
+.q-root .text-text-tertiary {
+  color: var(--q-muted-ink) !important;
 }
 
 .q-root .text-destructive {
-  color: var(--q-danger);
+  color: var(--q-danger) !important;
 }
 
 /* Command Bar */
@@ -175,7 +183,12 @@
   font-weight: 600;
   letter-spacing: 0.02em;
   cursor: pointer;
-  white-space: nowrap;
+  white-space: normal;
+  max-width: 100%;
+  min-width: 0;
+  text-align: center;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
   transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
@@ -244,6 +257,13 @@
   border-color: var(--q-danger);
   border-left: 3px solid var(--q-danger);
   background: color-mix(in srgb, var(--q-danger) 12%, var(--q-surface-base));
+  color: var(--q-ink);
+}
+
+.q-banner-warning {
+  border-color: var(--q-warning);
+  border-left: 3px solid var(--q-warning);
+  background: color-mix(in srgb, var(--q-warning) 14%, var(--q-surface-base));
   color: var(--q-ink);
 }
 
@@ -352,6 +372,11 @@
   border-radius: 0;
   background: var(--q-surface);
   color: var(--q-ink);
+  min-width: 0;
+}
+
+.q-grid-2 > * {
+  min-width: 0;
 }
 
 .q-panel-head {
@@ -589,10 +614,12 @@
   font-family: var(--font-mono, ui-monospace, monospace);
 }
 
-/* Segmented Switcher (Instrument Selector) */
+/* Segmented Switcher (Instrument / Mode Selector) */
 .q-seg,
 .q-segmented {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   border: 1px solid var(--q-border-strong);
   border-radius: 0;
   overflow: hidden;
@@ -609,18 +636,27 @@
   font-weight: 600;
   letter-spacing: 0.05em;
   cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .q-seg-btn:last-child {
   border-right: none;
 }
 
-.q-seg-btn:hover {
+.q-seg-btn:hover:not(.q-seg-active):not(.q-seg-btn-active):not(:disabled) {
   color: var(--q-ink);
 }
 
+.q-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .q-seg-btn-active,
-.q-seg-active {
+.q-seg-active,
+.q-seg-btn-active:hover,
+.q-seg-active:hover {
   background: var(--q-primary);
   color: var(--q-primary-ink);
 }
@@ -700,6 +736,58 @@
   color: var(--q-muted-ink);
 }
 
+/* Live equity curve (Overview) */
+.q-chart-svg {
+  display: block;
+  width: 100%;
+  height: 190px;
+}
+
+.q-chart-grid {
+  stroke: var(--q-border);
+  stroke-width: 1;
+}
+
+.q-chart-area {
+  fill: color-mix(in srgb, var(--q-primary) 16%, transparent);
+}
+
+.q-chart-line {
+  fill: none;
+  stroke: var(--q-primary);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.q-chart-dot {
+  fill: var(--q-primary);
+  stroke: var(--q-surface-base);
+  stroke-width: 2;
+}
+
+.q-chart-label {
+  fill: var(--q-muted-ink);
+  font-size: 10px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.q-panel-title,
+.q-title,
+.q-kv-val,
+.q-banner,
+.q-callout,
+.q-step-desc,
+.q-empty {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.q-pill {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 1024px) {
   .q-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -725,14 +813,27 @@
   }
   .q-cmdbar .q-actions {
     width: 100%;
+    min-width: 0;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }
+  .q-cmdbar .q-actions .q-segmented {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .q-cmdbar .q-actions .q-segmented .q-seg-btn {
+    flex: 1 1 0;
+    min-height: 36px;
+    padding: 6px 8px;
+  }
   .q-cmdbar .q-actions .q-btn {
     width: 100%;
+    min-width: 0;
     min-height: 38px;
     padding: 8px 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .q-kpi {
     padding: 12px;

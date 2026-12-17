@@ -245,6 +245,7 @@ def run(
     macro_bias_series: Sequence[dict | None] | None = None,
     macro_bias_mode: str = "off",
     macro_bias_threshold: float = 0.25,
+    trade_start_ts: int | None = None,
 ) -> Result:
     if len(bars) < 3:
         raise ValueError("engine: need at least 3 bars")
@@ -266,6 +267,8 @@ def run(
         curr = bars[i]
         nxt = bars[i + 1]
         want = signals[i]
+        if trade_start_ts is not None and curr.ts <= trade_start_ts:
+            want = 0
 
         if position is not None:
             filled = position

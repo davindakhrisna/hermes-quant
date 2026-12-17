@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import core_client
+import forward
 import news_service
 import runner
 from backtest.wfo import evaluate_wfo_gate, walk_forward
@@ -281,30 +282,6 @@ def rag_retract(payload: dict) -> dict:
     )
 
 
-def test_telegram(_payload: dict) -> dict:
-    cfg = core_client.telegram_runtime()
-    token = str(cfg.get("bot_token") or "").strip()
-    chat_id = str(cfg.get("chat_id") or "").strip()
-    if not token or not chat_id:
-        raise ValueError("Save your Telegram Bot Token and Chat ID first")
-    ok, err = core_client.send_telegram_message(
-        token,
-        chat_id,
-        "<b>Hermes Quant Co-Pilot</b>\n"
-        "Connection verified. Co-Pilot signals and RSI alerts will be delivered here.",
-    )
-    if not ok:
-        core_client.mark_telegram_verified(False)
-        raise ValueError(err or "Telegram verification failed")
-    updated = core_client.mark_telegram_verified(True)
-    return {
-        "ok": True,
-        "verified": bool(updated.get("verified")),
-        "verified_at": updated.get("verified_at"),
-        "message": "Test message delivered to Telegram. Co-Pilot mode is unlocked.",
-    }
-
-
 class WorkerSupervisor:
     """Supervises background worker threads so /healthz fails loud if one exits."""
 
@@ -453,7 +430,6 @@ class Handler(BaseHTTPRequestHandler):
             "/rag/ingest": rag_ingest,
             "/rag/retract": rag_retract,
             "/rsi/propose-draft": lambda p: propose_draft_via_gate(core_client, p),
-            "/copilot/telegram/test": test_telegram,
         }
         handler = routes.get(self.path)
         if handler is None:
@@ -489,11 +465,15 @@ def main() -> int:
     supervisor: WorkerSupervisor | None = None
     if _workers_enabled():
         supervisor = WorkerSupervisor(
-            [("runner", runner.main), ("news", news_service.main)]
+            [
+                ("runner", runner.main),
+                ("news", news_service.main),
+                ("forward", forward.main),
+            ]
         )
         supervisor.start()
         server.supervisor = supervisor
-        print("brain: runner and news workers started", flush=True)
+        print("brain: runner, news, and forward workers started", flush=True)
 
     def _shutdown(_signum, _frame) -> None:
         if supervisor is not None:

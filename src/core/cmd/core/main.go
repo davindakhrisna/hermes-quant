@@ -77,6 +77,7 @@ func main() {
 		go sync.Run(runCtx, 30*time.Second)
 		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 10*time.Second)
 	}
+	go gw.RunForwardLifecycle(runCtx, 30*time.Second)
 
 	srv := &http.Server{
 		Addr:              ":" + port,

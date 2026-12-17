@@ -12,7 +12,7 @@ import (
 	"hermes-quant/core/internal/market"
 )
 
-const barsRetention = 5000
+const barsRetention = 20000
 
 // researchTimeframes are recorded alongside the live workspace's timeframe so
 // WFO and RSI sweeps across M5/M15/H1 read warm Postgres history without
@@ -68,11 +68,19 @@ func (r *Recorder) prune(ctx context.Context) {
 }
 
 func (r *Recorder) sync(ctx context.Context) error {
+	// Also record bars for active draft forward tests so shadow evaluation sees
+	// fresh bars even for symbols/timeframes different from the live workspace.
 	rows, err := r.pool.Query(ctx, `
 		SELECT c.broker_symbol, c.timeframe
 		FROM workspace_configs c
 		JOIN workspaces w ON w.id = c.workspace_id
-		WHERE w.status = 'live'`)
+		WHERE w.status = 'live'
+		UNION
+		SELECT c.broker_symbol, c.timeframe
+		FROM workspace_configs c
+		JOIN workspaces w ON w.id = c.workspace_id
+		JOIN forward_tests ft ON ft.workspace_id = w.id
+		WHERE w.status IN ('draft', 'paper') AND ft.status = 'running'`)
 	if err != nil {
 		return err
 	}

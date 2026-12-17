@@ -15,7 +15,6 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import core_client
 import postmortem
-import propose
 import rsi
 from engine import Bar, compute_managed_sl
 from indicators.common import atr_last
@@ -35,6 +34,22 @@ TIMEFRAME_SECONDS = {
 }
 POLL_BY_TIMEFRAME = {"M1": 5.0, "M5": 10.0}
 WIB = timezone(timedelta(hours=7))
+
+
+def normalize_execution_mode(value: str | None) -> str:
+    mode = str(value or "auto").strip().lower()
+    if mode == "copilot":
+        return "assist"
+    return mode if mode in ("auto", "assist", "full") else "auto"
+
+
+def enqueue_whatsapp_notification(
+    kind: str, text: str, workspace_id: int | None = None, payload: dict | None = None
+) -> None:
+    try:
+        core_client.enqueue_notification(kind, text, workspace_id, payload)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"runner: whatsapp notification skipped ({exc})", flush=True)
 
 
 def format_copilot_timestamp(epoch_utc: float) -> str:
@@ -363,31 +378,14 @@ def main(
     last_pre_alerted: int | None = None
     last_weekend_warned: str | None = None
     last_review = 0.0
-    last_proposal = 0.0
     last_rsi = 0.0
     interval = INTERVAL_SECONDS
     initial_stops: dict[str, float] = {}
-    proposal_running = threading.Lock()
-
-    def _run_proposals() -> None:
-        try:
-            selected = propose.generate(core_client)
-            if selected:
-                print(f"runner: proposals quarantined={selected}", flush=True)
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
-            print(f"runner: proposal skipped ({exc})", flush=True)
-        finally:
-            proposal_running.release()
 
     while not (stop_event and stop_event.is_set()):
         if on_heartbeat is not None:
             on_heartbeat()
         try:
-            if time.time() - last_proposal >= 21600 and proposal_running.acquire(
-                blocking=False
-            ):
-                last_proposal = time.time()
-                threading.Thread(target=_run_proposals, daemon=True).start()
             if time.time() - last_review >= 300:
                 last_review = time.time()
                 try:
@@ -400,9 +398,26 @@ def main(
                 last_rsi = time.time()
                 try:
                     pending = rsi.evaluate_rsi_trigger(core_client)
-                    if pending.get("pending"):
+                    packet_workspace = pending.get("workspace") or {}
+                    if pending.get("pending") and not packet_workspace.get("paused"):
+                        result = core_client.pause_live_workspace(
+                            int(pending.get("live_workspace_id") or 0),
+                            list(pending.get("trigger_reasons") or []),
+                        )
                         print(
-                            f"runner: rsi pending for hermes ({pending.get('trigger_reasons')})",
+                            f"runner: rsi paused live workspace "
+                            f"{pending.get('live_workspace_id')} "
+                            f"(closed={result.get('closed')}, errors={result.get('errors')})",
+                            flush=True,
+                        )
+                    elif pending.get("pending"):
+                        print(
+                            "runner: rsi pending (live workspace already paused)",
+                            flush=True,
+                        )
+                    elif pending.get("warning"):
+                        print(
+                            f"runner: rsi warning ({pending.get('warning_reasons')})",
                             flush=True,
                         )
                 except (OSError, ValueError, KeyError, RuntimeError) as exc:
@@ -431,12 +446,14 @@ def main(
                 guardrails = core_client.settings()
             except (OSError, ValueError, KeyError, RuntimeError):
                 guardrails = None
-            execution_mode = str((guardrails or {}).get("execution_mode") or "auto")
+            execution_mode = normalize_execution_mode(
+                (guardrails or {}).get("execution_mode")
+            )
             schedule_block_entry, schedule_should_flatten, flatten_reason = (
                 schedule_guard_flags(guardrails)
             )
             if (
-                execution_mode == "copilot"
+                execution_mode in ("assist", "full")
                 and schedule_should_flatten
                 and current.get("open_positions", 0) > 0
             ):
@@ -444,10 +461,10 @@ def main(
                 warn_key = f"{flatten_reason or 'schedule'}:{today_utc}"
                 if last_weekend_warned != warn_key:
                     try:
-                        tg = core_client.telegram_runtime()
+                        wa = core_client.whatsapp_runtime()
                     except (OSError, ValueError, KeyError, RuntimeError):
-                        tg = {"verified": False}
-                    if tg.get("verified"):
+                        wa = {"verified": False}
+                    if wa.get("verified"):
                         is_daily = flatten_reason == "daily-preclose-flatten"
                         title = (
                             "[DAILY FLATTEN REMINDER]"
@@ -467,25 +484,17 @@ def main(
                             f"Open positions: {current.get('open_positions', 0)}\n"
                             f"{detail}"
                         )
-                        ok, err = core_client.send_telegram_message(
-                            str(tg.get("bot_token") or ""),
-                            str(tg.get("chat_id") or ""),
-                            msg,
+                        enqueue_whatsapp_notification(
+                            "flatten_reminder", msg, workspace.get("id")
                         )
-                        if ok:
-                            last_weekend_warned = warn_key
-                            print(
-                                f"runner: [co-pilot] sent {flatten_reason or 'schedule'} reminder",
-                                flush=True,
-                            )
-                        else:
-                            print(
-                                f"runner: [co-pilot] schedule reminder failed ({err})",
-                                flush=True,
-                            )
+                        last_weekend_warned = warn_key
+                        print(
+                            f"runner: [{execution_mode}] queued {flatten_reason or 'schedule'} reminder",
+                            flush=True,
+                        )
 
             raw_signal = signal_for(snapshot, strategy)
-            if execution_mode != "copilot" and current.get("open_positions", 0) > 0:
+            if execution_mode != "assist" and current.get("open_positions", 0) > 0:
                 try:
                     moved = manage_open_positions(
                         core_client,
@@ -523,8 +532,10 @@ def main(
                     )
                     if macro_note:
                         print(f"runner: {macro_note}", flush=True)
-            if not schedule_block_entry and should_act(
-                current, last_ts, last_acted, signal
+            if (
+                not schedule_block_entry
+                and not workspace.get("paused")
+                and should_act(current, last_ts, last_acted, signal)
             ):
                 symbol = core_client.symbol(workspace["symbol"])
                 stop_distance = strategy.stop_distance(to_bars(snapshot))
@@ -546,17 +557,17 @@ def main(
                     risk_pct,
                 )
                 if intent is not None:
-                    if execution_mode == "copilot":
-                        # Co-Pilot Mode: publish actionable signal & Telegram alert only,
-                        # NEVER calling /api/intents or MT5 order_send.
-                        # Hard gate: refuse to emit unless Telegram is live-verified.
+                    if execution_mode in ("assist", "full"):
+                        # Assist/Full: signal goes through the Hermes WhatsApp
+                        # outbox. Both modes fail closed if the connection is
+                        # not verified; Assist never sends an order.
                         try:
-                            tg = core_client.telegram_runtime()
+                            wa = core_client.whatsapp_runtime()
                         except (OSError, ValueError, KeyError, RuntimeError):
-                            tg = {"verified": False}
-                        if not tg.get("verified"):
+                            wa = {"verified": False}
+                        if not wa.get("verified"):
                             print(
-                                "runner: [co-pilot] blocked — Telegram bot not verified",
+                                f"runner: [{execution_mode}] blocked — Hermes WhatsApp not verified",
                                 flush=True,
                             )
                             if _wait(stop_event, interval):
@@ -591,30 +602,28 @@ def main(
                             str(sig_payload["timeframe"]).upper(), 0
                         )
                         close_epoch = last_ts + tf_span if tf_span > 0 else last_ts
+                        signal_tag = (
+                            "ASSIST SIGNAL" if execution_mode == "assist" else "SIGNAL"
+                        )
                         msg = (
-                            f"[CONFIRMED ENTRY] {side_tag} {sig_payload['symbol']} "
+                            f"[{signal_tag}] {side_tag} {sig_payload['symbol']} "
                             f"({sig_payload['timeframe']})\n"
                             f"Signal Time: {format_copilot_timestamp(time.time())}\n"
                             f"Candle Close: {format_copilot_timestamp(close_epoch)}\n"
                             f"Volume: {sig_payload['volume']} lot (Risk {sig_payload['risk_pct']}%)\n"
                             f"Entry: {sig_payload['entry_price']}\n"
                             f"SL: {sig_payload['sl']} | TP: {sig_payload['tp']}\n"
-                            f"Strategy: {workspace.get('strategy_family')}"
+                            f"Strategy: {workspace.get('strategy_family')}\n"
+                            f"Mode: {execution_mode.upper()}"
                         )
-                        ok, err = core_client.send_telegram_message(
-                            str(tg.get("bot_token") or ""),
-                            str(tg.get("chat_id") or ""),
-                            msg,
+                        enqueue_whatsapp_notification(
+                            "signal", msg, workspace.get("id"), sig_payload
                         )
-                        if not ok:
-                            print(
-                                f"runner: [co-pilot] telegram send failed ({err})",
-                                flush=True,
-                            )
                         print(
-                            f"runner: [co-pilot] {sig_payload['side']} {sig_payload['symbol']} vol={sig_payload['volume']} bar={last_ts}",
+                            f"runner: [{execution_mode}] {sig_payload['side']} {sig_payload['symbol']} vol={sig_payload['volume']} bar={last_ts}",
                             flush=True,
                         )
+                    if execution_mode == "assist":
                         last_acted = last_ts
                     else:
                         try:
@@ -635,7 +644,8 @@ def main(
                                 raise
             elif (
                 not schedule_block_entry
-                and execution_mode == "copilot"
+                and not workspace.get("paused")
+                and execution_mode in ("assist", "full")
                 and current.get("allow_live")
                 and not current.get("halted")
                 and current.get("open_positions", 0) == 0
@@ -646,14 +656,14 @@ def main(
                 span = TIMEFRAME_SECONDS.get(tf, 0)
                 if span >= 300:
                     try:
-                        tg = core_client.telegram_runtime()
+                        wa = core_client.whatsapp_runtime()
                     except (OSError, ValueError, KeyError, RuntimeError):
-                        tg = {"verified": False}
-                    lead_sec = int(tg.get("lead_seconds") or 0)
+                        wa = {"verified": False}
+                    lead_sec = int(wa.get("lead_seconds") or 0)
                     forming_open_ts = last_ts + span
                     sec_left = (last_ts + 2 * span) - int(time.time())
                     if (
-                        tg.get("verified")
+                        wa.get("verified")
                         and lead_sec > 0
                         and 10 <= sec_left <= min(lead_sec, span - 15)
                         and last_pre_alerted != forming_open_ts
@@ -739,25 +749,17 @@ def main(
                                             f"Est. SL: {est['sl']} | Est. TP: {est['tp']}\n"
                                             f"Wait for [CONFIRMED ENTRY] at candle close."
                                         )
-                                        ok, err = core_client.send_telegram_message(
-                                            str(tg.get("bot_token") or ""),
-                                            str(tg.get("chat_id") or ""),
-                                            pre_msg,
+                                        enqueue_whatsapp_notification(
+                                            "pre_alert", pre_msg, workspace.get("id")
                                         )
-                                        if ok:
-                                            last_pre_alerted = forming_open_ts
-                                            print(
-                                                f"runner: [co-pilot] pre-alert sent {est_side} {workspace['symbol']} eta={eta}",
-                                                flush=True,
-                                            )
-                                        else:
-                                            print(
-                                                f"runner: [co-pilot] pre-alert failed ({err})",
-                                                flush=True,
-                                            )
+                                        last_pre_alerted = forming_open_ts
+                                        print(
+                                            f"runner: [{execution_mode}] pre-alert queued {est_side} {workspace['symbol']} eta={eta}",
+                                            flush=True,
+                                        )
                         except (OSError, ValueError, KeyError, RuntimeError) as exc:
                             print(
-                                f"runner: [co-pilot] pre-alert skipped ({exc})",
+                                f"runner: [{execution_mode}] pre-alert skipped ({exc})",
                                 flush=True,
                             )
         except (OSError, ValueError, KeyError, RuntimeError) as exc:

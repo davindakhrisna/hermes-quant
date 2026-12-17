@@ -48,38 +48,36 @@ func TestResolveGuardrailsPresetsAndValidation(t *testing.T) {
 }
 
 
-func TestExecutionModeCoPilotValidation(t *testing.T) {
-	cp, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "prop-phase1", ExecutionMode: "copilot"})
-	if err != nil {
-		t.Fatalf("expected copilot mode valid, got %v", err)
-	}
-	if cp.ExecutionMode != "copilot" {
-		t.Fatalf("expected execution_mode=copilot, got %q", cp.ExecutionMode)
+func TestExecutionModeAssistFullValidation(t *testing.T) {
+	for _, mode := range []string{"assist", "full"} {
+		got, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "prop-phase1", ExecutionMode: mode})
+		if err != nil {
+			t.Fatalf("expected %s mode valid, got %v", mode, err)
+		}
+		if got.ExecutionMode != mode {
+			t.Fatalf("expected execution_mode=%s, got %q", mode, got.ExecutionMode)
+		}
 	}
 	if _, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "standard", ExecutionMode: "invalid"}); err == nil {
 		t.Fatal("expected error for invalid execution_mode")
 	}
 }
 
-func TestTelegramConfigRequiresAdminTokenAndMasksSecret(t *testing.T) {
+func TestWhatsAppConfigRequiresAdminToken(t *testing.T) {
 	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
 	h := New(nil, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodPost, "/api/copilot/telegram", bytes.NewBufferString(`{"bot_token":"123:abc","chat_id":"999"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/copilot/whatsapp", bytes.NewBufferString(`{"chat_id":"999"}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("POST /api/copilot/telegram without token: expected 403, got %d", rec.Code)
+		t.Fatalf("POST /api/copilot/whatsapp without token: expected 403, got %d", rec.Code)
 	}
-
-	if got := maskSecret(""); got != "" {
-		t.Fatalf("expected empty mask, got %q", got)
-	}
-	if got := maskSecret("short"); got != "****" {
-		t.Fatalf("expected **** for short token, got %q", got)
-	}
-	if got := maskSecret("123456789:AAHxyz9876"); got != "123456...9876" {
-		t.Fatalf("unexpected masked token: %q", got)
+	req = httptest.NewRequest(http.MethodPost, "/api/copilot/whatsapp/verify", bytes.NewBufferString(`{"verified":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/copilot/whatsapp/verify without token: expected 403, got %d", rec.Code)
 	}
 }
 

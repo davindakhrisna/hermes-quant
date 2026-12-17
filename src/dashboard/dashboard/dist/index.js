@@ -183,57 +183,52 @@
 			var rsiPending = useJson(API + "/rsi-pending", rev);
 			var viability = useJson(API + "/viability", rev);
 			var copilot = useJson(API + "/copilot-signals", rev);
-			var telegram = useJson(API + "/copilot/telegram", rev);
+			var whatsapp = useJson(API + "/copilot/whatsapp", rev);
+			var equityCurve = useJson(API + "/equity-curve", rev);
 
-			var tgDraftState = React.useState({
-				bot_token: "",
+			var waDraftState = React.useState({
 				chat_id: "",
 				lead_seconds: "180",
 			});
-			var tgDraft = tgDraftState[0];
-			var setTgDraft = tgDraftState[1];
+			var waDraft = waDraftState[0];
+			var setWaDraft = waDraftState[1];
 
-			var tgBusyState = React.useState("");
-			var tgBusy = tgBusyState[0];
-			var setTgBusy = tgBusyState[1];
+			var waBusyState = React.useState("");
+			var waBusy = waBusyState[0];
+			var setWaBusy = waBusyState[1];
 
-			var tgSyncedRef = React.useRef(false);
+			var waSyncedRef = React.useRef(false);
 			React.useEffect(
 				function () {
-					if (telegram.data && !tgSyncedRef.current) {
-						tgSyncedRef.current = true;
-						setTgDraft({
-							bot_token: "",
-							chat_id: String(telegram.data.chat_id || ""),
+					if (whatsapp.data && !waSyncedRef.current) {
+						waSyncedRef.current = true;
+						setWaDraft({
+							chat_id: String(whatsapp.data.chat_id || ""),
 							lead_seconds: String(
-								telegram.data.lead_seconds != null
-									? telegram.data.lead_seconds
+								whatsapp.data.lead_seconds != null
+									? whatsapp.data.lead_seconds
 									: 180,
 							),
 						});
 					}
 				},
-				[telegram.data],
+				[whatsapp.data],
 			);
 
-			function saveTelegramConfig(ev) {
+			function saveWhatsAppConfig(ev) {
 				ev.preventDefault();
-				setTgBusy("save");
+				setWaBusy("save");
 				var payload = {
-					chat_id: String(tgDraft.chat_id || "").trim(),
-					lead_seconds: Number(tgDraft.lead_seconds || 0),
+					chat_id: String(waDraft.chat_id || "").trim(),
+					lead_seconds: Number(waDraft.lead_seconds || 0),
 				};
-				if (String(tgDraft.bot_token || "").trim()) {
-					payload.bot_token = String(tgDraft.bot_token).trim();
-				}
-				SDK.fetchJSON(API + "/copilot/telegram", {
+				SDK.fetchJSON(API + "/copilot/whatsapp", {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify(payload),
 				})
 					.then(function (res) {
-						setTgDraft({
-							bot_token: "",
+						setWaDraft({
 							chat_id: String((res && res.chat_id) || payload.chat_id),
 							lead_seconds: String(
 								res && res.lead_seconds != null
@@ -243,44 +238,44 @@
 						});
 						flash(
 							res && res.verified
-								? "Telegram lead-time updated."
-								: "Telegram credentials saved. Click Send test message to verify before enabling Co-Pilot.",
+								? "WhatsApp settings updated."
+								: "WhatsApp target saved. Send a test message to verify the Hermes connection.",
 							false,
 						);
 						reload();
 					})
 					.catch(function (err) {
-						flash("Telegram save failed: " + explainError(err), true);
+						flash("WhatsApp save failed: " + explainError(err), true);
 					})
 					.finally(function () {
-						setTgBusy("");
+						setWaBusy("");
 					});
 			}
 
-			function testTelegramConfig() {
-				setTgBusy("test");
-				SDK.fetchJSON(API + "/copilot/telegram/test", {
+			function testWhatsAppConfig() {
+				setWaBusy("test");
+				SDK.fetchJSON(API + "/copilot/whatsapp/test", {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: "{}",
 				})
 					.then(function () {
 						flash(
-							"Test message delivered to Telegram. Co-Pilot mode is now unlocked.",
+							"Test message delivered through Hermes WhatsApp. Assist and Full modes are unlocked.",
 							false,
 						);
 						reload();
 					})
 					.catch(function (err) {
-						flash("Telegram test failed: " + explainError(err), true);
+						flash("WhatsApp test failed: " + explainError(err), true);
 						reload();
 					})
 					.finally(function () {
-						setTgBusy("");
+						setWaBusy("");
 					});
 			}
 
-			function toggleExecutionMode() {
+			function setExecutionMode(nextMode) {
 				if (!settings.data) {
 					flash(
 						"Cannot change execution mode while settings are unavailable.",
@@ -288,15 +283,13 @@
 					);
 					return;
 				}
-				var nextMode =
-					settings.data.execution_mode === "copilot" ? "auto" : "copilot";
-				var tgVerified = Boolean(
-					(telegram.data && telegram.data.verified) ||
-						(settings.data && settings.data.telegram_verified),
+				var waVerified = Boolean(
+					(whatsapp.data && whatsapp.data.verified) ||
+						(settings.data && settings.data.whatsapp_verified),
 				);
-				if (nextMode === "copilot" && !tgVerified) {
+				if ((nextMode === "assist" || nextMode === "full") && !waVerified) {
 					flash(
-						"Verify your Telegram bot in the Co-Pilot tab first before enabling Co-Pilot mode.",
+						"Verify the Hermes WhatsApp connection in Modes & WhatsApp first.",
 						true,
 					);
 					setActiveTab("copilot");
@@ -323,9 +316,11 @@
 				})
 					.then(function () {
 						flash(
-							nextMode === "copilot"
-								? "Switched to Co-Pilot mode (signals & alerts only, zero auto orders)."
-								: "Switched to Autonomous execution mode.",
+							nextMode === "assist"
+								? "Switched to ASSIST (WhatsApp signals only, zero auto orders)."
+								: nextMode === "full"
+									? "Switched to FULL (auto execution + WhatsApp signal/execution/close alerts)."
+									: "Switched to AUTO execution mode.",
 							false,
 						);
 						reload();
@@ -342,7 +337,7 @@
 					body: "{}",
 				})
 					.then(function () {
-						flash("Co-Pilot signal #" + id + " " + action + ".", false);
+						flash("Signal #" + id + " " + action + ".", false);
 						reload();
 					})
 					.catch(function (err) {
@@ -506,6 +501,28 @@
 					})
 					.catch(function (err) {
 						flash("Close all failed: " + explainError(err), true);
+					});
+			}
+
+			function cloneWorkspace(id) {
+				SDK.fetchJSON(API + "/workspaces/" + id + "/clone", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({}),
+				})
+					.then(function (res) {
+						flash(
+							"Draft workspace #" +
+								res.id +
+								" cloned from #" +
+								id +
+								" (forward test running).",
+							false,
+						);
+						reload();
+					})
+					.catch(function (err) {
+						flash("Clone failed: " + explainError(err), true);
 					});
 			}
 
@@ -683,26 +700,45 @@
 				]),
 				h("div", { key: "act", className: "q-actions" }, [
 					(function () {
-						var isCoPilot =
-							settings.data && settings.data.execution_mode === "copilot";
-						var tgOk = Boolean(
-							(telegram.data && telegram.data.verified) ||
-								(settings.data && settings.data.telegram_verified),
+						var currentMode =
+							(settings.data && settings.data.execution_mode) || "auto";
+						var waOk = Boolean(
+							(whatsapp.data && whatsapp.data.verified) ||
+								(settings.data && settings.data.whatsapp_verified),
 						);
 						return h(
-							"button",
+							"div",
 							{
-								key: "mode-btn",
-								type: "button",
-								className: isCoPilot ? "q-btn q-btn-primary" : "q-btn",
-								disabled: !settings.data || (!isCoPilot && !tgOk),
-								onClick: toggleExecutionMode,
-								title:
-									!isCoPilot && !tgOk
-										? "Verify your Telegram bot in the Co-Pilot tab to unlock Co-Pilot mode"
-										: "Switch between Autonomous execution and Co-Pilot mode (Telegram alerts only)",
+								key: "mode-seg",
+								className: "q-segmented",
+								role: "group",
+								"aria-label": "Execution mode",
 							},
-							isCoPilot ? "Co-Pilot: ON" : "Mode: Auto",
+							["auto", "assist", "full"].map(function (mode) {
+								var locked = mode !== "auto" && (!settings.data || !waOk);
+								return h(
+									"button",
+									{
+										key: mode,
+										type: "button",
+										className:
+											"q-seg-btn" +
+											(currentMode === mode ? " q-seg-active" : ""),
+										disabled: locked,
+										title: locked
+											? "Verify the Hermes WhatsApp connection first"
+											: mode === "auto"
+												? "Auto: autonomous execution, no WhatsApp alerts"
+												: mode === "assist"
+													? "Assist: WhatsApp signals only, zero auto orders"
+													: "Full: auto execution plus WhatsApp signal/executed/closed alerts",
+										onClick: function () {
+											setExecutionMode(mode);
+										},
+									},
+									mode.toUpperCase(),
+								);
+							}),
 						);
 					})(),
 					h(
@@ -876,7 +912,7 @@
 				{
 					id: "copilot",
 					label:
-						"Co-Pilot" +
+						"Modes & WhatsApp" +
 						(pendingSigCount > 0 ? " (" + pendingSigCount + ")" : ""),
 				},
 				{ id: "workspaces", label: "Workspaces (" + wsList.length + ")" },
@@ -1012,6 +1048,178 @@
 				]);
 			}
 
+			function renderEquityChart() {
+				var curve = equityCurve.data || {};
+				var points =
+					Array.isArray(curve.points) && curve.points.length
+						? curve.points
+						: [];
+				var hasLine = points.length >= 2;
+				var minEq = Infinity;
+				var maxEq = -Infinity;
+				points.forEach(function (p) {
+					var eq = Number(p.equity || 0);
+					if (eq < minEq) minEq = eq;
+					if (eq > maxEq) maxEq = eq;
+				});
+				if (!isFinite(minEq)) {
+					minEq = 0;
+					maxEq = 0;
+				}
+				if (maxEq === minEq) {
+					maxEq = minEq + 1;
+				}
+				var pad = (maxEq - minEq) * 0.08;
+				minEq -= pad;
+				maxEq += pad;
+				var x0 = 44;
+				var x1 = 592;
+				var y0 = 20;
+				var y1 = 152;
+				var coords = points.map(function (p, i) {
+					var ratioX = points.length > 1 ? i / (points.length - 1) : 0;
+					var x = x0 + ratioX * (x1 - x0);
+					var ratioY = (Number(p.equity || 0) - minEq) / (maxEq - minEq);
+					var y = y1 - Math.max(0, Math.min(1, ratioY)) * (y1 - y0);
+					return [x, y];
+				});
+				var linePoints = coords
+					.map(function (c) {
+						return c[0].toFixed(1) + "," + c[1].toFixed(1);
+					})
+					.join(" ");
+				var areaPoints = hasLine
+					? x0.toFixed(1) +
+						"," +
+						y1.toFixed(1) +
+						" " +
+						linePoints +
+						" " +
+						x1.toFixed(1) +
+						"," +
+						y1.toFixed(1)
+					: "";
+				var lastPoint = hasLine ? coords[coords.length - 1] : null;
+				var chart = hasLine
+					? h(
+							"svg",
+							{
+								key: "eq-svg",
+								className: "q-chart-svg",
+								viewBox: "0 0 600 175",
+								role: "img",
+								"aria-label": "Live workspace equity curve",
+								preserveAspectRatio: "none",
+							},
+							[
+								h("line", {
+									key: "g1",
+									x1: x0,
+									y1: y0,
+									x2: x1,
+									y2: y0,
+									className: "q-chart-grid",
+								}),
+								h("line", {
+									key: "g2",
+									x1: x0,
+									y1: (y0 + y1) / 2,
+									x2: x1,
+									y2: (y0 + y1) / 2,
+									className: "q-chart-grid",
+								}),
+								h("line", {
+									key: "g3",
+									x1: x0,
+									y1: y1,
+									x2: x1,
+									y2: y1,
+									className: "q-chart-grid",
+								}),
+								h("polygon", {
+									key: "area",
+									points: areaPoints,
+									className: "q-chart-area",
+								}),
+								h("polyline", {
+									key: "line",
+									points: linePoints,
+									className: "q-chart-line",
+								}),
+								lastPoint
+									? h("circle", {
+											key: "dot",
+											cx: lastPoint[0],
+											cy: lastPoint[1],
+											r: 4,
+											className: "q-chart-dot",
+										})
+									: null,
+								h(
+									"text",
+									{
+										key: "hi",
+										x: 4,
+										y: y0 + 4,
+										className: "q-chart-label",
+									},
+									fmtNum(maxEq - pad, 2),
+								),
+								h(
+									"text",
+									{
+										key: "lo",
+										x: 4,
+										y: y1,
+										className: "q-chart-label",
+									},
+									fmtNum(minEq + pad, 2),
+								),
+							],
+						)
+					: h(
+							"div",
+							{ key: "eq-empty", className: "q-empty text-text-secondary" },
+							"No closed live trades yet. The equity curve appears after the first close.",
+						);
+				return h("div", { key: "equity-chart", className: "q-panel" }, [
+					h("div", { key: "ech", className: "q-panel-head" }, [
+						h(
+							"h3",
+							{ key: "ect", className: "q-panel-title" },
+							"Live equity curve",
+						),
+						h(
+							"span",
+							{ key: "ecs", className: "text-text-secondary" },
+							(curve.symbol || "-") +
+								(curve.timeframe ? " " + curve.timeframe : "") +
+								" | " +
+								(curve.trades || 0) +
+								" trades",
+						),
+					]),
+					chart,
+					h("div", { key: "eckv", className: "q-kv-list" }, [
+						KvRow({
+							k: "ecpnl",
+							label: "Cumulative live PnL",
+							value: fmtSigned(curve.total_pnl, 2),
+						}),
+						KvRow({
+							k: "ecr",
+							label: "Cumulative live R",
+							value: fmtSigned(curve.total_r, 2, "R"),
+						}),
+						KvRow({
+							k: "eceq",
+							label: "Current equity",
+							value: fmtNum(curve.current_equity, 2),
+						}),
+					]),
+				]);
+			}
+
 			function renderSamplingLadder() {
 				var rp = rsiPending.data;
 				var ladder = rp && rp.sampling_ladder ? rp.sampling_ladder : null;
@@ -1035,13 +1243,17 @@
 				var isPending = Boolean(rp && rp.pending);
 				var reasons =
 					rp && Array.isArray(rp.trigger_reasons) ? rp.trigger_reasons : [];
+				var warningReasons =
+					rp && Array.isArray(rp.warning_reasons) ? rp.warning_reasons : [];
 				var statusBadge = isPending
 					? "RSI trigger active"
-					: rp && rp.reason === "cooldown_active"
-						? "RSI cooldown"
-						: ladder && ladder.meets_expectations
-							? "Meeting WR/RR"
-							: "Collecting";
+					: rp && rp.warning
+						? "RSI early warning"
+						: rp && rp.reason === "cooldown_active"
+							? "RSI cooldown"
+							: ladder && ladder.meets_expectations
+								? "Meeting WR/RR"
+								: "Collecting";
 
 				return h("div", { key: "ladder-panel", className: "q-panel" }, [
 					h("div", { key: "lh", className: "q-panel-head" }, [
@@ -1126,57 +1338,72 @@
 								{ key: "lr", className: "q-banner q-banner-danger" },
 								"Active RSI trigger: " + reasons.join(" | "),
 							)
-						: null,
+						: warningReasons.length
+							? h(
+									"div",
+									{ key: "lr", className: "q-banner q-banner-warning" },
+									"RSI early warning (no pause/draft until N>=35 + confidence): " +
+										warningReasons.join(" | "),
+								)
+							: null,
 				]);
 			}
 
 			function renderCoPilotTab() {
-				var isCoPilot =
-					settings.data && settings.data.execution_mode === "copilot";
-				var tg = telegram.data || {};
-				var tgConfigured = Boolean(tg.configured);
-				var tgVerified = Boolean(tg.verified);
+				var currentMode =
+					(settings.data && settings.data.execution_mode) || "auto";
+				var wa = whatsapp.data || {};
+				var waVerified = Boolean(wa.verified);
+				var modeLabel =
+					currentMode === "assist"
+						? "ASSIST (WhatsApp signals, zero auto orders)"
+						: currentMode === "full"
+							? "FULL (auto execution + WhatsApp alerts)"
+							: "AUTO (autonomous execution, no WhatsApp alerts)";
 				var sigList =
 					copilot.data && Array.isArray(copilot.data.signals)
 						? copilot.data.signals
 						: [];
 
-				var setupPanel = h("div", { key: "cp-tg", className: "q-panel" }, [
+				var setupPanel = h("div", { key: "cp-wa", className: "q-panel" }, [
 					h("div", { key: "cph", className: "q-panel-head" }, [
 						h(
 							"h3",
 							{ key: "cpt", className: "q-panel-title" },
-							"Telegram bot notifications",
+							"Hermes WhatsApp connection",
 						),
 						h(
 							"span",
 							{
 								key: "cpst",
 								className:
-									"q-pill " + (tgVerified ? "q-pill-primary" : "q-pill-danger"),
+									"q-pill " + (waVerified ? "q-pill-primary" : "q-pill-danger"),
 							},
-							tgVerified ? "Verified" : "Verification required",
+							waVerified ? "Verified" : "Test required",
 						),
 					]),
-					h("div", { key: "tgkv", className: "q-kv-list" }, [
+					h("div", { key: "wakv", className: "q-kv-list" }, [
 						KvRow({
-							k: "tg-mode",
+							k: "wa-mode",
 							label: "Execution mode",
-							value: isCoPilot
-								? "Co-Pilot (Telegram alerts, zero auto orders)"
-								: "Autonomous (direct execution)",
+							value: modeLabel,
 						}),
 						KvRow({
-							k: "tg-tok",
-							label: "Saved bot token",
-							value: tg.bot_token_masked || "Not configured",
+							k: "wa-driver",
+							label: "Delivery driver",
+							value: "Hermes built-in WhatsApp connection (hermes send)",
 						}),
 						KvRow({
-							k: "tg-ver",
+							k: "wa-target",
+							label: "Chat target",
+							value: wa.chat_id || "Hermes WhatsApp home channel",
+						}),
+						KvRow({
+							k: "wa-ver",
 							label: "Last verified",
 							value:
-								tgVerified && tg.verified_at
-									? shortUtc(tg.verified_at)
+								waVerified && wa.verified_at
+									? shortUtc(wa.verified_at)
 									: "Never",
 						}),
 					]),
@@ -1187,12 +1414,12 @@
 								h(
 									"span",
 									{ key: "t", className: "q-step-title" },
-									"Create your personal bot via @BotFather",
+									"Connect WhatsApp in Hermes",
 								),
 								h(
 									"span",
 									{ key: "d", className: "q-step-desc" },
-									"Open @BotFather in Telegram, send /newbot, set a name and username, then copy the Bot Token.",
+									"Use Hermes Channels → WhatsApp (QR pairing). Quant reuses that connection; no separate bot token is stored here.",
 								),
 							]),
 						]),
@@ -1202,12 +1429,12 @@
 								h(
 									"span",
 									{ key: "t", className: "q-step-title" },
-									"Start a chat with your new bot",
+									"Optionally set a chat target",
 								),
 								h(
 									"span",
 									{ key: "d", className: "q-step-desc" },
-									"Open your bot link and press Start (or send /start). Telegram blocks bots from messaging users first.",
+									"Leave blank to use the Hermes WhatsApp home channel, or enter a chat/group JID for a specific destination.",
 								),
 							]),
 						]),
@@ -1217,27 +1444,12 @@
 								h(
 									"span",
 									{ key: "t", className: "q-step-title" },
-									"Find your numeric Chat ID",
+									"Send a live Hermes WhatsApp test",
 								),
 								h(
 									"span",
 									{ key: "d", className: "q-step-desc" },
-									"Message @userinfobot in Telegram to get your ID (or add your bot to a private group and use the negative group ID).",
-								),
-							]),
-						]),
-						h("li", { key: "s4", className: "q-step" }, [
-							h("span", { key: "n", className: "q-step-num" }, "4"),
-							h("div", { key: "b", className: "q-step-body" }, [
-								h(
-									"span",
-									{ key: "t", className: "q-step-title" },
-									"Save and send a live test message",
-								),
-								h(
-									"span",
-									{ key: "d", className: "q-step-desc" },
-									"One verified setup powers Co-Pilot across every workspace. Co-Pilot stays locked until the test message succeeds.",
+									"The test runs `hermes send --to whatsapp` and unlocks ASSIST/FULL only after a real delivery succeeds.",
 								),
 							]),
 						]),
@@ -1245,41 +1457,22 @@
 					h(
 						"form",
 						{
-							key: "tgform",
-							onSubmit: saveTelegramConfig,
+							key: "waform",
+							onSubmit: saveWhatsAppConfig,
 							style: { display: "flex", flexDirection: "column", gap: "10px" },
 						},
 						[
-							h("div", { key: "tgf", className: "q-form-grid" }, [
-								h("label", { key: "tok", className: "q-field" }, [
-									"Bot token",
-									h("input", {
-										className: "q-input",
-										type: "password",
-										autoComplete: "off",
-										placeholder: tgConfigured
-											? (tg.bot_token_masked || "Saved") + " (blank = keep)"
-											: "123456789:AAH...",
-										value: tgDraft.bot_token,
-										onChange: function (e) {
-											setTgDraft(
-												Object.assign({}, tgDraft, {
-													bot_token: e.target.value,
-												}),
-											);
-										},
-									}),
-								]),
+							h("div", { key: "waf", className: "q-form-grid" }, [
 								h("label", { key: "cid", className: "q-field" }, [
-									"Chat ID",
+									"Chat target override (optional)",
 									h("input", {
 										className: "q-input",
 										type: "text",
-										placeholder: "e.g. 123456789 or -100...",
-										value: tgDraft.chat_id,
+										placeholder: "Blank = Hermes WhatsApp home channel",
+										value: waDraft.chat_id,
 										onChange: function (e) {
-											setTgDraft(
-												Object.assign({}, tgDraft, { chat_id: e.target.value }),
+											setWaDraft(
+												Object.assign({}, waDraft, { chat_id: e.target.value }),
 											);
 										},
 									}),
@@ -1290,10 +1483,10 @@
 										"select",
 										{
 											className: "q-select",
-											value: tgDraft.lead_seconds,
+											value: waDraft.lead_seconds,
 											onChange: function (e) {
-												setTgDraft(
-													Object.assign({}, tgDraft, {
+												setWaDraft(
+													Object.assign({}, waDraft, {
 														lead_seconds: e.target.value,
 													}),
 												);
@@ -1324,16 +1517,16 @@
 									),
 								]),
 							]),
-							h("div", { key: "tgact", className: "q-actions" }, [
+							h("div", { key: "waact", className: "q-actions" }, [
 								h(
 									"button",
 									{
 										key: "save",
 										type: "submit",
 										className: "q-btn q-btn-primary",
-										disabled: tgBusy !== "",
+										disabled: waBusy !== "",
 									},
-									tgBusy === "save" ? "Saving..." : "Save settings",
+									waBusy === "save" ? "Saving..." : "Save settings",
 								),
 								h(
 									"button",
@@ -1341,28 +1534,12 @@
 										key: "test",
 										type: "button",
 										className: "q-btn",
-										disabled: !tgConfigured || tgBusy !== "",
-										onClick: testTelegramConfig,
-										title: tgConfigured
-											? "Send a live Telegram test message and unlock Co-Pilot"
-											: "Save your Bot Token and Chat ID first",
-									},
-									tgBusy === "test" ? "Sending test..." : "Send test message",
-								),
-								h(
-									"button",
-									{
-										key: "mode",
-										type: "button",
-										className: isCoPilot ? "q-btn" : "q-btn q-btn-primary",
-										disabled: !settings.data || (!isCoPilot && !tgVerified),
-										onClick: toggleExecutionMode,
+										disabled: waBusy !== "",
+										onClick: testWhatsAppConfig,
 										title:
-											!isCoPilot && !tgVerified
-												? "Pass the Telegram test first to unlock Co-Pilot"
-												: "Toggle Co-Pilot mode",
+											"Send a live test via the Hermes WhatsApp connection",
 									},
-									isCoPilot ? "Switch to Auto mode" : "Enable Co-Pilot mode",
+									waBusy === "test" ? "Sending test..." : "Send test message",
 								),
 							]),
 						],
@@ -1374,22 +1551,23 @@
 						h(
 							"h3",
 							{ key: "cpt", className: "q-panel-title" },
-							"Co-Pilot trade signals",
+							"Assist / Full trade signals",
 						),
 						h(
 							"span",
 							{
 								key: "cps",
 								className:
-									"q-pill " + (isCoPilot ? "q-pill-primary" : "q-pill-muted"),
+									"q-pill " +
+									(currentMode !== "auto" ? "q-pill-primary" : "q-pill-muted"),
 							},
-							isCoPilot ? "Co-Pilot active" : "Auto mode",
+							(currentMode || "auto").toUpperCase() + " mode",
 						),
 					]),
 					h(
 						"div",
 						{ key: "cpnote", className: "q-callout" },
-						"Two-stage timing: on M5+ timeframes, Co-Pilot sends a [PRE-ALERT] ahead of bar close so you can open MT5 and pre-size the lot, followed by a [CONFIRMED ENTRY] at candle close with exact Entry, SL, TP, and Lot. Manual fills are still recorded automatically for RSI.",
+						"ASSIST sends [ASSIST SIGNAL] setups through Hermes WhatsApp with zero auto orders. FULL auto-executes and also sends [SIGNAL], [TRADE EXECUTED], and [TRADE CLOSED] through the same Hermes WhatsApp connection. Manual fills are still recorded for RSI.",
 					),
 					sigList.length
 						? h(
@@ -1499,9 +1677,9 @@
 						: h(
 								"div",
 								{ key: "cpe", className: "q-empty text-text-secondary" },
-								isCoPilot
-									? "Co-Pilot is listening on closed bars. Ready-to-execute setups with exact lot, SL, and TP will arrive on Telegram and appear here."
-									: "Verify your Telegram bot and enable Co-Pilot mode to receive manual trade setups here.",
+								currentMode !== "auto"
+									? "Assist/Full is listening on closed bars. Setups and execution updates will arrive on WhatsApp and appear here."
+									: "Verify Hermes WhatsApp and enable ASSIST or FULL to receive setups and execution updates.",
 							),
 				]);
 
@@ -1977,6 +2155,7 @@
 							style: { display: "flex", flexDirection: "column", gap: "16px" },
 						},
 						[
+							renderEquityChart(),
 							renderSamplingLadder(),
 							h("div", { key: "gate-card", className: "q-panel" }, [
 								h("div", { key: "gh", className: "q-panel-head" }, [
@@ -2593,7 +2772,10 @@
 																			? "q-pill-primary"
 																			: "text-text-secondary"),
 																},
-																w.status,
+																w.status +
+																	(w.status === "live" && data.paused
+																		? " (paused)"
+																		: ""),
 															),
 														),
 														h(
@@ -2636,6 +2818,20 @@
 																					},
 																				},
 																				"Activate",
+																			),
+																			h(
+																				"button",
+																				{
+																					key: "clone",
+																					type: "button",
+																					className: "q-btn q-btn-ghost",
+																					title:
+																						"Clone this immutable config into a new draft with lineage (gets its own forward test)",
+																					onClick: function () {
+																						cloneWorkspace(w.id);
+																					},
+																				},
+																				"Clone",
 																			),
 																			confirmAction === delKey
 																				? h(

@@ -18,8 +18,11 @@ trade-off.
    which workspace is live.
 3. **Guardrails are not agent-writable.** Daily/weekly/kill drawdown,
    risk-per-trade and the live-trading switch live in the account plane,
-   written only by the dashboard. The human also owns workspace add, delete and
-   activate; the agent reads everything and only creates promoted drafts.
+   written only by the dashboard. The human owns workspace add, delete and
+   manual activation; the agent reads everything and only creates promoted
+   drafts. A deterministic core worker may auto-activate a draft ONLY after
+   its shadow forward test passes the code gate; no agent tool or Hermes
+   prompt can activate a workspace.
 4. **No hardcoded instrument facts.** Symbol, contract size, tick value, tick
    size, swap, volume limits all come from `symbol_info()` /
    `account_info()` at runtime. Cent accounts (`USTEC.c`) must work without

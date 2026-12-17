@@ -82,7 +82,8 @@ PY
 }
 
 close_test_positions
-psql_t "TRUNCATE proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
+psql_t "TRUNCATE notifications, copilot_signals, forward_trades, forward_tests, knowledge_cards, proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
+psql_t "UPDATE whatsapp_config SET chat_id = '', verified = false, verified_at = NULL; UPDATE account_guardrails SET execution_mode = 'auto'" >/dev/null
 psql_t "UPDATE accounts SET day_pnl = 0, halted = false WHERE id = 1" >/dev/null
 pass 'database reset'
 
@@ -150,16 +151,14 @@ pass "proposal quarantined (id=$prop_id)"
 
 [[ "$(req GET /api/proposals | jq -r '.proposals | length')" == "1" ]] || fail 'proposal list is wrong'
 promoted=$(req POST "/api/proposals/$prop_id/promote")
-[[ "$(jq -r .status <<<"$promoted")" == "promoted" ]] || fail "promotion failed: $promoted"
-new_ws=$(jq -er .workspace_id <<<"$promoted")
-[[ "$(psql_t "SELECT status FROM workspaces WHERE id = $new_ws")" == "draft" ]] || fail 'promoted proposal did not create a draft'
-[[ "$(req GET /api/state | jq -r .live_workspace_id)" == "$id_a" ]] || fail 'promotion changed the live workspace'
-pass 'promotion creates a draft, live stays put'
+[[ "$(status_of POST "/api/proposals/$prop_id/promote")" == "410" ]] || fail 'legacy proposal promotion must be disabled'
+[[ "$(req GET /api/state | jq -r .live_workspace_id)" == "$id_a" ]] || fail 'disabled promotion changed the live workspace'
+pass 'legacy proposal promotion disabled; candidates must pass forward-test pipeline'
 
 prop2="${prop//\"lookback\":30/\"lookback\":40}"
 prop2_id=$(req POST /api/proposals "$prop2" | jq -er .id)
 req POST "/api/proposals/$prop2_id/reject" >/dev/null
-[[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "409" ]] || fail 'rejected proposal was promoted'
+[[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "410" ]] || fail 'rejected proposal promotion must be disabled'
 pass 'rejected proposal cannot be promoted'
 
 del_body=$(printf '{"name":"delete-test","created_by":"operator","config":{"instrument":"XRPUSD","broker_symbol":"XRPUSDm","timeframe":"M5","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}}')

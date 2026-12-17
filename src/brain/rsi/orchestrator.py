@@ -108,6 +108,24 @@ def build_sampling_ladder(rs: list[float], workspace: dict, metrics) -> dict:
         and meets_wr
         and meets_rr
     )
+    expectancy_upper_95 = float("inf")
+    wr_upper_95 = 100.0
+    last50_upper_95 = float("inf")
+    if n >= 2:
+        mean_r = sum(rs) / n
+        variance = sum((r - mean_r) ** 2 for r in rs) / (n - 1)
+        std_r = math.sqrt(max(0.0, variance))
+        expectancy_upper_95 = mean_r + 1.645 * std_r / math.sqrt(n)
+        p = max(0.0, min(1.0, len(wins) / n))
+        wr_upper_95 = 100.0 * (p + 1.645 * math.sqrt(p * (1.0 - p) / n))
+    tail = rs[-50:]
+    if len(tail) >= 2:
+        mean_tail = sum(tail) / len(tail)
+        tail_var = sum((r - mean_tail) ** 2 for r in tail) / (len(tail) - 1)
+        tail_std = math.sqrt(max(0.0, tail_var))
+        last50_upper_95 = mean_tail + 1.645 * tail_std / math.sqrt(len(tail))
+    elif len(tail) == 1:
+        last50_upper_95 = tail[0]
     return {
         "milestones": list(SAMPLING_MILESTONES),
         "current_n": n,
@@ -120,6 +138,13 @@ def build_sampling_ladder(rs: list[float], workspace: dict, metrics) -> dict:
         "breakeven_wr": breakeven_wr,
         "realized_wr": realized_wr,
         "realized_rr": realized_rr,
+        "expectancy_upper_95": round(expectancy_upper_95, 4)
+        if math.isfinite(expectancy_upper_95)
+        else 999.0,
+        "wr_upper_95": round(wr_upper_95, 1),
+        "last50_upper_95": round(last50_upper_95, 4)
+        if math.isfinite(last50_upper_95)
+        else 999.0,
         "meets_expectations": meets_expectations,
     }
 
@@ -174,29 +199,32 @@ def evaluate_rsi_trigger(
     )
 
     trigger_reasons: list[str] = []
+    warning_reasons: list[str] = []
     conv_n = max(min_sample, CONVERGENCE_SAMPLE)
     if min_sample <= metrics.n < conv_n:
-        # Phase 1 (Fast Falsification, N=15..34): catch negative expectancy or
-        # below-breakeven win rate early so bad configs don't waste 200 trades.
+        # Phase 1 (Fast Falsification, N=15..34): alert only. Small-sample WR
+        # and expectancy are too noisy to pause live or create candidates.
         if (
             metrics.expectancy_r < 0.0
             or metrics.profit_factor < 1.0
             or ladder["realized_wr"] < ladder["breakeven_wr"]
         ):
-            trigger_reasons.append(
-                f"fast_falsification(N={metrics.n}, E={metrics.expectancy_r:.3f}R, WR={ladder['realized_wr']:.1f}%<{ladder['breakeven_wr']:.1f}% BE)"
+            warning_reasons.append(
+                f"fast_falsification_warning(N={metrics.n}, E={metrics.expectancy_r:.3f}R, WR={ladder['realized_wr']:.1f}%<{ladder['breakeven_wr']:.1f}% BE)"
             )
     elif metrics.n >= conv_n:
-        # Phase 2 (Active Sampling & Convergence, N>=35): enforce R-gate + WR/RR targets.
+        # Phase 2 (Active Sampling & Convergence, N>=35): raw degradation must
+        # also clear a one-sided 95% confidence bound before taking action.
+        raw_reasons: list[str] = []
         if (
             metrics.expectancy_r < TARGET_EXPECTANCY_R
             or metrics.profit_factor < MIN_PROFIT_FACTOR
         ):
-            trigger_reasons.append(
+            raw_reasons.append(
                 f"r_gate_degraded(N={metrics.n}, E={metrics.expectancy_r:.3f}R, PF={metrics.profit_factor:.2f}, last50={metrics.last_50_expectancy_r:.3f}R)"
             )
         if ladder["target_wr"] > 0 and ladder["realized_wr"] < ladder["target_wr"]:
-            trigger_reasons.append(
+            raw_reasons.append(
                 f"wr_below_target({ladder['realized_wr']:.1f}%<{ladder['target_wr']:.1f}%)"
             )
         if (
@@ -204,23 +232,46 @@ def evaluate_rsi_trigger(
             and ladder["realized_rr"] > 0
             and ladder["realized_rr"] < ladder["target_rr"] * 0.85
         ):
-            trigger_reasons.append(
+            raw_reasons.append(
                 f"rr_below_target({ladder['realized_rr']:.2f}R<{ladder['target_rr']:.2f}R)"
             )
         if (
             metrics.max_drawdown_pct > REVIEW_DRAWDOWN_PCT
             or metrics.last_50_expectancy_r < 0
-        ) and not trigger_reasons:
-            trigger_reasons.append(
+        ) and not raw_reasons:
+            raw_reasons.append(
                 f"drawdown_or_tail_degraded(DD={metrics.max_drawdown_pct:.1f}%, last50={metrics.last_50_expectancy_r:.3f}R)"
             )
+        if raw_reasons:
+            expectancy_conf = ladder["expectancy_upper_95"] < TARGET_EXPECTANCY_R
+            wr_conf = (
+                ladder["target_wr"] > 0
+                and ladder["realized_wr"] < ladder["target_wr"]
+                and ladder["wr_upper_95"] < ladder["target_wr"]
+            )
+            tail_conf = (
+                metrics.last_50_expectancy_r < 0 and ladder["last50_upper_95"] < 0
+            )
+            if expectancy_conf or wr_conf or tail_conf:
+                trigger_reasons.extend(raw_reasons)
+            else:
+                warning_reasons.extend(raw_reasons)
+                warning_reasons.append(
+                    f"confidence_interval_wide(E_upper95={ladder['expectancy_upper_95']:.3f}R, WR_upper95={ladder['wr_upper_95']:.1f}%, tail_upper95={ladder['last50_upper_95']:.3f}R)"
+                )
     if rewrite_cluster >= 3:
-        trigger_reasons.append(f"postmortem_rewrite_cluster({rewrite_cluster}/10)")
+        reason = f"postmortem_rewrite_cluster({rewrite_cluster}/10)"
+        if metrics.n >= conv_n:
+            trigger_reasons.append(reason)
+        else:
+            warning_reasons.append(reason)
 
     if not trigger_reasons:
         return {
             "pending": False,
-            "reason": "healthy_or_collecting",
+            "reason": "early_warning" if warning_reasons else "healthy_or_collecting",
+            "warning": bool(warning_reasons),
+            "warning_reasons": warning_reasons,
             "live_workspace_id": live_id,
             "metrics": _safe_metrics_dict(metrics),
             "postmortem_counts": pm_counts,
@@ -253,6 +304,8 @@ def evaluate_rsi_trigger(
 
     return {
         "pending": True,
+        "warning": False,
+        "warning_reasons": [],
         "live_workspace_id": live_id,
         "trigger_reasons": trigger_reasons,
         "trials_so_far": sum(
@@ -515,13 +568,17 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         cycle_error = str(exc)
         print(f"rsi: failed to record rsi cycle ({exc})", flush=True)
 
-    if hasattr(client, "notify_telegram"):
-        client.notify_telegram(
-            f"<b>Hermes Quant RSI — New Draft #{new_ws_id}</b>\n"
-            f"Name: <code>{name}</code>\n"
-            f"WFO OOS: <b>{cand_wfo.oos_expectancy_r:+.3f}R</b> | PF {cand_wfo.oos_profit_factor:.2f} | WR {cand_wfo.oos_win_rate:.1f}%\n"
-            f"Review &amp; Activate in /quant → Workspaces."
-        )
+    if hasattr(client, "enqueue_notification"):
+        try:
+            client.enqueue_notification(
+                "rsi_draft",
+                f"[RSI DRAFT] New draft #{new_ws_id} — {name}\n"
+                f"WFO OOS: {cand_wfo.oos_expectancy_r:+.3f}R | PF {cand_wfo.oos_profit_factor:.2f} | WR {cand_wfo.oos_win_rate:.1f}%\n"
+                "The draft now runs a 60-day shadow forward test; PASS auto-migrates it live.",
+                workspace_id=new_ws_id,
+            )
+        except (OSError, ValueError, KeyError, RuntimeError):
+            pass
 
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     card_id = make_card_id("hyp", f"{new_ws_id}:{cand_wfo.config_hash}")

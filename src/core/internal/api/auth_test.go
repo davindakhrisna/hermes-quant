@@ -18,6 +18,7 @@ func TestAdminTokenEnforcedOnHumanOnlyRoutes(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/settings/live", `{"allow":true}`},
 		{http.MethodPost, "/api/workspaces/2/activate", `{}`},
+		{http.MethodPost, "/api/workspaces/2/clone", `{}`},
 		{http.MethodDelete, "/api/workspaces/2", ``},
 		{http.MethodPost, "/api/positions/close-all", `{}`},
 		{http.MethodPost, "/api/resume", `{}`},

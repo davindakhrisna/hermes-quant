@@ -10,8 +10,12 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import subprocess
+import threading
+import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException
 
@@ -20,6 +24,87 @@ router = APIRouter()
 CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
 BRAIN_URL = os.environ.get("BRAIN_URL", "http://brain:8081")
 CORE_ADMIN_TOKEN = os.environ.get("CORE_ADMIN_TOKEN", "")
+HERMES_HOME = os.environ.get("HERMES_HOME", "/opt/data")
+HERMES_BIN = os.environ.get("HERMES_SEND_BIN", "/opt/hermes/.venv/bin/hermes")
+
+
+def _hermes_send_whatsapp(text: str, chat_id: str = "") -> tuple[bool, str]:
+    if not os.path.exists(HERMES_BIN):
+        return False, f"Hermes CLI not found at {HERMES_BIN}"
+    target = f"whatsapp:{chat_id}" if chat_id else "whatsapp"
+    env = os.environ.copy()
+    env["HERMES_HOME"] = HERMES_HOME
+    env["HOME"] = HERMES_HOME
+    try:
+        proc = subprocess.run(
+            [HERMES_BIN, "send", "--to", target, "--json", text],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    payload: dict = {}
+    if proc.stdout.strip():
+        try:
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            payload = {}
+    if proc.returncode == 0 and payload.get("success") and not payload.get("error"):
+        return True, ""
+    detail = (
+        str(payload.get("error") or "")
+        or proc.stderr.strip()
+        or proc.stdout.strip()
+        or f"hermes send exited {proc.returncode}"
+    )
+    return False, detail
+
+
+def _notify_worker_loop() -> None:
+    while True:
+        time.sleep(2.0)
+        try:
+            claimed = _post("/api/notifications/claim", {}, timeout=10.0)
+            note = claimed.get("notification")
+            if not note:
+                continue
+            chat_id = str(note.get("chat_id") or "")
+            ok, err = _hermes_send_whatsapp(str(note.get("text") or ""), chat_id)
+            _post(
+                f"/api/notifications/{int(note['id'])}/ack",
+                {"ok": ok, "error": "" if ok else err},
+                timeout=10.0,
+            )
+            if not ok:
+                print(
+                    f"quant: whatsapp notification #{note['id']} failed: {err}",
+                    flush=True,
+                )
+        except (
+            HTTPException,
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            urllib.error.URLError,
+        ) as exc:
+            print(f"quant: whatsapp outbox poll skipped ({exc})", flush=True)
+
+
+def _start_notify_worker() -> None:
+    if os.environ.get("QUANT_NOTIFY_WORKER", "1") != "1":
+        return
+    if not os.path.exists(HERMES_BIN):
+        return
+    worker = threading.Thread(
+        target=_notify_worker_loop, name="quant-whatsapp-outbox", daemon=True
+    )
+    worker.start()
 
 
 def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -78,6 +163,16 @@ def activate_workspace(workspace_id: int) -> dict:
 @router.post("/workspaces")
 def create_workspace(payload: dict) -> dict:
     return _post("/api/workspaces", payload)
+
+
+@router.post("/workspaces/{workspace_id}/clone")
+def clone_workspace(workspace_id: int) -> dict:
+    return _post(f"/api/workspaces/{workspace_id}/clone", {})
+
+
+@router.get("/forward-tests")
+def forward_tests() -> dict:
+    return _get("/api/forward-tests?status=all")
 
 
 @router.post("/positions/close-all")
@@ -157,6 +252,11 @@ def macro_bias(instrument: str = "BTCUSD") -> dict:
 @router.get("/gate")
 def gate() -> dict:
     return _get("/api/gate")
+
+
+@router.get("/equity-curve")
+def equity_curve() -> dict:
+    return _get("/api/equity-curve")
 
 
 @router.get("/metrics")
@@ -247,41 +347,41 @@ def dismiss_copilot_signal(signal_id: int) -> dict:
     return _post(f"/api/copilot/signals/{signal_id}/dismiss", {})
 
 
-@router.get("/copilot/telegram")
-def copilot_telegram_get() -> dict:
-    return _get("/api/copilot/telegram")
+@router.get("/copilot/whatsapp")
+def copilot_whatsapp_get() -> dict:
+    return _get("/api/copilot/whatsapp")
 
 
-@router.post("/copilot/telegram")
-def copilot_telegram_save(payload: dict) -> dict:
-    return _post("/api/copilot/telegram", dict(payload or {}))
+@router.post("/copilot/whatsapp")
+def copilot_whatsapp_save(payload: dict) -> dict:
+    return _post("/api/copilot/whatsapp", dict(payload or {}))
 
 
-@router.post("/copilot/telegram/test")
-def copilot_telegram_test() -> dict:
-    url = BRAIN_URL.rstrip("/") + "/copilot/telegram/test"
-    request = urllib.request.Request(
-        url,
-        data=b"{}",
-        method="POST",
-        headers={"Content-Type": "application/json"},
+@router.post("/copilot/whatsapp/test")
+def copilot_whatsapp_test() -> dict:
+    cfg = _get("/api/copilot/whatsapp/runtime")
+    text = (
+        "Hermes Quant WhatsApp connection verified.\n"
+        f"Time: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+        "Assist and Full modes are now unlocked."
     )
-    try:
-        with urllib.request.urlopen(request, timeout=15.0) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
-        raise HTTPException(status_code=exc.code, detail=detail or str(exc)) from exc
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        OSError,
-        TimeoutError,
-        ValueError,
-    ) as exc:
+    ok, err = _hermes_send_whatsapp(text, str(cfg.get("chat_id") or ""))
+    _post("/api/copilot/whatsapp/verify", {"verified": bool(ok)})
+    if not ok:
         raise HTTPException(
-            status_code=503, detail=f"brain service unavailable: {exc}"
-        ) from exc
+            status_code=502,
+            detail=f"Hermes WhatsApp test failed: {err}",
+        )
+    return {
+        "ok": True,
+        "verified": True,
+        "message": "Test message delivered through Hermes WhatsApp connection.",
+    }
+
+
+@router.get("/notifications")
+def notifications(limit: int = 50) -> dict:
+    return _get(f"/api/notifications?limit={int(limit)}")
 
 
 @router.post("/halt")
@@ -293,3 +393,7 @@ def halt(payload: dict) -> dict:
 @router.post("/resume")
 def resume() -> dict:
     return _post("/api/resume", {"source": ""})
+
+
+if os.path.exists(HERMES_BIN):
+    _start_notify_worker()

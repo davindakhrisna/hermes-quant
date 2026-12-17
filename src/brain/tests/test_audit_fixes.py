@@ -312,14 +312,16 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(r14["sampling_ladder"]["phase"], "collecting_bootstrap")
         self.assertEqual(r14["sampling_ladder"]["next_milestone"], 15)
 
-        # N=15 negative expectancy -> Phase 1 fast falsification fires!
+        # N=15 negative expectancy -> Phase 1 warning only (no pause/draft).
         r15_bad = evaluate_rsi_trigger(
             LadderClient([-1.0] * 10 + [1.5] * 5), min_sample=15
         )
-        self.assertTrue(r15_bad["pending"])
+        self.assertFalse(r15_bad["pending"])
+        self.assertTrue(r15_bad["warning"])
+        self.assertEqual(r15_bad["reason"], "early_warning")
         self.assertEqual(r15_bad["sampling_ladder"]["phase"], "fast_falsification")
         self.assertTrue(
-            any("fast_falsification" in x for x in r15_bad["trigger_reasons"])
+            any("fast_falsification_warning" in x for x in r15_bad["warning_reasons"])
         )
 
         # N=15 healthy (+0.3R, 53% WR) -> stays NOOP!
@@ -327,12 +329,30 @@ class AuditRegressionTests(unittest.TestCase):
             LadderClient([1.5] * 8 + [-1.0] * 7), min_sample=15
         )
         self.assertFalse(r15_ok["pending"])
+        self.assertFalse(r15_ok["warning"])
 
-        # N=35 slightly positive (+0.08R) but below target WR (45%) & R-gate (0.15R) -> Phase 2 fires!
-        # Even if an earlier cycle ran at N=15, crossing milestone 35 unlocks cooldown!
-        rs35 = [1.7] * 14 + [-1.0] * 21  # 40% WR, E=+0.08R
+        # N=35 slightly positive but high variance -> warning only, not action.
+        rs35_noisy = [1.7] * 14 + [-1.0] * 21  # 40% WR, E=+0.08R
+        r35_noisy = evaluate_rsi_trigger(
+            LadderClient(
+                rs35_noisy, cycles=[{"live_workspace_id": 1, "sample_size": 15}]
+            ),
+            min_sample=15,
+        )
+        self.assertFalse(r35_noisy["pending"])
+        self.assertTrue(r35_noisy["warning"])
+        self.assertEqual(r35_noisy["sampling_ladder"]["phase"], "active_sampling")
+        self.assertEqual(r35_noisy["sampling_ladder"]["reached_milestone"], 35)
+        self.assertTrue(
+            any("confidence_interval_wide" in x for x in r35_noisy["warning_reasons"])
+        )
+
+        # N=35 statistically clear degradation -> Phase 2 action fires.
         r35 = evaluate_rsi_trigger(
-            LadderClient(rs35, cycles=[{"live_workspace_id": 1, "sample_size": 15}]),
+            LadderClient(
+                [-1.0] * 35,
+                cycles=[{"live_workspace_id": 1, "sample_size": 15}],
+            ),
             min_sample=15,
         )
         self.assertTrue(r35["pending"])
@@ -380,46 +400,14 @@ class AuditRegressionTests(unittest.TestCase):
         )
         self.assertEqual(len(res_allowed.trades), 1)
 
-    def test_telegram_notify_fails_closed_when_unverified(self) -> None:
-        from unittest.mock import patch
+    def test_execution_modes_legacy_copilot_maps_to_assist(self) -> None:
+        import runner
 
-        import core_client
-
-        class _FakeResp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_a):
-                return False
-
-            def read(self):
-                return b'{"ok": true}'
-
-        with (
-            patch.object(
-                core_client,
-                "telegram_runtime",
-                return_value={"verified": False, "bot_token": "t", "chat_id": "1"},
-            ),
-            patch("urllib.request.urlopen") as mock_open,
-        ):
-            ok, err = core_client.notify_telegram("hello")
-            self.assertFalse(ok)
-            self.assertIn("not verified", err)
-            mock_open.assert_not_called()
-
-        with (
-            patch.object(
-                core_client,
-                "telegram_runtime",
-                return_value={"verified": True, "bot_token": "tok", "chat_id": "123"},
-            ),
-            patch("urllib.request.urlopen", return_value=_FakeResp()) as mock_open,
-        ):
-            ok, err = core_client.notify_telegram("hello")
-            self.assertTrue(ok)
-            self.assertEqual(err, "")
-            mock_open.assert_called_once()
+        self.assertEqual(runner.normalize_execution_mode("copilot"), "assist")
+        self.assertEqual(runner.normalize_execution_mode("assist"), "assist")
+        self.assertEqual(runner.normalize_execution_mode("full"), "full")
+        self.assertEqual(runner.normalize_execution_mode("auto"), "auto")
+        self.assertEqual(runner.normalize_execution_mode("bogus"), "auto")
 
     def test_copilot_timestamp_formats_wib_and_utc(self) -> None:
         import runner

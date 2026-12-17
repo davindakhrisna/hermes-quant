@@ -6,7 +6,7 @@ Single Docker Compose stack for a 24/7, single-account autonomous and Co-Pilot t
 
 1. Exactly one live workspace at a time (enforced by Postgres partial unique index and order gateway).
 2. Workspace configuration is immutable; changes create a new draft workspace.
-3. Account guardrails, live-order arming, workspace activation/deletion, and Telegram bot configuration are human-only (`CORE_ADMIN_TOKEN`); agent tools are read/propose-only on those paths.
+3. Account guardrails, live-order arming, workspace activation/deletion, and WhatsApp/Hermes connection verification are human-only (`CORE_ADMIN_TOKEN`); agent tools are read/propose-only on those paths. A deterministic core worker may auto-activate a draft only after its shadow forward test passes the code gate.
 4. Instrument metadata (`contract_size`, `tick_size`, `tick_value`, `volume_min/step/max`, swap, leverage) is read from MT5 at runtime; standard and cent accounts work without code changes.
 5. All internal schedules, bars, orders, and fills are stored in UTC.
 6. Performance samples and evaluation gates are measured in R-multiples.
@@ -64,19 +64,24 @@ The Hermes container supervises both the gateway and dashboard (`HERMES_DASHBOAR
 - Position volume is always computed by `core` from account equity, risk budget, and stop-loss distance.
 - Guardrails support account presets (`micro-cent`, `standard`, `prop-phase1`, `prop-phase2`, `prop-funded`) and custom overrides (`max_risk_pct`, `daily_dd_pct`, `weekly_dd_pct`, `kill_dd_pct`, `dd_mode`, `profit_target_pct`, `max_consec_losses`, `max_positions`).
 
-### Co-Pilot mode (`copilot`)
+### Assist mode (`assist`)
 
-- Never calls `/api/intents` or MT5 `order_send`; publishes sized manual trade setups to the `Co-Pilot` tab and delivers alerts through the operator's own Telegram bot.
-- Requires one-time Telegram Bot setup and live verification (`Send test message`) in the **Co-Pilot** tab. Both `core` (`HTTP 400`) and `runner` fail closed and refuse Co-Pilot mode until Telegram is verified.
+- Never calls `/api/intents` or MT5 `order_send`; publishes sized manual trade setups to the `Assist / Full` panel and delivers `[ASSIST SIGNAL]` alerts through Hermes' built-in WhatsApp connection (`hermes send --to whatsapp`).
+- Requires a live WhatsApp test through the Hermes connection (`Send test message`) in the **Modes & WhatsApp** tab. Both `core` (`HTTP 400`) and `runner` fail closed and refuse `assist`/`full` until Hermes WhatsApp is verified.
 - Two-stage timing on `M5+` timeframes:
   - Stage 1 (`[PRE-ALERT]`): evaluates the forming bar ahead of candle close (`lead_seconds`, default 180s) with WIB/UTC timestamps and estimated lot, SL, and TP.
-  - Stage 2 (`[CONFIRMED ENTRY]`): fires on candle close with final entry, SL, TP, volume, and WIB/UTC timestamps.
+  - Stage 2 (`[ASSIST SIGNAL]` / `[SIGNAL]`): fires on candle close with final entry, SL, TP, volume, and WIB/UTC timestamps.
 - Manual fills executed in MT5 are still synced by `core` for drawdown accounting and RSI sampling.
+
+### Full mode (`full`)
+
+- Runs autonomous execution like `auto`, and additionally sends WhatsApp `[SIGNAL]`, `[TRADE EXECUTED]`, and `[TRADE CLOSED]` notifications through Hermes' WhatsApp connection using a durable outbox (`notifications`).
 
 ## Strategy & RSI Pipeline
 
 - **Strategy families (`src/brain/strategies/`):** `donchian-breakout`, `mean-reversion`, `scalp-momentum`, `dv-zscore-regime`, `session-orb`, `atr-pullback`, `vwap-reversion`, `multi-tf-trend`.
-- **Phased RSI ladder:** evaluates live workspace performance at `N = 15 -> 35 -> 75 -> 120 -> 160 -> 200` closed trades. Triggered cycles run walk-forward out-of-sample validation (`src/brain/backtest/`) with spread, commission, swap, and macro-bias parity before creating a new candidate draft workspace (`created_by = rsi-agent`).
+- **Phased RSI ladder:** evaluates live workspace performance at `N = 15 -> 35 -> 75 -> 120 -> 160 -> 200` closed trades. `N=15..34` is warning-only; actions require `N>=35` plus a 95% confidence bound. Triggered cycles run walk-forward out-of-sample validation (`src/brain/backtest/`) with spread, commission, swap, and macro-bias parity before creating a new candidate draft workspace (`created_by = rsi-agent`).
+- **Shadow forward test:** every new draft gets a no-order forward test from its creation timestamp (warmup history allowed before creation, live spread/commission/swap, stop-first). A draft auto-migrates only after 200 forward trades pass the core gate; 60-day timeout or failure resumes the paused previous live workspace. Archived workspaces are terminal history (max 4); a distilled `falsification_lesson` Knowledge Card is saved before hard deletion, and exact configs can be cloned with lineage.
 - **News & Macro:** ForexFactory weekly calendar halts new entries around high-impact USD events; public RSS and derivatives/rates feeds compute advisory directional bias and volatility regime.
 - **Agent tools & skills:** `src/tools-plugin` (`mt5_state`, `mt5_bars`, `mt5_place_order`, `mt5_positions`, `mt5_close`, `mt5_gate`, `mt5_halt`, `quant_backtest`) and read-only skills in `src/skills/` (`quant-doctrine`, `macro-regime-analyst`, `strategy-architect`, `risk-auditor`, `usd-instrument-playbooks`). BYOK model credentials belong in `data/hermes/config.yaml` and `data/hermes/.env`.
 

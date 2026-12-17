@@ -160,8 +160,8 @@ func resolveGuardrailsUpdate(in guardrailsUpdate) (AccountProfilePreset, error) 
 		out.ProfitTargetPct = *in.ProfitTargetPct
 	}
 	if in.ExecutionMode != "" {
-		if in.ExecutionMode != "auto" && in.ExecutionMode != "copilot" {
-			return out, errors.New("api: execution_mode must be 'auto' or 'copilot'")
+		if in.ExecutionMode != "auto" && in.ExecutionMode != "assist" && in.ExecutionMode != "full" {
+			return out, errors.New("api: execution_mode must be 'auto', 'assist' or 'full'")
 		}
 		out.ExecutionMode = in.ExecutionMode
 	}
@@ -217,16 +217,16 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
-	// Hard Invariant #8: Co-Pilot mode cannot be enabled until the user's
-	// Telegram bot connection has passed a live verification test.
-	if resolved.ExecutionMode == "copilot" {
-		var tgVerified bool
-		if err := tx.QueryRow(r.Context(), "SELECT verified FROM telegram_config WHERE id = 1").Scan(&tgVerified); err != nil {
+	// Hard Invariant #8: Assist and Full modes cannot be enabled until the
+	// Hermes WhatsApp connection has passed a live verification test.
+	if resolved.ExecutionMode == "assist" || resolved.ExecutionMode == "full" {
+		var verified bool
+		if err := tx.QueryRow(r.Context(), "SELECT verified FROM whatsapp_config WHERE id = 1").Scan(&verified); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		if !tgVerified {
-			writeErr(w, http.StatusBadRequest, errors.New("api: configure and verify your Telegram bot in the Co-Pilot tab before enabling Co-Pilot mode"))
+		if !verified {
+			writeErr(w, http.StatusBadRequest, errors.New("api: verify the Hermes WhatsApp connection in the Modes & WhatsApp tab before enabling Assist or Full mode"))
 			return
 		}
 	}

@@ -59,10 +59,15 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/copilot/signals", s.createCopilotSignal)
 	mux.HandleFunc("POST /api/copilot/signals/{id}/ack", s.adminOnly(s.decideCopilotSignal("acknowledged")))
 	mux.HandleFunc("POST /api/copilot/signals/{id}/dismiss", s.adminOnly(s.decideCopilotSignal("dismissed")))
-	mux.HandleFunc("GET /api/copilot/telegram", s.getTelegramConfig)
-	mux.HandleFunc("GET /api/copilot/telegram/runtime", s.getTelegramRuntime)
-	mux.HandleFunc("POST /api/copilot/telegram", s.adminOnly(s.saveTelegramConfig))
-	mux.HandleFunc("POST /api/copilot/telegram/verify", s.markTelegramVerified)
+	mux.HandleFunc("GET /api/copilot/whatsapp", s.getWhatsAppConfig)
+	mux.HandleFunc("GET /api/copilot/whatsapp/runtime", s.getWhatsAppRuntime)
+	mux.HandleFunc("POST /api/copilot/whatsapp", s.adminOnly(s.saveWhatsAppConfig))
+	mux.HandleFunc("POST /api/copilot/whatsapp/verify", s.adminOnly(s.markWhatsAppVerified))
+	mux.HandleFunc("POST /api/notifications", s.createNotification)
+	mux.HandleFunc("POST /api/notifications/claim", s.claimNotification)
+	mux.HandleFunc("POST /api/notifications/{id}/ack", s.ackNotification)
+	mux.HandleFunc("GET /api/notifications", s.listNotifications)
+	mux.HandleFunc("GET /api/equity-curve", s.equityCurve)
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/symbol", s.symbol)
 	mux.HandleFunc("GET /api/price", s.price)
@@ -73,7 +78,11 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/workspaces", s.listWorkspaces)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.adminOnly(s.activate))
+	mux.HandleFunc("POST /api/workspaces/{id}/clone", s.adminOnly(s.cloneWorkspace))
 	mux.HandleFunc("DELETE /api/workspaces/{id}", s.adminOnly(s.deleteWorkspace))
+	mux.HandleFunc("GET /api/forward-tests", s.listForwardTests)
+	mux.HandleFunc("POST /api/forward-tests/{id}/result", s.recordForwardTestResult)
+	mux.HandleFunc("POST /api/rsi/pause", s.rsiPause)
 	mux.HandleFunc("GET /api/rsi/cycles", s.rsiCycles)
 	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
 	mux.HandleFunc("POST /api/intents", s.intent)
@@ -362,7 +371,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
-	var allowLive, tgVerified, noWeekendHolding, noOvernightHolding bool
+	var allowLive, waVerified, noWeekendHolding, noOvernightHolding bool
 	var profile, ddMode, executionMode, currency string
 	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
 	var initialEquity *float64
@@ -372,14 +381,14 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
 		       g.profit_target_pct, g.no_weekend_holding, g.no_overnight_holding,
 		       a.currency, a.initial_equity,
-		       COALESCE((SELECT verified FROM telegram_config WHERE id = 1), false)
+		       COALESCE((SELECT verified FROM whatsapp_config WHERE id = 1), false)
 		FROM account_guardrails g
 		JOIN accounts a ON a.id = g.account_id
 		WHERE g.account_id = 1`).
 		Scan(&allowLive, &profile, &ddMode, &executionMode, &dailyDD, &weeklyDD,
 			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
 			&profitTarget, &noWeekendHolding, &noOvernightHolding,
-			&currency, &initialEquity, &tgVerified); err != nil {
+			&currency, &initialEquity, &waVerified); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
@@ -403,7 +412,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allow_live": allowLive, "profile": profile, "dd_mode": ddMode,
-		"execution_mode": executionMode, "telegram_verified": tgVerified,
+		"execution_mode": executionMode, "whatsapp_verified": waVerified,
 		"no_weekend_holding":      noWeekendHolding,
 		"no_overnight_holding":    noOvernightHolding,
 		"weekend_block_entry":     noWeekendHolding && ws.BlockEntry,
@@ -440,8 +449,10 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	var instrument, symbol, timeframe, start, end, family string
 	var targetWR, targetRR, dailyDD float64
 	var params []byte
-	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
-		Scan(&id, &instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &dailyDD, &family, &params)
+	var pausedAt *time.Time
+	var pauseReason string
+	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params, w.paused_at, w.pause_reason FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
+		Scan(&id, &instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &dailyDD, &family, &params, &pausedAt, &pauseReason)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, errors.New("api: no live workspace"))
 		return
@@ -451,6 +462,7 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 		"session_start_utc": start, "session_end_utc": end,
 		"target_wr": targetWR, "target_rr": targetRR, "daily_dd_pct": dailyDD,
 		"strategy_family": family, "params": json.RawMessage(params),
+		"paused": pausedAt != nil, "pause_reason": pauseReason,
 	})
 }
 
@@ -916,36 +928,7 @@ func (s *Server) createProposal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) promoteProposal(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	var configJSON []byte
-	var status string
-	if err := s.pool.QueryRow(r.Context(), "SELECT config, status FROM proposals WHERE id = $1", id).Scan(&configJSON, &status); err != nil {
-		writeErr(w, http.StatusNotFound, errors.New("api: proposal not found"))
-		return
-	}
-	if status != "quarantined" {
-		writeErr(w, http.StatusConflict, errors.New("api: proposal already decided"))
-		return
-	}
-	var cfg gateway.WorkspaceConfig
-	if err := json.Unmarshal(configJSON, &cfg); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	workspaceID, err := s.gw.CreateWorkspace(r.Context(), "proposal-"+strconv.FormatInt(id, 10), cfg, "dashboard")
-	if err != nil {
-		writeErr(w, statusFor(err), err)
-		return
-	}
-	if _, err := s.pool.Exec(r.Context(), "UPDATE proposals SET status = 'promoted', decided_at = now(), created_workspace_id = $1 WHERE id = $2", workspaceID, id); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "promoted", "workspace_id": workspaceID})
+	writeErr(w, http.StatusGone, errors.New("api: legacy proposal promotion removed; candidates must pass the forward-test pipeline"))
 }
 
 func (s *Server) rejectProposal(w http.ResponseWriter, r *http.Request) {
@@ -1089,26 +1072,11 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Clean cascade delete of all history tied to this non-live workspace
-	// (postmortems, RSI cycles, proposals, Co-Pilot signals, trades, fills,
-	// intents, config, and workspace row) inside one atomic transaction.
-	cleanupStmts := []string{
-		"DELETE FROM postmortems WHERE workspace_id = $1 OR ticket IN (SELECT ticket FROM trades WHERE workspace_id = $1)",
-		"DELETE FROM rsi_cycles WHERE live_workspace_id = $1",
-		"UPDATE rsi_cycles SET created_workspace_id = NULL WHERE created_workspace_id = $1",
-		"DELETE FROM proposals WHERE workspace_id = $1",
-		"UPDATE proposals SET created_workspace_id = NULL WHERE created_workspace_id = $1",
-		"DELETE FROM copilot_signals WHERE workspace_id = $1",
-		"DELETE FROM trades WHERE workspace_id = $1",
-		"DELETE FROM fills WHERE intent_id IN (SELECT id FROM intents WHERE workspace_id = $1)",
-		"DELETE FROM intents WHERE workspace_id = $1",
-		"DELETE FROM workspace_configs WHERE workspace_id = $1",
-		"DELETE FROM workspaces WHERE id = $1",
-	}
-	for _, stmt := range cleanupStmts {
-		if _, err := tx.Exec(r.Context(), stmt, id); err != nil {
-			writeErr(w, http.StatusServiceUnavailable, err)
-			return
-		}
+	// (postmortems, RSI cycles, proposals, Co-Pilot signals, forward tests,
+	// trades, fills, intents, config, and workspace row).
+	if err := gateway.PurgeWorkspaceTx(r.Context(), tx, id); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
@@ -1185,66 +1153,7 @@ func (s *Server) recordRsiCycle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) closeAllPositions(w http.ResponseWriter, r *http.Request) {
-	if s.market == nil {
-		writeErr(w, http.StatusServiceUnavailable, errors.New("api: no broker connected"))
-		return
-	}
-	seen := make(map[string]bool)
-	var tickets []string
-	rows, err := s.pool.Query(r.Context(), "SELECT ticket FROM positions")
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	for rows.Next() {
-		var ticket string
-		if err := rows.Scan(&ticket); err != nil {
-			rows.Close()
-			writeErr(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		if !seen[ticket] {
-			seen[ticket] = true
-			tickets = append(tickets, ticket)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	rows.Close()
-
-	// Also include any untracked broker-only positions so emergency flatten is complete.
-	if brokerPos, berr := s.market.Positions(r.Context()); berr == nil {
-		for _, p := range brokerPos {
-			t := strconv.FormatInt(p.Ticket, 10)
-			if !seen[t] {
-				seen[t] = true
-				tickets = append(tickets, t)
-			}
-		}
-	}
-
-	closed := 0
-	errs := make([]string, 0)
-	for _, ticket := range tickets {
-		id, err := strconv.ParseInt(ticket, 10, 64)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: invalid ticket", ticket))
-			continue
-		}
-		price, err := s.market.Close(r.Context(), id)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", ticket, err))
-			continue
-		}
-		if _, err := s.gw.RecordClose(r.Context(), ticket, price, "manual"); err != nil && !errors.Is(err, gateway.ErrNotFound) {
-			errs = append(errs, fmt.Sprintf("%s: record close: %v", ticket, err))
-			continue
-		}
-		closed++
-	}
+	closed, errs := s.flattenAllPositions(r.Context(), "manual")
 	status := http.StatusOK
 	if len(errs) > 0 {
 		status = http.StatusBadGateway
