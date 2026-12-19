@@ -401,14 +401,20 @@ def main(
                 try:
                     pending = rsi.evaluate_rsi_trigger(core_client)
                     packet_workspace = pending.get("workspace") or {}
+                    pending_id = int(
+                        pending.get("workspace_id")
+                        or pending.get("live_workspace_id")
+                        or packet_workspace.get("id")
+                        or 0
+                    )
                     if pending.get("pending") and not packet_workspace.get("paused"):
                         result = core_client.pause_live_workspace(
-                            int(pending.get("live_workspace_id") or 0),
+                            pending_id,
                             list(pending.get("trigger_reasons") or []),
                         )
                         print(
-                            f"runner: rsi paused live workspace "
-                            f"{pending.get('live_workspace_id')} "
+                            f"runner: rsi paused workspace {pending_id} "
+                            f"({pending.get('slot_status', 'slot')}) "
                             f"(closed={result.get('closed')}, errors={result.get('errors')})",
                             flush=True,
                         )

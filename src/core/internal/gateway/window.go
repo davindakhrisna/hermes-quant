@@ -84,14 +84,24 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 	if status == "draft" || status == "paper" {
 		now := g.now().UTC()
 		if _, err := tx.Exec(ctx, `
-			UPDATE forward_tests
+			UPDATE replay_cursors
+			SET active_replay_test_id = NULL, updated_at = $3
+			WHERE symbol = $1 AND timeframe = $2
+			  AND active_replay_test_id IN (
+				SELECT id FROM replay_tests WHERE workspace_id = $4 AND status = 'running'
+			  )`, cfg.BrokerSymbol, cfg.Timeframe, now, id); err != nil {
+			return WorkspaceConfig{}, err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE replay_tests
 			SET status = 'cancelled', finished_at = $2, error = 'trade window updated'
 			WHERE workspace_id = $1 AND status IN ('running', 'passed')`, id, now); err != nil {
 			return WorkspaceConfig{}, err
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO forward_tests (workspace_id, created_at, start_bar_ts, deadline_at)
-			VALUES ($1, $2, $2, $3)`, id, now, now.Add(ForwardTestDuration)); err != nil {
+		if _, err := prepareReplayTestTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
+			return WorkspaceConfig{}, err
+		}
+		if err := startPaperTrackTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
 			return WorkspaceConfig{}, err
 		}
 	}

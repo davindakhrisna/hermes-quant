@@ -16,6 +16,12 @@ Run these read-only tools before forming ANY opinion:
 4. `quant_macro_bias(instrument)` & `quant_market_snapshot(symbol, timeframe)` — read live VSI regime, DV-ZScore, KDAS AVWAP, spread-to-ATR drag, and macro/derivatives context.
 5. `quant_rag_search` with `card_types=["falsification_lesson"]` and `tickers=[instrument]` — **never re-propose a disproven idea**.
 
+### Data-Snooping / Anti-Cheating Rules (Mandatory)
+- Use only `quant_rsi_pending` packet context + `quant_backtest_wfo` / `quant_market_snapshot` which are server-bounded to the research cutoff; **never seek holdout bars, raw future bars, or failed replay trades/results**.
+- Do not tune on, inspect, or reuse another workspace's replay window. Every candidate advances the per-symbol/timeframe monotonic cursor; a rejected replay window is burned and cannot be retried with tweaked params.
+- Always pass the exact target `workspace_id` from the pending packet to `quant_propose_draft`; never borrow another slot's symbol/timeframe/config.
+- If research data is truncated/missing, fail closed and report the coverage gap; do not invent an edge.
+
 ### Stop-Immediately Rules
 - If `quant_postmortems` shows losses are predominantly `normal_variance` and the R-gate is not degraded, **do not mutate the strategy** — report "hold steady" and stop.
 - If `spread_to_atr > 0.25` on M1/M5, diagnose **cost drag** first (tight scalping on wide spread is structurally negative; propose moving to wider stops or a higher timeframe).
@@ -42,6 +48,7 @@ For every candidate:
 
 1. Execute the full `risk-auditor` checklist cleanly against the surviving candidate and the relevant instrument playbook (`usd-instrument-playbooks`).
 2. Only if `risk-auditor` yields an explicit **`PASS`**, call `quant_propose_draft` with:
+   - `workspace_id` (from the pending packet; required when multiple paper/live slots exist)
    - `family`, `params`, `name`
    - `hypothesis` (1 sentence, falsifiable)
    - `invalidation` (observable numeric failure trigger)

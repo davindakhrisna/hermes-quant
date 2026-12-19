@@ -319,6 +319,11 @@
 						execution_mode: nextMode,
 						no_weekend_holding: Boolean(settings.data.no_weekend_holding),
 						no_overnight_holding: Boolean(settings.data.no_overnight_holding),
+						gate_target_trades: settings.data.gate_target_trades,
+						gate_min_expectancy_r: settings.data.gate_min_expectancy_r,
+						gate_min_profit_factor: settings.data.gate_min_profit_factor,
+						gate_max_drawdown_r: settings.data.gate_max_drawdown_r,
+						gate_min_last50_r: settings.data.gate_min_last50_r,
 					}),
 				})
 					.then(function () {
@@ -368,6 +373,11 @@
 				profit_target_pct: "0",
 				no_weekend_holding: false,
 				no_overnight_holding: false,
+				gate_target_trades: "200",
+				gate_min_expectancy_r: "0.15",
+				gate_min_profit_factor: "1.3",
+				gate_max_drawdown_r: "12",
+				gate_min_last50_r: "0",
 				reset_initial_equity: false,
 			});
 			var guardDraft = guardDraftState[0];
@@ -409,6 +419,11 @@
 						profit_target_pct: Number(guardDraft.profit_target_pct),
 						no_weekend_holding: Boolean(guardDraft.no_weekend_holding),
 						no_overnight_holding: Boolean(guardDraft.no_overnight_holding),
+						gate_target_trades: Number(guardDraft.gate_target_trades),
+						gate_min_expectancy_r: Number(guardDraft.gate_min_expectancy_r),
+						gate_min_profit_factor: Number(guardDraft.gate_min_profit_factor),
+						gate_max_drawdown_r: Number(guardDraft.gate_max_drawdown_r),
+						gate_min_last50_r: Number(guardDraft.gate_min_last50_r),
 						reset_initial_equity: Boolean(guardDraft.reset_initial_equity),
 					}),
 				})
@@ -1929,6 +1944,29 @@
 													profit_target_pct: String(s.profit_target_pct || 0),
 													no_weekend_holding: Boolean(s.no_weekend_holding),
 													no_overnight_holding: Boolean(s.no_overnight_holding),
+													gate_target_trades: String(
+														s.gate_target_trades || 200,
+													),
+													gate_min_expectancy_r: String(
+														s.gate_min_expectancy_r != null
+															? s.gate_min_expectancy_r
+															: 0.15,
+													),
+													gate_min_profit_factor: String(
+														s.gate_min_profit_factor != null
+															? s.gate_min_profit_factor
+															: 1.3,
+													),
+													gate_max_drawdown_r: String(
+														s.gate_max_drawdown_r != null
+															? s.gate_max_drawdown_r
+															: 12,
+													),
+													gate_min_last50_r: String(
+														s.gate_min_last50_r != null
+															? s.gate_min_last50_r
+															: 0,
+													),
 													reset_initial_equity: false,
 												});
 											}
@@ -2099,6 +2137,90 @@
 													);
 												},
 											}),
+										]),
+										h("div", { key: "gate", className: "q-form-grid" }, [
+											h("label", { key: "gt", className: "q-field" }, [
+												"Replay gate target trades",
+												h("input", {
+													className: "q-input",
+													type: "number",
+													min: "1",
+													max: "5000",
+													step: "1",
+													value: guardDraft.gate_target_trades,
+													onChange: function (e) {
+														setGuardDraft(
+															Object.assign({}, guardDraft, {
+																gate_target_trades: e.target.value,
+															}),
+														);
+													},
+												}),
+											]),
+											h("label", { key: "ge", className: "q-field" }, [
+												"Gate min expectancy (R)",
+												h("input", {
+													className: "q-input",
+													type: "number",
+													step: "0.01",
+													value: guardDraft.gate_min_expectancy_r,
+													onChange: function (e) {
+														setGuardDraft(
+															Object.assign({}, guardDraft, {
+																gate_min_expectancy_r: e.target.value,
+															}),
+														);
+													},
+												}),
+											]),
+											h("label", { key: "gpf", className: "q-field" }, [
+												"Gate min profit factor",
+												h("input", {
+													className: "q-input",
+													type: "number",
+													step: "0.01",
+													value: guardDraft.gate_min_profit_factor,
+													onChange: function (e) {
+														setGuardDraft(
+															Object.assign({}, guardDraft, {
+																gate_min_profit_factor: e.target.value,
+															}),
+														);
+													},
+												}),
+											]),
+											h("label", { key: "gdd", className: "q-field" }, [
+												"Gate max drawdown (R)",
+												h("input", {
+													className: "q-input",
+													type: "number",
+													step: "0.5",
+													value: guardDraft.gate_max_drawdown_r,
+													onChange: function (e) {
+														setGuardDraft(
+															Object.assign({}, guardDraft, {
+																gate_max_drawdown_r: e.target.value,
+															}),
+														);
+													},
+												}),
+											]),
+											h("label", { key: "gl50", className: "q-field" }, [
+												"Gate min last-50 expectancy (R)",
+												h("input", {
+													className: "q-input",
+													type: "number",
+													step: "0.01",
+													value: guardDraft.gate_min_last50_r,
+													onChange: function (e) {
+														setGuardDraft(
+															Object.assign({}, guardDraft, {
+																gate_min_last50_r: e.target.value,
+															}),
+														);
+													},
+												}),
+											]),
 										]),
 										h("label", { key: "nwh", className: "q-field" }, [
 											"Weekend holding",
@@ -2948,18 +3070,13 @@
 																					type: "button",
 																					className: "q-btn",
 																					disabled:
-																						data.open_positions > 0 ||
-																						posList.length > 0 ||
-																						(w.status !== "draft" &&
-																							w.status !== "paper"),
+																						w.status !== "draft" &&
+																						w.status !== "paper",
 																					title:
 																						w.status !== "draft" &&
 																						w.status !== "paper"
 																							? "Archived workspaces cannot be re-activated; clone as a new draft"
-																							: data.open_positions > 0 ||
-																									posList.length > 0
-																								? "Close open positions first"
-																								: "Switch live workspace",
+																							: "Flatten current live positions (if any) and switch live",
 																					onClick: function () {
 																						activateWorkspace(w.id);
 																					},

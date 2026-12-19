@@ -21,7 +21,11 @@ def build_market_snapshot(
     limit: int = 200,
 ) -> dict:
     """Return live tick, symbol facts, recent 5 bars, EMAs, ATR, VSI/DV-ZScore, and KDAS."""
-    rows = client.bars(symbol, timeframe, min(max(limit, 50), 500))
+    research_getter = getattr(client, "research_bars", None)
+    if callable(research_getter):
+        rows = research_getter(symbol, timeframe, min(max(limit, 50), 500))
+    else:
+        rows = client.bars(symbol, timeframe, min(max(limit, 50), 500))
     bars = [
         Bar(
             ts=int(r["ts"]),

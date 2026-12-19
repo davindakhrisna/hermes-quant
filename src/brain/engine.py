@@ -9,8 +9,10 @@ Rules that keep it honest:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from indicators.common import atr_last
 
@@ -56,6 +58,8 @@ class Trade:
 class Result:
     trades: list[Trade] = field(default_factory=list)
     equity: list[float] = field(default_factory=list)
+    failure_reason: str = ""
+    target_reached: bool = False
 
     @property
     def wins(self) -> int:
@@ -234,6 +238,12 @@ def _macro_allows_entry(
     return not (want == -1 and bias >= threshold)
 
 
+def _week_key(ts: int) -> tuple[int, int]:
+    d = datetime.fromtimestamp(int(ts), tz=UTC).date()
+    iso = d.isocalendar()
+    return (iso.year, iso.week)
+
+
 def run(
     bars: Sequence[Bar],
     strategy,
@@ -246,6 +256,12 @@ def run(
     macro_bias_mode: str = "off",
     macro_bias_threshold: float = 0.25,
     trade_start_ts: int | None = None,
+    window_end_ts: int | None = None,
+    max_trades: int = 0,
+    guardrails: dict | None = None,
+    news_windows: Sequence[tuple[int, int]] = (),
+    block_entry_fn: Callable[[int], bool] | None = None,
+    force_exit_fn: Callable[[int], bool] | None = None,
 ) -> Result:
     if len(bars) < 3:
         raise ValueError("engine: need at least 3 bars")
@@ -261,11 +277,85 @@ def run(
     trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
     max_hold_bars = int(getattr(strategy, "max_hold_bars", 0) or 0)
     atr_period = int(getattr(strategy, "atr_period", 14) or 14)
+    guard = guardrails or {}
+    daily_dd = float(guard.get("daily_dd_pct") or 0.0)
+    weekly_dd = float(guard.get("weekly_dd_pct") or 0.0)
+    kill_dd = float(guard.get("kill_dd_pct") or 0.0)
+    dd_mode = str(guard.get("dd_mode") or "trailing")
+    profit_target = float(guard.get("profit_target_pct") or 0.0)
+    max_consec = int(guard.get("max_consec_losses") or 0)
+    peak_eq = equity
+    day_start_eq = equity
+    week_start_eq = equity
+    cur_day = datetime.fromtimestamp(int(bars[0].ts), tz=UTC).date()
+    cur_week = _week_key(bars[0].ts)
+    consec_losses = 0
+    halted = False
+    day_halted = False
+    week_halted = False
+    news_starts = [int(w[0]) for w in news_windows]
+    news_ends = [int(w[1]) for w in news_windows]
+
+    def in_news_blackout(ts: int) -> bool:
+        if not news_starts:
+            return False
+        idx = bisect_right(news_starts, ts) - 1
+        return idx >= 0 and ts <= news_ends[idx]
+
+    def roll_calendar(ts: int, eq_before: float) -> None:
+        nonlocal cur_day, cur_week, day_start_eq, week_start_eq, day_halted, week_halted
+        d = datetime.fromtimestamp(int(ts), tz=UTC).date()
+        w = _week_key(ts)
+        if d != cur_day:
+            cur_day = d
+            day_start_eq = eq_before
+            day_halted = False
+        if w != cur_week:
+            cur_week = w
+            week_start_eq = eq_before
+            week_halted = False
+
+    def after_close(r: float, new_equity: float, ts: int, eq_before: float) -> None:
+        nonlocal peak_eq, consec_losses, halted, day_halted, week_halted
+        roll_calendar(ts, eq_before)
+        peak_eq = max(peak_eq, new_equity)
+        consec_losses = consec_losses + 1 if r <= 0 else 0
+        if kill_dd > 0:
+            if dd_mode == "static":
+                dd_pct = (initial_equity - new_equity) / initial_equity * 100.0
+            else:
+                dd_pct = (
+                    (peak_eq - new_equity) / peak_eq * 100.0 if peak_eq > 0 else 0.0
+                )
+            if dd_pct >= kill_dd:
+                result.failure_reason = (
+                    f"account_kill_dd_breach({dd_pct:.2f}%>={kill_dd:.2f}%)"
+                )
+                return
+        if daily_dd > 0 and day_start_eq > 0:
+            day_pct = (day_start_eq - new_equity) / day_start_eq * 100.0
+            if day_pct >= daily_dd:
+                day_halted = True
+        if weekly_dd > 0 and week_start_eq > 0:
+            week_pct = (week_start_eq - new_equity) / week_start_eq * 100.0
+            if week_pct >= weekly_dd:
+                week_halted = True
+        if max_consec > 0 and consec_losses >= max_consec:
+            day_halted = True
+        if profit_target > 0 and initial_equity > 0:
+            profit_pct = (new_equity - initial_equity) / initial_equity * 100.0
+            if profit_pct >= profit_target:
+                result.target_reached = True
+                halted = True
 
     position: dict | None = None
     for i in range(len(bars) - 1):
         curr = bars[i]
         nxt = bars[i + 1]
+        if window_end_ts is not None and nxt.ts > window_end_ts:
+            break
+        if max_trades > 0 and len(result.trades) >= max_trades:
+            break
         want = signals[i]
         if trade_start_ts is not None and curr.ts <= trade_start_ts:
             want = 0
@@ -292,9 +382,10 @@ def run(
             hit_max_hold = max_hold_bars > 0 and held_bars >= max_hold_bars
             hit_reverse = exit_on_reverse and want == -filled["side"]
 
+            hit_force = force_exit_fn is not None and force_exit_fn(nxt.ts)
             # Deterministic bar-open exits execute at nxt.open BEFORE intrabar extremes.
             exit_price = None
-            if hit_max_hold or hit_reverse:
+            if hit_max_hold or hit_reverse or hit_force:
                 exit_price = nxt.open
             else:
                 hit_stop = (
@@ -313,10 +404,14 @@ def run(
                     exit_price = filled["target"]
 
             if exit_price is not None:
+                eq_before = equity
                 equity = _close_position(
                     filled, exit_price, nxt.ts, costs, equity, risk_pct, result
                 )
+                after_close(result.trades[-1].r_multiple, equity, nxt.ts, eq_before)
                 position = None
+                if result.failure_reason:
+                    break
                 continue
 
         macro_snap = (
@@ -326,8 +421,15 @@ def run(
         )
         if (
             position is None
+            and not halted
+            and not day_halted
+            and not week_halted
+            and not result.target_reached
+            and not result.failure_reason
             and want in (1, -1)
             and _in_utc_session(nxt.ts, session_start_utc, session_end_utc)
+            and not in_news_blackout(nxt.ts)
+            and not (block_entry_fn is not None and block_entry_fn(nxt.ts))
             and _macro_allows_entry(
                 want, macro_snap, macro_bias_mode, macro_bias_threshold
             )
@@ -356,20 +458,15 @@ def run(
                     if want == 1
                     else (nxt.low <= filled["target"])
                 )
-                if hit_stop:
+                if hit_stop or hit_target:
+                    exit_price = filled["stop"] if hit_stop else filled["target"]
+                    eq_before = equity
                     equity = _close_position(
-                        filled, filled["stop"], nxt.ts, costs, equity, risk_pct, result
+                        filled, exit_price, nxt.ts, costs, equity, risk_pct, result
                     )
-                elif hit_target:
-                    equity = _close_position(
-                        filled,
-                        filled["target"],
-                        nxt.ts,
-                        costs,
-                        equity,
-                        risk_pct,
-                        result,
-                    )
+                    after_close(result.trades[-1].r_multiple, equity, nxt.ts, eq_before)
+                    if result.failure_reason:
+                        break
                 else:
                     position = filled
     return result

@@ -86,17 +86,26 @@ func (s *Server) rsiPause(w http.ResponseWriter, r *http.Request) {
 	if reason == "" {
 		reason = "rsi trigger"
 	}
-	changed, err := s.gw.PauseLiveWorkspace(r.Context(), body.WorkspaceID, reason)
+	var status string
+	if err := s.pool.QueryRow(r.Context(), `SELECT status FROM workspaces WHERE id = $1`, body.WorkspaceID).Scan(&status); err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
+	changed, err := s.gw.PauseWorkspace(r.Context(), body.WorkspaceID, reason)
 	if err != nil {
 		writeErr(w, statusFor(err), err)
 		return
 	}
-	closed, errs := s.flattenAllPositions(r.Context(), "rsi_pause_flatten")
-	status := http.StatusOK
-	if len(errs) > 0 {
-		status = http.StatusBadGateway
+	closed := 0
+	errs := []string{}
+	if status == "live" {
+		closed, errs = s.flattenAllPositions(r.Context(), "rsi_pause_flatten")
 	}
-	writeJSON(w, status, map[string]any{
+	code := http.StatusOK
+	if len(errs) > 0 {
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, map[string]any{
 		"paused": true, "newly_paused": changed, "closed": closed, "errors": errs,
 	})
 }
@@ -119,25 +128,69 @@ func (s *Server) cloneWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "status": "draft", "clone_of": id})
 }
 
-func (s *Server) listForwardTests(w http.ResponseWriter, r *http.Request) {
+func (s *Server) switchLive(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkspaceID int64 `json:"workspace_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.WorkspaceID <= 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: workspace_id is required"))
+		return
+	}
+	var status string
+	if err := s.pool.QueryRow(r.Context(), `SELECT status FROM workspaces WHERE id = $1`, body.WorkspaceID).Scan(&status); err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
+	if status == "archived" || status == "killed" {
+		writeErr(w, http.StatusConflict, errors.New("api: archived or killed workspace cannot become live"))
+		return
+	}
+	// Switching live flattens the current live workspace first. Any close error
+	// aborts the switch and leaves the old live workspace untouched.
+	closed, errs := s.flattenAllPositions(r.Context(), "live_switch_flatten")
+	if len(errs) > 0 {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"switched": false, "closed": closed, "errors": errs,
+		})
+		return
+	}
+	var open int
+	if err := s.pool.QueryRow(r.Context(), `SELECT count(*) FROM positions`).Scan(&open); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if open > 0 {
+		writeErr(w, http.StatusConflict, errors.New("api: account still has open positions after flatten"))
+		return
+	}
+	if err := s.gw.Activate(r.Context(), body.WorkspaceID); err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"switched": true, "workspace_id": body.WorkspaceID, "closed": closed,
+	})
+}
+
+func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 	statusFilter := r.URL.Query().Get("status")
 	if statusFilter == "" {
 		statusFilter = "running"
 	}
-	where := "ft.status = 'running' AND w.status IN ('draft', 'paper')"
-	orderLimit := "ORDER BY ft.id ASC"
+	where := "rt.status = 'running' AND w.status IN ('draft', 'paper')"
+	orderLimit := "ORDER BY rt.id ASC"
 	if statusFilter != "running" {
 		where = "1=1"
-		orderLimit = "ORDER BY ft.id DESC LIMIT 100"
+		orderLimit = "ORDER BY rt.id DESC LIMIT 100"
 	}
 	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`
-		SELECT ft.id, ft.workspace_id, ft.status, ft.created_at, ft.start_bar_ts,
-		       ft.deadline_at, ft.last_bar_ts, ft.metrics, ft.reasons, ft.error,
-		       w.name, w.clone_of, c.instrument, c.broker_symbol, c.timeframe,
-		       c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr,
-		       c.daily_dd_pct, c.strategy_family, c.params
-		FROM forward_tests ft
-		JOIN workspaces w ON w.id = ft.workspace_id
+		SELECT rt.id, rt.workspace_id, rt.status, rt.created_at, rt.start_bar_ts,
+		       rt.window_end_ts, rt.last_bar_ts, rt.metrics, rt.reasons, rt.error,
+		       rt.profile_snapshot, w.name, w.clone_of, w.status, c.instrument,
+		       c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc,
+		       c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params
+		FROM replay_tests rt
+		JOIN workspaces w ON w.id = rt.workspace_id
 		JOIN workspace_configs c ON c.workspace_id = w.id
 		WHERE %s %s`, where, orderLimit))
 	if err != nil {
@@ -148,33 +201,36 @@ func (s *Server) listForwardTests(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, workspaceID int64
-		var status, errorText, name, instrument, symbol, timeframe, start, end, family string
-		var createdAt, startBarTs, deadlineAt time.Time
+		var status, errorText, wsStatus, name, instrument, symbol, timeframe, start, end, family string
+		var createdAt, startBarTs, windowEndTs time.Time
 		var lastBarTs *time.Time
-		var metricsJSON, reasonsJSON, paramsJSON []byte
+		var metricsJSON, reasonsJSON, paramsJSON, profileJSON []byte
 		var cloneOf *int64
 		var targetWR, targetRR, dailyDD float64
 		if err := rows.Scan(
-			&id, &workspaceID, &status, &createdAt, &startBarTs, &deadlineAt,
-			&lastBarTs, &metricsJSON, &reasonsJSON, &errorText, &name, &cloneOf,
-			&instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR,
-			&dailyDD, &family, &paramsJSON,
+			&id, &workspaceID, &status, &createdAt, &startBarTs, &windowEndTs,
+			&lastBarTs, &metricsJSON, &reasonsJSON, &errorText, &profileJSON,
+			&name, &cloneOf, &wsStatus, &instrument, &symbol, &timeframe,
+			&start, &end, &targetWR, &targetRR, &dailyDD, &family, &paramsJSON,
 		); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		item := map[string]any{
 			"id": id, "workspace_id": workspaceID, "status": status,
-			"created_at": createdAt.UTC().Format(time.RFC3339),
-			"start_bar_ts": startBarTs.UTC().Format(time.RFC3339),
-			"deadline_at": deadlineAt.UTC().Format(time.RFC3339),
-			"metrics": json.RawMessage(metricsJSON), "reasons": json.RawMessage(reasonsJSON),
-			"error": errorText,
+			"created_at":    createdAt.UTC().Format(time.RFC3339),
+			"start_bar_ts":  startBarTs.UTC().Format(time.RFC3339),
+			"window_end_ts": windowEndTs.UTC().Format(time.RFC3339),
+			"metrics":       json.RawMessage(metricsJSON),
+			"reasons":       json.RawMessage(reasonsJSON),
+			"error":         errorText,
+			"profile":       json.RawMessage(profileJSON),
 			"workspace": map[string]any{
 				"id": workspaceID, "name": name, "clone_of": cloneOf,
-				"instrument": instrument, "symbol": symbol, "timeframe": timeframe,
-				"session_start_utc": start, "session_end_utc": end,
-				"target_wr": targetWR, "target_rr": targetRR, "daily_dd_pct": dailyDD,
+				"status": wsStatus, "instrument": instrument, "symbol": symbol,
+				"timeframe": timeframe, "session_start_utc": start,
+				"session_end_utc": end, "target_wr": targetWR,
+				"target_rr": targetRR, "daily_dd_pct": dailyDD,
 				"strategy_family": family, "params": json.RawMessage(paramsJSON),
 			},
 		}
@@ -187,38 +243,58 @@ func (s *Server) listForwardTests(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"forward_tests": out})
+	writeJSON(w, http.StatusOK, map[string]any{"replay_tests": out})
 }
 
-type forwardTradeInput struct {
+type tradeInput struct {
 	Symbol     string  `json:"symbol"`
 	Side       string  `json:"side"`
-	Volume     float64 `json:"volume"`
 	OpenPrice  float64 `json:"open_price"`
 	ClosePrice float64 `json:"close_price"`
-	PnL        float64 `json:"pnl"`
 	RMultiple  float64 `json:"r_multiple"`
 	ExitReason string  `json:"exit_reason"`
 	OpenedAt   int64   `json:"opened_at"`
 	ClosedAt   int64   `json:"closed_at"`
 }
 
-func (s *Server) recordForwardTestResult(w http.ResponseWriter, r *http.Request) {
+func thresholdsFromRawProfile(raw []byte) gate.Thresholds {
+	t := gate.DefaultThresholds()
+	var p gateway.ReplayProfile
+	if len(raw) == 0 || json.Unmarshal(raw, &p) != nil {
+		return t
+	}
+	if p.GateTargetTrades > 0 {
+		t.TargetTrades = p.GateTargetTrades
+	}
+	t.MinExpectancy = p.GateMinExpectancyR
+	if p.GateMinPF > 0 {
+		t.MinProfitFactor = p.GateMinPF
+	}
+	if p.GateMaxDDR > 0 {
+		t.MaxDrawdownR = p.GateMaxDDR
+	}
+	t.MinLast50 = p.GateMinLast50R
+	return t
+}
+
+func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) {
 	testID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || testID <= 0 {
-		writeErr(w, http.StatusBadRequest, errors.New("api: invalid forward test id"))
+		writeErr(w, http.StatusBadRequest, errors.New("api: invalid replay test id"))
 		return
 	}
 	var body struct {
-		Trades    []forwardTradeInput `json:"trades"`
-		LastBarTs int64               `json:"last_bar_ts"`
+		Trades    []tradeInput `json:"trades"`
+		LastBarTs int64        `json:"last_bar_ts"`
+		Complete  bool         `json:"complete"`
+		Error     string       `json:"error"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	if len(body.Trades) > 5000 {
-		writeErr(w, http.StatusBadRequest, errors.New("api: too many forward trades"))
+		writeErr(w, http.StatusBadRequest, errors.New("api: too many replay trades"))
 		return
 	}
 	tx, err := s.pool.Begin(r.Context())
@@ -230,81 +306,98 @@ func (s *Server) recordForwardTestResult(w http.ResponseWriter, r *http.Request)
 
 	var status string
 	var workspaceID int64
-	if err := tx.QueryRow(r.Context(), `
-		SELECT status, workspace_id FROM forward_tests WHERE id = $1 FOR UPDATE`, testID).
-		Scan(&status, &workspaceID); err != nil {
+	var profileSnapshot []byte
+	var symbol, timeframe string
+	err = tx.QueryRow(r.Context(), `
+		SELECT rt.status, rt.workspace_id, rt.profile_snapshot, c.broker_symbol, c.timeframe
+		FROM replay_tests rt
+		JOIN workspace_configs c ON c.workspace_id = rt.workspace_id
+		WHERE rt.id = $1 FOR UPDATE OF rt`, testID).Scan(
+		&status, &workspaceID, &profileSnapshot, &symbol, &timeframe)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, errors.New("api: forward test not found"))
+			writeErr(w, http.StatusNotFound, errors.New("api: replay test not found"))
 			return
 		}
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	if status != "running" {
-		writeErr(w, http.StatusConflict, errors.New("api: forward test is not running"))
-		return
-	}
-	var wsStatus string
-	if err := tx.QueryRow(r.Context(), `SELECT status FROM workspaces WHERE id = $1`, workspaceID).Scan(&wsStatus); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if wsStatus != "draft" && wsStatus != "paper" {
-		writeErr(w, http.StatusConflict, errors.New("api: forward test workspace is not a draft"))
-		return
-	}
-	if _, err := tx.Exec(r.Context(), `DELETE FROM forward_trades WHERE forward_test_id = $1`, testID); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
+		writeErr(w, http.StatusConflict, errors.New("api: replay test is not running"))
 		return
 	}
 	rs := make([]float64, 0, len(body.Trades))
-	now := time.Now().UTC()
-	for i, t := range body.Trades {
-		if t.Side != "buy" && t.Side != "sell" {
-			writeErr(w, http.StatusBadRequest, errors.New("api: forward trade side must be buy or sell"))
-			return
-		}
-		if t.Symbol == "" || t.Volume <= 0 || t.OpenedAt <= 0 || t.ClosedAt <= 0 {
-			writeErr(w, http.StatusBadRequest, errors.New("api: forward trade fields are required"))
-			return
-		}
-		opened := time.Unix(t.OpenedAt, 0).UTC()
-		closed := time.Unix(t.ClosedAt, 0).UTC()
-		if closed.Before(opened) {
-			closed = opened
-		}
-		if _, err := tx.Exec(r.Context(), `
-			INSERT INTO forward_trades
-				(forward_test_id, seq, symbol, side, volume, open_price, close_price,
-				 pnl, r_multiple, exit_reason, opened_at, closed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-			testID, i+1, t.Symbol, t.Side, t.Volume, t.OpenPrice, t.ClosePrice,
-			t.PnL, t.RMultiple, t.ExitReason, opened, closed); err != nil {
-			writeErr(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		rs = append(rs, t.RMultiple)
+	for _, tr := range body.Trades {
+		rs = append(rs, tr.RMultiple)
 	}
-	metrics := gate.Compute(rs)
-	verdict := gate.Evaluate(rs)
-	metricsJSON, _ := json.Marshal(metrics)
-	reasonsJSON, _ := json.Marshal(verdict.Reasons)
-	var lastBar *time.Time
-	if body.LastBarTs > 0 {
-		ts := time.Unix(body.LastBarTs, 0).UTC()
-		lastBar = &ts
-	}
-	if _, err := tx.Exec(r.Context(), `
-		UPDATE forward_tests
-		SET metrics = $2, reasons = $3, last_bar_ts = COALESCE($4, last_bar_ts)
-		WHERE id = $1`, testID, metricsJSON, reasonsJSON, lastBar); err != nil {
+	if _, err := tx.Exec(r.Context(), `DELETE FROM replay_trades WHERE replay_test_id = $1`, testID); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if verdict.Pass {
+	for seq, tr := range body.Trades {
 		if _, err := tx.Exec(r.Context(), `
-			UPDATE forward_tests SET status = 'passed', finished_at = $2, error = ''
-			WHERE id = $1`, testID, now); err != nil {
+			INSERT INTO replay_trades
+				(replay_test_id, seq, symbol, side, volume, open_price, close_price,
+				 pnl, r_multiple, exit_reason, opened_at, closed_at)
+			VALUES ($1, $2, $3, $4, 1, $5, $6, 0, $7, $8, to_timestamp($9), to_timestamp($10))`,
+			testID, seq, tr.Symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
+			tr.RMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	metrics := gate.Compute(rs)
+	thresholds := thresholdsFromRawProfile(profileSnapshot)
+	metricsJSON, _ := json.Marshal(metrics)
+	reasons := []string{}
+	finalStatus := "running"
+	if body.Complete {
+		if body.Error != "" {
+			finalStatus = "failed"
+			reasons = []string{body.Error}
+		} else if len(rs) < thresholds.TargetTrades {
+			finalStatus = "failed"
+			reasons = []string{fmt.Sprintf("insufficient_sample: got %d < target %d in 180d", len(rs), thresholds.TargetTrades)}
+		} else {
+			verdict := gate.EvaluateWithThresholds(rs, thresholds)
+			reasons = verdict.Reasons
+			if verdict.Pass {
+				finalStatus = "passed"
+			} else {
+				finalStatus = "failed"
+			}
+		}
+	}
+	reasonsJSON, _ := json.Marshal(reasons)
+	now := time.Now().UTC()
+	var lastBar *time.Time
+	if body.LastBarTs > 0 {
+		t := time.Unix(body.LastBarTs, 0).UTC()
+		lastBar = &t
+	}
+	if finalStatus == "running" {
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE replay_tests
+			SET metrics = $2, reasons = $3, last_bar_ts = COALESCE($4, last_bar_ts)
+			WHERE id = $1`, testID, metricsJSON, reasonsJSON, lastBar); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	} else {
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE replay_tests
+			SET status = $2, metrics = $3, reasons = $4, last_bar_ts = COALESCE($5, last_bar_ts),
+			    finished_at = $6, error = $7
+			WHERE id = $1`, testID, finalStatus, metricsJSON, reasonsJSON, lastBar, now, body.Error); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE replay_cursors
+			SET replay_cursor_ts = GREATEST(replay_cursor_ts, COALESCE($3, replay_cursor_ts)),
+			    active_replay_test_id = NULL, updated_at = $4
+			WHERE symbol = $1 AND timeframe = $2 AND active_replay_test_id = $5`,
+			symbol, timeframe, lastBar, now, testID); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
@@ -314,13 +407,179 @@ func (s *Server) recordForwardTestResult(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	promoted := false
-	if verdict.Pass {
+	if finalStatus == "passed" {
 		promoted, _ = s.gw.TryAutoPromote(r.Context())
+	} else if finalStatus == "failed" {
+		var wsStatus string
+		if err := s.pool.QueryRow(r.Context(), `SELECT status FROM workspaces WHERE id = $1`, workspaceID).Scan(&wsStatus); err == nil && wsStatus == "draft" {
+			_ = s.gw.ArchiveWorkspace(r.Context(), workspaceID, now)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"test_id": testID, "status": map[bool]string{true: "passed", false: "running"}[verdict.Pass],
-		"metrics": metrics, "reasons": verdict.Reasons,
-		"pass": verdict.Pass, "progress": verdict.Progress, "target": verdict.Target,
-		"promoted": promoted,
+		"test_id": testID, "status": finalStatus, "metrics": metrics,
+		"reasons": reasons, "pass": finalStatus == "passed",
+		"progress": metrics.N, "target": thresholds.TargetTrades, "promoted": promoted,
+	})
+}
+
+func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT pt.id, pt.workspace_id, pt.status, pt.start_bar_ts, pt.last_bar_ts,
+		       pt.initial_equity, pt.equity, pt.profile_snapshot, pt.metrics,
+		       w.status, w.paused_at IS NOT NULL, c.instrument, c.broker_symbol, c.timeframe,
+		       c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr,
+		       c.strategy_family, c.params
+		FROM paper_tracks pt
+		JOIN workspaces w ON w.id = pt.workspace_id
+		JOIN workspace_configs c ON c.workspace_id = w.id
+		WHERE pt.status = 'running' AND w.status IN ('draft', 'paper', 'live')
+		ORDER BY pt.id ASC`)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, workspaceID int64
+		var status, wsStatus, instrument, symbol, timeframe, start, end, family string
+		var startBarTs time.Time
+		var lastBarTs *time.Time
+		var initialEquity, equity, targetWR, targetRR float64
+		var profileJSON, metricsJSON, paramsJSON []byte
+		var paused bool
+		if err := rows.Scan(&id, &workspaceID, &status, &startBarTs, &lastBarTs,
+			&initialEquity, &equity, &profileJSON, &metricsJSON,
+			&wsStatus, &paused, &instrument, &symbol, &timeframe, &start, &end,
+			&targetWR, &targetRR, &family, &paramsJSON); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		item := map[string]any{
+			"id": id, "workspace_id": workspaceID, "status": status,
+			"start_bar_ts":   startBarTs.UTC().Format(time.RFC3339),
+			"initial_equity": initialEquity, "equity": equity,
+			"profile": json.RawMessage(profileJSON),
+			"metrics": json.RawMessage(metricsJSON),
+			"workspace": map[string]any{
+				"id": workspaceID, "status": wsStatus, "paused": paused,
+				"instrument": instrument, "symbol": symbol, "timeframe": timeframe,
+				"session_start_utc": start, "session_end_utc": end,
+				"target_wr": targetWR, "target_rr": targetRR,
+				"strategy_family": family, "params": json.RawMessage(paramsJSON),
+			},
+		}
+		if lastBarTs != nil {
+			item["last_bar_ts"] = lastBarTs.UTC().Format(time.RFC3339)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"paper_tracks": out})
+}
+
+func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) {
+	trackID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || trackID <= 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: invalid paper track id"))
+		return
+	}
+	var body struct {
+		Trades    []tradeInput `json:"trades"`
+		LastBarTs int64        `json:"last_bar_ts"`
+		Equity    *float64     `json:"equity"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(body.Trades) > 5000 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: too many paper trades"))
+		return
+	}
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	var symbol, timeframe string
+	var initialEquity float64
+	err = tx.QueryRow(r.Context(), `
+		SELECT c.broker_symbol, c.timeframe, pt.initial_equity
+		FROM paper_tracks pt
+		JOIN workspace_configs c ON c.workspace_id = pt.workspace_id
+		WHERE pt.id = $1 AND pt.status = 'running'
+		FOR UPDATE OF pt`, trackID).Scan(&symbol, &timeframe, &initialEquity)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, errors.New("api: running paper track not found"))
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	rs := make([]float64, 0, len(body.Trades))
+	for _, tr := range body.Trades {
+		rs = append(rs, tr.RMultiple)
+	}
+	if _, err := tx.Exec(r.Context(), `DELETE FROM paper_trades WHERE track_id = $1`, trackID); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	for seq, tr := range body.Trades {
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO paper_trades
+				(track_id, seq, symbol, side, open_price, close_price, r_multiple,
+				 exit_reason, opened_at, closed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9), to_timestamp($10))`,
+			trackID, seq, tr.Symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
+			tr.RMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	metrics := gate.Compute(rs)
+	metricsJSON, _ := json.Marshal(metrics)
+	equity := initialEquity
+	if body.Equity != nil {
+		equity = *body.Equity
+	} else {
+		equity = initialEquity * (1 + metrics.ExpectancyR*float64(metrics.N)*0.0025)
+		if equity < 0 {
+			equity = 0
+		}
+	}
+	now := time.Now().UTC()
+	var lastBar *time.Time
+	if body.LastBarTs > 0 {
+		t := time.Unix(body.LastBarTs, 0).UTC()
+		lastBar = &t
+	}
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE paper_tracks
+		SET metrics = $2, equity = $3, last_bar_ts = COALESCE($4, last_bar_ts), updated_at = $5
+		WHERE id = $1`, trackID, metricsJSON, equity, lastBar, now); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if lastBar != nil {
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE replay_cursors
+			SET realtime_cursor_ts = GREATEST(realtime_cursor_ts, $3), updated_at = $4
+			WHERE symbol = $1 AND timeframe = $2`, symbol, timeframe, *lastBar, now); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"track_id": trackID, "n": metrics.N, "equity": equity,
 	})
 }

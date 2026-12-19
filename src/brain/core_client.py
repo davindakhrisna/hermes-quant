@@ -86,17 +86,97 @@ def delete_workspace(workspace_id: int) -> dict:
     return _request("DELETE", f"/api/workspaces/{workspace_id}")
 
 
-def forward_tests() -> list[dict]:
-    return _request("GET", "/api/forward-tests?status=running")["forward_tests"]
+def workspaces() -> list[dict]:
+    return _request("GET", "/api/workspaces")["workspaces"]
 
 
-def record_forward_result(test_id: int, trades: list[dict], last_bar_ts: int) -> dict:
+def slots() -> list[dict]:
+    return _request("GET", "/api/slots", timeout=15.0)["slots"]
+
+
+def replay_tests() -> list[dict]:
+    return _request("GET", "/api/replay-tests?status=running", timeout=15.0)[
+        "replay_tests"
+    ]
+
+
+def record_replay_result(
+    test_id: int,
+    trades: list[dict],
+    last_bar_ts: int,
+    complete: bool,
+    error: str = "",
+) -> dict:
     return _request(
         "POST",
-        f"/api/forward-tests/{test_id}/result",
-        {"trades": trades, "last_bar_ts": last_bar_ts},
-        timeout=20.0,
+        f"/api/replay-tests/{test_id}/result",
+        {
+            "trades": trades,
+            "last_bar_ts": last_bar_ts,
+            "complete": complete,
+            "error": error,
+        },
+        timeout=30.0,
     )
+
+
+def paper_tracks() -> list[dict]:
+    return _request("GET", "/api/paper-tracks", timeout=15.0)["paper_tracks"]
+
+
+def record_paper_result(
+    track_id: int,
+    trades: list[dict],
+    last_bar_ts: int,
+    equity: float,
+) -> dict:
+    return _request(
+        "POST",
+        f"/api/paper-tracks/{track_id}/result",
+        {
+            "trades": trades,
+            "last_bar_ts": last_bar_ts,
+            "equity": equity,
+        },
+        timeout=30.0,
+    )
+
+
+def replay_bars(
+    symbol: str,
+    timeframe: str,
+    from_ts: int,
+    to_ts: int | None = None,
+    warmup: int = 3000,
+) -> list[dict]:
+    qs = (
+        f"symbol={urllib.parse.quote(symbol)}&timeframe={urllib.parse.quote(timeframe)}"
+        f"&from={int(from_ts)}&warmup={int(warmup)}"
+    )
+    if to_ts is not None:
+        qs += f"&to={int(to_ts)}"
+    return _request("GET", f"/api/replay/bars?{qs}", timeout=90.0)["bars"]
+
+
+def research_bars(symbol: str, timeframe: str, limit: int = 1500) -> list[dict]:
+    qs = (
+        f"symbol={urllib.parse.quote(symbol)}&timeframe={urllib.parse.quote(timeframe)}"
+        f"&limit={int(limit)}"
+    )
+    return _request("GET", f"/api/research/bars?{qs}", timeout=30.0)["bars"]
+
+
+def news_events(from_ts: int, to_ts: int) -> list[dict]:
+    return _request(
+        "GET", f"/api/news/events?from={int(from_ts)}&to={int(to_ts)}", timeout=20.0
+    )["events"]
+
+
+def news_coverage(from_ts: int, to_ts: int) -> bool:
+    payload = _request(
+        "GET", f"/api/news/coverage?from={int(from_ts)}&to={int(to_ts)}", timeout=10.0
+    )
+    return bool(payload.get("covered"))
 
 
 def pause_live_workspace(workspace_id: int, reasons: list[str]) -> dict:

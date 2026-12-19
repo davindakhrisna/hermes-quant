@@ -38,6 +38,23 @@ func TestDrawdownRejects(t *testing.T) {
 	}
 }
 
+func TestProfileThresholdsOverrideDefaults(t *testing.T) {
+	rs := make([]float64, 120)
+	for i := range rs {
+		rs[i] = 0.2
+	}
+	th := DefaultThresholds()
+	th.TargetTrades = 100
+	th.MinExpectancy = 0.1
+	if v := EvaluateWithThresholds(rs, th); !v.Pass || v.Target != 100 {
+		t.Fatalf("profile thresholds should pass 120 trades: %+v", v)
+	}
+	th.TargetTrades = 200
+	if v := EvaluateWithThresholds(rs, th); v.Pass {
+		t.Fatalf("target above sample must fail: %+v", v)
+	}
+}
+
 func TestProfitFactorAndTail(t *testing.T) {
 	rs := make([]float64, 200)
 	for i := 0; i < 150; i++ {

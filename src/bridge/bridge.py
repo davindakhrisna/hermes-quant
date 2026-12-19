@@ -114,13 +114,17 @@ def bars_payload(
     timeframe: str,
     count: int,
     include_forming: bool = False,
+    start_pos: int | None = None,
 ) -> list:
     tf = TIMEFRAMES.get(timeframe)
     if tf is None:
         raise ValueError(f"unsupported timeframe {timeframe!r}")
     if not client.symbol_select(symbol, True):
         raise ValueError(f"symbol {symbol!r} is not selectable")
-    start_pos = 0 if include_forming else 1
+    if start_pos is None:
+        start_pos = 0 if include_forming else 1
+    if start_pos < 0 or count <= 0:
+        raise ValueError("start_pos must be >= 0 and count must be > 0")
     rates = client.copy_rates_from_pos(symbol, tf, start_pos, count)
     if rates is None:
         raise RuntimeError(f"copy_rates_from_pos failed: {client.last_error()}")
@@ -390,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                         "true",
                         "yes",
                     )
+                    raw_start_pos = query.get("start_pos", "")
+                    start_pos = int(raw_start_pos) if raw_start_pos != "" else None
                     self._json(
                         200,
                         {
@@ -399,6 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                                 query.get("timeframe", "M15"),
                                 int(query.get("count", "500")),
                                 include_forming=include_forming,
+                                start_pos=start_pos,
                             )
                         },
                     )

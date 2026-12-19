@@ -193,7 +193,7 @@ def workspace_list() -> dict:
 
 @router.post("/workspaces/{workspace_id}/activate")
 def activate_workspace(workspace_id: int) -> dict:
-    return _post(f"/api/workspaces/{workspace_id}/activate", {})
+    return _post("/api/live/switch", {"workspace_id": workspace_id})
 
 
 @router.post("/workspaces")
@@ -213,7 +213,23 @@ def update_trade_window(workspace_id: int, payload: dict) -> dict:
 
 @router.get("/forward-tests")
 def forward_tests() -> dict:
-    return _get("/api/forward-tests?status=all")
+    data = _get("/api/replay-tests?status=all")
+    return {"forward_tests": data.get("replay_tests", [])}
+
+
+@router.get("/replay-tests")
+def replay_tests() -> dict:
+    return _get("/api/replay-tests?status=all")
+
+
+@router.get("/paper-tracks")
+def paper_tracks() -> dict:
+    return _get("/api/paper-tracks")
+
+
+@router.get("/slots")
+def slots() -> dict:
+    return _get("/api/slots")
 
 
 @router.post("/positions/close-all")

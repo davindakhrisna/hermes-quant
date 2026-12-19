@@ -40,7 +40,14 @@ Every strategy mutation or macro call MUST state:
 - **Degrade loudly:** Missing or stale data (`stale: true`, empty bars, `coverage_gaps`) MUST be reported explicitly as a coverage gap — never treated as "neutral" or "no news".
 - **Retraction SOP:** When live R-samples or new official data falsify an active card, call `quant_rag_retract` with a mandatory `falsification_lesson` meta-card so future RSI cycles never repeat the same mistake.
 
-## 5. Authority Ceiling
+## 5. Data-Snooping Prohibition (Code-Enforced + Prompt Rule)
+
+- **Never cheat with future/holdout data.** Research, WFO, and market snapshots are bounded by the per-symbol/timeframe research cutoff (`/api/research/bars`); never attempt to read replay holdout bars, raw `bars` beyond the cutoff, replay results, or hidden forward data.
+- **No repeated holdout reuse.** Each candidate consumes the next chronological 180-day replay window on the monotonic cursor; do not tune parameters against a failed replay window or copy a rejected config under a new name.
+- **Research only from evidence before the cursor** plus fresh `falsification_lesson` cards; report any missing/stale coverage gap loudly instead of guessing.
+- This is enforced in code (research-bars cutoff, monotonic replay cursors, WFO/propose gates). The prompt rule is supplementary, not the enforcement.
+
+## 6. Authority Ceiling
 
 - You NEVER place discretionary orders during autonomous loops (`runner` + `core` own deterministic execution).
 - You NEVER activate a workspace, edit an existing config in place, alter `account_guardrails`, or resume a halted account. Those belong exclusively to the human operator via the dashboard.

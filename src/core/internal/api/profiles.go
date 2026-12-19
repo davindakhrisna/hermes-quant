@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/sizing"
 )
 
@@ -16,20 +18,25 @@ import (
 // accounts ($10-$50 USC), standard retail accounts, and $5k/$10k prop firm
 // challenges (Phase 1, Phase 2, Funded) with safety buffers inside firm rules.
 type AccountProfilePreset struct {
-	Name            string  `json:"profile"`
-	Label           string  `json:"label"`
-	Description     string  `json:"description"`
-	MaxRiskPct      float64 `json:"max_risk_pct"`
-	DailyDDPct      float64 `json:"daily_dd_pct"`
-	WeeklyDDPct     float64 `json:"weekly_dd_pct"`
-	KillDDPct       float64 `json:"kill_dd_pct"`
-	MaxPositions    int     `json:"max_positions"`
-	MaxConsecLosses int     `json:"max_consec_losses"`
+	Name               string  `json:"profile"`
+	Label              string  `json:"label"`
+	Description        string  `json:"description"`
+	MaxRiskPct         float64 `json:"max_risk_pct"`
+	DailyDDPct         float64 `json:"daily_dd_pct"`
+	WeeklyDDPct        float64 `json:"weekly_dd_pct"`
+	KillDDPct          float64 `json:"kill_dd_pct"`
+	MaxPositions       int     `json:"max_positions"`
+	MaxConsecLosses    int     `json:"max_consec_losses"`
 	DDMode             string  `json:"dd_mode"`
 	ProfitTargetPct    float64 `json:"profit_target_pct"`
 	ExecutionMode      string  `json:"execution_mode,omitempty"`
 	NoWeekendHolding   bool    `json:"no_weekend_holding"`
 	NoOvernightHolding bool    `json:"no_overnight_holding"`
+	GateTargetTrades   int     `json:"gate_target_trades"`
+	GateMinExpectancyR float64 `json:"gate_min_expectancy_r"`
+	GateMinPF          float64 `json:"gate_min_profit_factor"`
+	GateMaxDDR         float64 `json:"gate_max_drawdown_r"`
+	GateMinLast50R     float64 `json:"gate_min_last50_r"`
 }
 
 var accountProfilePresets = map[string]AccountProfilePreset{
@@ -116,6 +123,11 @@ type guardrailsUpdate struct {
 	ExecutionMode      string   `json:"execution_mode"`
 	NoWeekendHolding   *bool    `json:"no_weekend_holding"`
 	NoOvernightHolding *bool    `json:"no_overnight_holding"`
+	GateTargetTrades   *int     `json:"gate_target_trades"`
+	GateMinExpectancyR *float64 `json:"gate_min_expectancy_r"`
+	GateMinPF          *float64 `json:"gate_min_profit_factor"`
+	GateMaxDDR         *float64 `json:"gate_max_drawdown_r"`
+	GateMinLast50R     *float64 `json:"gate_min_last50_r"`
 	ResetInitialEquity bool     `json:"reset_initial_equity"`
 }
 
@@ -170,6 +182,45 @@ func resolveGuardrailsUpdate(in guardrailsUpdate) (AccountProfilePreset, error) 
 	}
 	if in.NoOvernightHolding != nil {
 		out.NoOvernightHolding = *in.NoOvernightHolding
+	}
+	if in.GateTargetTrades != nil {
+		out.GateTargetTrades = *in.GateTargetTrades
+	}
+	if in.GateMinExpectancyR != nil {
+		out.GateMinExpectancyR = *in.GateMinExpectancyR
+	}
+	if in.GateMinPF != nil {
+		out.GateMinPF = *in.GateMinPF
+	}
+	if in.GateMaxDDR != nil {
+		out.GateMaxDDR = *in.GateMaxDDR
+	}
+	if in.GateMinLast50R != nil {
+		out.GateMinLast50R = *in.GateMinLast50R
+	}
+	if out.GateTargetTrades <= 0 {
+		out.GateTargetTrades = 200
+	}
+	if out.GateMinPF <= 0 {
+		out.GateMinPF = 1.3
+	}
+	if out.GateMaxDDR <= 0 {
+		out.GateMaxDDR = 12.0
+	}
+	if out.GateTargetTrades < 1 || out.GateTargetTrades > 5000 {
+		return out, errors.New("api: gate_target_trades must be 1..5000")
+	}
+	if out.GateMinExpectancyR < -1 || out.GateMinExpectancyR > 10 {
+		return out, errors.New("api: gate_min_expectancy_r must be -1..10")
+	}
+	if out.GateMinPF < 0 || out.GateMinPF > 100 {
+		return out, errors.New("api: gate_min_profit_factor must be 0..100")
+	}
+	if out.GateMaxDDR <= 0 || out.GateMaxDDR > 1000 {
+		return out, errors.New("api: gate_max_drawdown_r must be > 0")
+	}
+	if out.GateMinLast50R < -1 || out.GateMinLast50R > 10 {
+		return out, errors.New("api: gate_min_last50_r must be -1..10")
 	}
 
 	if out.MaxRiskPct <= 0 || out.MaxRiskPct > 5.0 {
@@ -231,6 +282,24 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	oldProfile, err := gateway.LoadReplayProfileTx(r.Context(), tx)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	newProfile := gateway.ReplayProfile{
+		Profile: resolved.Name, MaxRiskPct: resolved.MaxRiskPct,
+		DailyDDPct: resolved.DailyDDPct, WeeklyDDPct: resolved.WeeklyDDPct,
+		KillDDPct: resolved.KillDDPct, MaxPositions: resolved.MaxPositions,
+		MaxConsecLosses: resolved.MaxConsecLosses, DDMode: resolved.DDMode,
+		ProfitTargetPct:  resolved.ProfitTargetPct,
+		NoWeekendHolding: resolved.NoWeekendHolding, NoOvernightHolding: resolved.NoOvernightHolding,
+		GateTargetTrades:   resolved.GateTargetTrades,
+		GateMinExpectancyR: resolved.GateMinExpectancyR,
+		GateMinPF:          resolved.GateMinPF, GateMaxDDR: resolved.GateMaxDDR,
+		GateMinLast50R: resolved.GateMinLast50R,
+	}
+	profileChanged := gateway.ProfileHash(oldProfile) != gateway.ProfileHash(newProfile)
 	if _, err := tx.Exec(r.Context(), `
 		UPDATE account_guardrails
 		SET profile = $1, max_risk_pct = $2, daily_dd_pct = $3, weekly_dd_pct = $4,
@@ -239,14 +308,27 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		    execution_mode = COALESCE(NULLIF($10, ''), execution_mode),
 		    no_weekend_holding = $11,
 		    no_overnight_holding = $12,
+		    gate_target_trades = $13,
+		    gate_min_expectancy_r = $14,
+		    gate_min_profit_factor = $15,
+		    gate_max_drawdown_r = $16,
+		    gate_min_last50_r = $17,
 		    updated_at = now()
 		WHERE account_id = 1`,
 		resolved.Name, resolved.MaxRiskPct, resolved.DailyDDPct, resolved.WeeklyDDPct,
 		resolved.KillDDPct, resolved.MaxPositions, resolved.MaxConsecLosses,
 		resolved.DDMode, resolved.ProfitTargetPct, resolved.ExecutionMode,
-		resolved.NoWeekendHolding, resolved.NoOvernightHolding); err != nil {
+		resolved.NoWeekendHolding, resolved.NoOvernightHolding,
+		resolved.GateTargetTrades, resolved.GateMinExpectancyR, resolved.GateMinPF,
+		resolved.GateMaxDDR, resolved.GateMinLast50R); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	if profileChanged {
+		if err := gateway.RequeueDraftReplayTestsTx(r.Context(), tx, time.Now().UTC()); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
 	}
 	if body.ResetInitialEquity {
 		if _, err := tx.Exec(r.Context(), `

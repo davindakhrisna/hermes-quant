@@ -112,6 +112,12 @@ func (c *Client) Bars(ctx context.Context, symbol, timeframe string, count int) 
 }
 
 func (c *Client) BarsOpts(ctx context.Context, symbol, timeframe string, count int, includeForming bool) ([]Bar, error) {
+	return c.BarsFrom(ctx, symbol, timeframe, count, includeForming, -1)
+}
+
+// BarsFrom fetches count bars starting at startPos positions back from the
+// current bar. A negative startPos keeps the legacy newest-closed-bar behavior.
+func (c *Client) BarsFrom(ctx context.Context, symbol, timeframe string, count int, includeForming bool, startPos int) ([]Bar, error) {
 	var out struct {
 		Bars []Bar `json:"bars"`
 	}
@@ -119,6 +125,9 @@ func (c *Client) BarsOpts(ctx context.Context, symbol, timeframe string, count i
 		url.QueryEscape(symbol), url.QueryEscape(timeframe), count)
 	if includeForming {
 		path += "&include_forming=1"
+	}
+	if startPos >= 0 {
+		path += fmt.Sprintf("&start_pos=%d", startPos)
 	}
 	err := c.get(ctx, path, &out)
 	return out.Bars, err
@@ -183,6 +192,7 @@ func (c *Client) Modify(ctx context.Context, ticket int64, sl, tp float64) (Modi
 	err := c.post(ctx, "/modify", map[string]any{"ticket": ticket, "sl": sl, "tp": tp}, &out)
 	return out, err
 }
+
 // Deal is one MT5 history deal. Order is the order ticket a fill refers to.
 type Deal struct {
 	Ticket     int64   `json:"ticket"`
@@ -207,6 +217,7 @@ func (c *Client) Deals(ctx context.Context, days int) ([]Deal, error) {
 	err := c.get(ctx, path, &out)
 	return out.Deals, err
 }
+
 // SymbolInfo is the runtime contract description. Nothing about an instrument
 // may be hardcoded elsewhere.
 type SymbolInfo struct {
@@ -226,6 +237,7 @@ func (c *Client) Symbol(ctx context.Context, name string) (SymbolInfo, error) {
 	err := c.get(ctx, "/symbol?name="+url.QueryEscape(name), &out)
 	return out, err
 }
+
 type Tick struct {
 	Symbol string  `json:"symbol"`
 	Bid    float64 `json:"bid"`

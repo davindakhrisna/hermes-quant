@@ -160,17 +160,47 @@ def _safe_metrics_dict(metrics) -> dict:
 def evaluate_rsi_trigger(
     client,
     min_sample: int = DEFAULT_MIN_SAMPLE,
+    _slot: dict | None = None,
 ) -> dict:
-    """Determine deterministically whether Hermes should run an RSI cycle now."""
-    state = client.state()
-    live_id = int(state.get("live_workspace_id") or 0)
-    if not live_id:
-        return {"pending": False, "reason": "no_live_workspace"}
+    """Evaluate all active paper/live slots and return the first pending cycle."""
+    if _slot is None:
+        getter = getattr(client, "slots", None)
+        if callable(getter):
+            try:
+                slots = getter()
+            except (OSError, ValueError, KeyError, RuntimeError):
+                slots = []
+            if slots:
+                warning_packet = None
+                for slot in slots:
+                    packet = evaluate_rsi_trigger(
+                        client, min_sample=min_sample, _slot=slot
+                    )
+                    if packet.get("pending"):
+                        return packet
+                    if warning_packet is None and packet.get("warning"):
+                        warning_packet = packet
+                return warning_packet or {
+                    "pending": False,
+                    "reason": "healthy_or_collecting",
+                    "slots_checked": len(slots),
+                }
 
-    workspace = client.workspace()
-    # GET /api/trades returns closed_at DESC; reverse to chronological ASC so
-    # last_50_expectancy_r and drawdown equity curve run forward in time.
-    trades = list(reversed(_live_trades(client, 500)))
+    if _slot is not None:
+        live_id = int(_slot.get("id") or 0)
+        workspace = _slot.get("workspace") or _slot
+        if not live_id:
+            return {"pending": False, "reason": "invalid_slot"}
+        trades = list(_slot.get("trades") or [])
+    else:
+        state = client.state()
+        live_id = int(state.get("live_workspace_id") or 0)
+        if not live_id:
+            return {"pending": False, "reason": "no_live_workspace"}
+        workspace = client.workspace()
+        # GET /api/trades returns closed_at DESC; reverse to chronological ASC so
+        # last_50_expectancy_r and drawdown equity curve run forward in time.
+        trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     metrics = from_rs(rs)
 
@@ -307,6 +337,8 @@ def evaluate_rsi_trigger(
         "warning": False,
         "warning_reasons": [],
         "live_workspace_id": live_id,
+        "workspace_id": live_id,
+        "slot_status": (_slot or {}).get("status", "live"),
         "trigger_reasons": trigger_reasons,
         "trials_so_far": sum(
             1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
@@ -370,13 +402,48 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             "reasons": ["synthetic_validation_failed", *report.errors],
         }
 
-    workspace = client.workspace()
+    slots = []
+    slot_getter = getattr(client, "slots", None)
+    if callable(slot_getter):
+        try:
+            slots = slot_getter()
+        except (OSError, ValueError, KeyError, RuntimeError):
+            slots = []
+    target_workspace_id = int(payload.get("workspace_id") or 0)
+    workspace = None
+    slot_trades = None
+    if target_workspace_id:
+        for slot in slots:
+            if int(slot.get("id") or 0) == target_workspace_id:
+                workspace = slot.get("workspace") or slot
+                slot_trades = list(slot.get("trades") or [])
+                break
+        if workspace is None:
+            raise ValueError(
+                f"rsi: workspace_id {target_workspace_id} is not an active slot"
+            )
+    else:
+        workspace = client.workspace()
+        live_slot_id = int(client.state().get("live_workspace_id") or 0)
+        for slot in slots:
+            if int(slot.get("id") or 0) == live_slot_id:
+                slot_trades = list(slot.get("trades") or [])
+                break
     symbol = str(payload.get("symbol") or workspace["symbol"])
     timeframe = str(payload.get("timeframe") or workspace["timeframe"])
     instrument = str(workspace.get("instrument") or "BTCUSD").upper()
-    live_id = int(workspace.get("id") or client.state().get("live_workspace_id") or 0)
+    live_id = int(
+        workspace.get("id")
+        or payload.get("workspace_id")
+        or client.state().get("live_workspace_id")
+        or 0
+    )
 
-    rows = client.bars(symbol, timeframe, limit)
+    research_getter = getattr(client, "research_bars", None)
+    if callable(research_getter):
+        rows = research_getter(symbol, timeframe, limit)
+    else:
+        rows = client.bars(symbol, timeframe, limit)
     if len(rows) < folds * 40:
         return {
             "promoted": False,
@@ -484,7 +551,10 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         min_oos_trades=min_oos_trades,
     )
 
-    trades = list(reversed(_live_trades(client, 500)))
+    if slot_trades is not None:
+        trades = slot_trades
+    else:
+        trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
     draft_cfg = {

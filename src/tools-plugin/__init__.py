@@ -431,7 +431,10 @@ TOOL_SPECS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "workspace_id": {"type": "integer"},
                     "name": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "timeframe": {"type": "string", "enum": ALL_TIMEFRAMES},
                     "family": {"type": "string", "enum": ALL_FAMILIES},
                     "params": {"type": "object"},
                     "hypothesis": {"type": "string"},

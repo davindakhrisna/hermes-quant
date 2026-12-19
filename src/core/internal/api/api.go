@@ -76,13 +76,24 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/reconciliation", s.reconciliation)
 	mux.HandleFunc("GET /api/metrics", s.metrics)
 	mux.HandleFunc("GET /api/workspaces", s.listWorkspaces)
+	mux.HandleFunc("GET /api/slots", s.activeSlots)
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.adminOnly(s.activate))
 	mux.HandleFunc("POST /api/workspaces/{id}/clone", s.adminOnly(s.cloneWorkspace))
 	mux.HandleFunc("POST /api/workspaces/{id}/trade-window", s.adminOnly(s.updateTradeWindow))
 	mux.HandleFunc("DELETE /api/workspaces/{id}", s.adminOnly(s.deleteWorkspace))
-	mux.HandleFunc("GET /api/forward-tests", s.listForwardTests)
-	mux.HandleFunc("POST /api/forward-tests/{id}/result", s.recordForwardTestResult)
+	mux.HandleFunc("GET /api/replay-tests", s.listReplayTests)
+	mux.HandleFunc("POST /api/replay-tests/{id}/result", s.recordReplayTestResult)
+	mux.HandleFunc("GET /api/paper-tracks", s.listPaperTracks)
+	mux.HandleFunc("POST /api/paper-tracks/{id}/result", s.recordPaperTrackResult)
+	mux.HandleFunc("GET /api/replay/cursors", s.listReplayCursors)
+	mux.HandleFunc("POST /api/replay/backfill", s.adminOnly(s.startReplayBackfill))
+	mux.HandleFunc("GET /api/replay/bars", s.replayBars)
+	mux.HandleFunc("GET /api/research/bars", s.researchBars)
+	mux.HandleFunc("GET /api/news/events", s.listNewsEvents)
+	mux.HandleFunc("GET /api/news/coverage", s.newsCoverage)
+	mux.HandleFunc("POST /api/news/calendar/import", s.adminOnly(s.importNewsCalendar))
+	mux.HandleFunc("POST /api/live/switch", s.adminOnly(s.switchLive))
 	mux.HandleFunc("POST /api/rsi/pause", s.rsiPause)
 	mux.HandleFunc("GET /api/rsi/cycles", s.rsiCycles)
 	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
@@ -377,10 +388,14 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	var dailyDD, weeklyDD, killDD, maxRisk, profitTarget float64
 	var initialEquity *float64
 	var maxPositions, maxConsecLosses int
+	var gateTargetTrades int
+	var gateMinExpectancy, gateMinPF, gateMaxDDR, gateMinLast50 float64
 	if err := s.pool.QueryRow(r.Context(), `
 		SELECT g.allow_live, g.profile, g.dd_mode, g.execution_mode, g.daily_dd_pct, g.weekly_dd_pct,
 		       g.kill_dd_pct, g.max_risk_pct, g.max_positions, g.max_consec_losses,
 		       g.profit_target_pct, g.no_weekend_holding, g.no_overnight_holding,
+		       g.gate_target_trades, g.gate_min_expectancy_r, g.gate_min_profit_factor,
+		       g.gate_max_drawdown_r, g.gate_min_last50_r,
 		       a.currency, a.initial_equity,
 		       COALESCE((SELECT verified FROM whatsapp_config WHERE id = 1), false)
 		FROM account_guardrails g
@@ -389,6 +404,8 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		Scan(&allowLive, &profile, &ddMode, &executionMode, &dailyDD, &weeklyDD,
 			&killDD, &maxRisk, &maxPositions, &maxConsecLosses,
 			&profitTarget, &noWeekendHolding, &noOvernightHolding,
+			&gateTargetTrades, &gateMinExpectancy, &gateMinPF,
+			&gateMaxDDR, &gateMinLast50,
 			&currency, &initialEquity, &waVerified); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -426,7 +443,12 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		"daily_dd_pct":            dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
 		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,
-		"currency": currency, "initial_equity": initEq, "presets": presets,
+		"gate_target_trades":     gateTargetTrades,
+		"gate_min_expectancy_r":  gateMinExpectancy,
+		"gate_min_profit_factor": gateMinPF,
+		"gate_max_drawdown_r":    gateMaxDDR,
+		"gate_min_last50_r":      gateMinLast50,
+		"currency":               currency, "initial_equity": initEq, "presets": presets,
 	})
 }
 

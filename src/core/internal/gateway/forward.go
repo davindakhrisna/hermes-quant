@@ -28,8 +28,11 @@ func PurgeWorkspaceTx(ctx context.Context, tx pgx.Tx, id int64) error {
 		"DELETE FROM proposals WHERE workspace_id = $1",
 		"UPDATE proposals SET created_workspace_id = NULL WHERE created_workspace_id = $1",
 		"DELETE FROM copilot_signals WHERE workspace_id = $1",
-		"DELETE FROM forward_trades WHERE forward_test_id IN (SELECT id FROM forward_tests WHERE workspace_id = $1)",
-		"DELETE FROM forward_tests WHERE workspace_id = $1",
+		"UPDATE replay_cursors SET active_replay_test_id = NULL WHERE active_replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1)",
+		"DELETE FROM paper_trades WHERE track_id IN (SELECT id FROM paper_tracks WHERE workspace_id = $1)",
+		"DELETE FROM paper_tracks WHERE workspace_id = $1",
+		"DELETE FROM replay_trades WHERE replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1)",
+		"DELETE FROM replay_tests WHERE workspace_id = $1",
 		"DELETE FROM trades WHERE workspace_id = $1",
 		"DELETE FROM fills WHERE intent_id IN (SELECT id FROM intents WHERE workspace_id = $1)",
 		"DELETE FROM intents WHERE workspace_id = $1",
@@ -93,7 +96,7 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 	}
 
 	var forwardStatuses []string
-	rows, err = tx.Query(ctx, `SELECT status FROM forward_tests WHERE workspace_id = $1 ORDER BY id DESC LIMIT 4`, id)
+	rows, err = tx.Query(ctx, `SELECT status FROM replay_tests WHERE workspace_id = $1 ORDER BY id DESC LIMIT 4`, id)
 	if err != nil {
 		return err
 	}
@@ -131,7 +134,7 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 	claims, _ := json.Marshal([]string{
 		fmt.Sprintf("family=%s symbol=%s timeframe=%s instrument=%s", family, symbol, timeframe, instrument),
 		fmt.Sprintf("live sample n=%d expectancy_r=%.4f profit_factor=%.3f max_dd_r=%.2f", metrics.N, metrics.ExpectancyR, metrics.ProfitFactor, metrics.MaxDrawdownR),
-		fmt.Sprintf("forward_tests=%v", forwardStatuses),
+		fmt.Sprintf("replay_tests=%v", forwardStatuses),
 	})
 	takeaways, _ := json.Marshal([]string{
 		"Falsified or retired configurations are retained as falsification_lesson cards so future RSI drafts can avoid repeating them.",
@@ -155,6 +158,9 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 
 func archiveWorkspaceTx(ctx context.Context, tx pgx.Tx, id int64, now time.Time) error {
 	if err := recordWorkspaceLearningCardTx(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := stopWorkspacePaperTrackTx(ctx, tx, id, "stopped", now); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `
@@ -216,9 +222,41 @@ func (g *Gateway) RecordWorkspaceLearning(ctx context.Context, id int64) error {
 	return tx.Commit(ctx)
 }
 
-// PauseLiveWorkspace blocks new entries on the active workspace. The caller
-// flattens broker positions; even if that fails, no new risk can be placed.
+// PauseLiveWorkspace is the live-only wrapper retained for callers/tests.
 func (g *Gateway) PauseLiveWorkspace(ctx context.Context, id int64, reason string) (bool, error) {
+	var status string
+	if err := g.pool.QueryRow(ctx, `SELECT status FROM workspaces WHERE id = $1`, id).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	if status != "live" {
+		return false, ErrWorkspaceStatus
+	}
+	return g.PauseWorkspace(ctx, id, reason)
+}
+
+// ArchiveWorkspace records a learning card and archives a failed candidate.
+func (g *Gateway) ArchiveWorkspace(ctx context.Context, id int64, now time.Time) error {
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := archiveWorkspaceTx(ctx, tx, id, now); err != nil {
+		return err
+	}
+	if err := pruneArchivedTx(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// PauseWorkspace blocks new entries on an active draft/paper/live workspace.
+// RSI uses it for every slot (paper tracks pause simulation; live flatten still
+// closes broker positions in the API handler).
+func (g *Gateway) PauseWorkspace(ctx context.Context, id int64, reason string) (bool, error) {
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -233,7 +271,7 @@ func (g *Gateway) PauseLiveWorkspace(ctx context.Context, id int64, reason strin
 		}
 		return false, err
 	}
-	if status != "live" {
+	if status != "live" && status != "paper" && status != "draft" {
 		return false, ErrWorkspaceStatus
 	}
 	already := pausedAt != nil
@@ -254,8 +292,8 @@ func (g *Gateway) PauseLiveWorkspace(ctx context.Context, id int64, reason strin
 // bounded failure history.
 func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error {
 	rows, err := g.pool.Query(ctx, `
-		SELECT id, workspace_id FROM forward_tests
-		WHERE status = 'running' AND deadline_at <= $1`, now)
+		SELECT id, workspace_id FROM replay_tests
+		WHERE status = 'running' AND window_end_ts + interval '10 days' <= $1`, now)
 	if err != nil {
 		return err
 	}
@@ -280,10 +318,16 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE forward_tests
+			UPDATE replay_cursors SET active_replay_test_id = NULL, updated_at = $2
+			WHERE active_replay_test_id = $1`, e.testID, now); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE replay_tests
 			SET status = 'timeout', finished_at = $2,
-			    reasons = '["forward_timeout_60d"]'::jsonb,
-			    error = 'forward test timed out after 60 days'
+			    reasons = '["insufficient_sample_180d"]'::jsonb,
+			    error = 'replay test exceeded its 180-day window without verdict'
 			WHERE id = $1 AND status = 'running'`, e.testID, now); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
@@ -310,8 +354,30 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 	return nil
 }
 
-// TryAutoPromote selects the best forward-test PASS among draft candidates and
-// switches live when the account is flat. It is deterministic core logic.
+func thresholdsFromSnapshot(raw []byte) gate.Thresholds {
+	t := gate.DefaultThresholds()
+	var p ReplayProfile
+	if len(raw) == 0 || json.Unmarshal(raw, &p) != nil {
+		return t
+	}
+	if p.GateTargetTrades > 0 {
+		t.TargetTrades = p.GateTargetTrades
+	}
+	t.MinExpectancy = p.GateMinExpectancyR
+	if p.GateMinPF > 0 {
+		t.MinProfitFactor = p.GateMinPF
+	}
+	if p.GateMaxDDR > 0 {
+		t.MaxDrawdownR = p.GateMaxDDR
+	}
+	t.MinLast50 = p.GateMinLast50R
+	return t
+}
+
+// TryAutoPromote consumes the best PASS replay candidate. A non-live
+// instrument's candidate replaces that instrument's paper slot immediately;
+// if the instrument is currently live it replaces live only after the account
+// is flat. Parallel slots for other instruments are never disturbed.
 func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	now := g.now().UTC()
 	tx, err := g.pool.Begin(ctx)
@@ -321,15 +387,17 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var testID, candidateID int64
+	var instrument string
+	var snapshot []byte
 	err = tx.QueryRow(ctx, `
-		SELECT ft.id, ft.workspace_id
-		FROM forward_tests ft
+		SELECT ft.id, ft.workspace_id, w.instrument, ft.profile_snapshot
+		FROM replay_tests ft
 		JOIN workspaces w ON w.id = ft.workspace_id
-		WHERE ft.status = 'passed' AND w.status IN ('draft', 'paper')
+		WHERE ft.status = 'passed' AND w.status = 'draft'
 		ORDER BY COALESCE((ft.metrics->>'expectancy_r')::double precision, -1e9) DESC,
 		         ft.finished_at ASC NULLS LAST, ft.id ASC
 		LIMIT 1
-		FOR UPDATE OF w`).Scan(&testID, &candidateID)
+		FOR UPDATE OF w`).Scan(&testID, &candidateID, &instrument, &snapshot)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -337,8 +405,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	// Recompute the gate from durable shadow trades before promoting.
-	rows, err := tx.Query(ctx, `SELECT r_multiple FROM forward_trades WHERE forward_test_id = $1 ORDER BY seq ASC`, testID)
+	rows, err := tx.Query(ctx, `SELECT r_multiple FROM replay_trades WHERE replay_test_id = $1 ORDER BY seq ASC`, testID)
 	if err != nil {
 		return false, err
 	}
@@ -356,9 +423,9 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	rows.Close()
-	if verdict := gate.Evaluate(rs); !verdict.Pass {
+	if verdict := gate.EvaluateWithThresholds(rs, thresholdsFromSnapshot(snapshot)); !verdict.Pass {
 		if _, err := tx.Exec(ctx, `
-			UPDATE forward_tests SET status = 'failed', finished_at = $2,
+			UPDATE replay_tests SET status = 'failed', finished_at = $2,
 			    reasons = $3, error = 'gate proof failed at promotion'
 			WHERE id = $1`, testID, now, mustJSON(verdict.Reasons)); err != nil {
 			return false, err
@@ -375,6 +442,8 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	// Locate the active slot for this instrument (if any), locking the live row
+	// first to keep lock order consistent with Activate and PlaceIntent.
 	var liveID int64
 	hasLive := true
 	err = tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live' FOR UPDATE`).Scan(&liveID)
@@ -383,41 +452,66 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	} else if err != nil {
 		return false, err
 	}
-	// Check flat after locking the live row (same lock order as Activate and
-	// PlaceIntent) so a concurrent fill cannot race promotion into archiving
-	// a workspace that holds an open position.
-	var open int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
+	liveSameInstrument := false
+	if hasLive {
+		var liveInstrument string
+		if err := tx.QueryRow(ctx, `SELECT instrument FROM workspaces WHERE id = $1`, liveID).Scan(&liveInstrument); err != nil {
+			return false, err
+		}
+		liveSameInstrument = liveInstrument == instrument
+	}
+	var slotID int64
+	hasSlot := false
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM workspaces
+		WHERE instrument = $1 AND status = 'paper' AND id <> $2
+		FOR UPDATE`, instrument, candidateID).Scan(&slotID)
+	if err == nil {
+		hasSlot = true
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
-	if open > 0 {
-		return false, nil
-	}
-	if hasLive {
+
+	if liveSameInstrument {
+		var open int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
+			return false, err
+		}
+		if open > 0 {
+			return false, nil
+		}
 		if err := archiveWorkspaceTx(ctx, tx, liveID, now); err != nil {
+			return false, err
+		}
+		newStatus := "live"
+		if _, err := tx.Exec(ctx, `
+			UPDATE workspaces SET status = $2, paused_at = NULL, pause_reason = '', archived_at = NULL
+			WHERE id = $1`, candidateID, newStatus); err != nil {
+			return false, err
+		}
+	} else {
+		if hasSlot {
+			if err := archiveWorkspaceTx(ctx, tx, slotID, now); err != nil {
+				return false, err
+			}
+		}
+		// If there is a live workspace for another instrument it stays live.
+		// If the candidate's instrument has no live workspace it becomes the
+		// instrument's persistent paper slot.
+		if _, err := tx.Exec(ctx, `
+			UPDATE workspaces SET status = 'paper', paused_at = NULL, pause_reason = '', archived_at = NULL
+			WHERE id = $1`, candidateID); err != nil {
 			return false, err
 		}
 	}
 
-	// Parallel candidates: the winner is promoted and every other candidate is
-	// cancelled and archived as failed trial history.
-	if _, err := tx.Exec(ctx, `
-		UPDATE forward_tests SET status = 'cancelled', finished_at = $2,
-		       error = 'superseded by higher-scoring forward test'
-		WHERE status = 'running'
-		  AND workspace_id IN (SELECT id FROM workspaces WHERE status IN ('draft', 'paper') AND id <> $1)`,
-		candidateID, now); err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE forward_tests SET status = 'cancelled', finished_at = $2,
-		       error = 'superseded by higher-scoring forward test'
-		WHERE status = 'passed' AND workspace_id <> $1
-		  AND workspace_id IN (SELECT id FROM workspaces WHERE status IN ('draft', 'paper'))`,
-		candidateID, now); err != nil {
-		return false, err
-	}
-	rows, err = tx.Query(ctx, `SELECT id FROM workspaces WHERE status IN ('draft', 'paper') AND id <> $1`, candidateID)
+	// Archive other passed draft candidates for the same instrument so the slot
+	// has a single winner; candidates for other instruments continue in parallel.
+	rows, err = tx.Query(ctx, `
+		SELECT w.id FROM workspaces w
+		WHERE w.status = 'draft' AND w.instrument = $1 AND w.id <> $2
+		  AND EXISTS (SELECT 1 FROM replay_tests rt WHERE rt.workspace_id = w.id AND rt.status = 'passed')`,
+		instrument, candidateID)
 	if err != nil {
 		return false, err
 	}
@@ -439,11 +533,6 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		if err := archiveWorkspaceTx(ctx, tx, id, now); err != nil {
 			return false, err
 		}
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE workspaces SET status = 'live', paused_at = NULL, pause_reason = ''
-		WHERE id = $1`, candidateID); err != nil {
-		return false, err
 	}
 	if err := pruneArchivedTx(ctx, tx); err != nil {
 		return false, err
@@ -476,7 +565,7 @@ func (g *Gateway) resumePausedLive(ctx context.Context, now time.Time) error {
 	}
 	var running int
 	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM forward_tests ft
+		SELECT count(*) FROM replay_tests ft
 		JOIN workspaces w ON w.id = ft.workspace_id
 		WHERE ft.status = 'running' AND w.status IN ('draft', 'paper')`).Scan(&running); err != nil {
 		return err
@@ -486,7 +575,7 @@ func (g *Gateway) resumePausedLive(ctx context.Context, now time.Time) error {
 	}
 	var passed int
 	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM forward_tests ft
+		SELECT count(*) FROM replay_tests ft
 		JOIN workspaces w ON w.id = ft.workspace_id
 		WHERE ft.status = 'passed' AND w.status IN ('draft', 'paper')`).Scan(&passed); err != nil {
 		return err
@@ -496,7 +585,7 @@ func (g *Gateway) resumePausedLive(ctx context.Context, now time.Time) error {
 	}
 	var finishedSincePause int
 	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM forward_tests
+		SELECT count(*) FROM replay_tests
 		WHERE created_at >= $1 AND finished_at IS NOT NULL
 		  AND status IN ('failed', 'timeout', 'cancelled')`, pausedAt).Scan(&finishedSincePause); err != nil {
 		return err

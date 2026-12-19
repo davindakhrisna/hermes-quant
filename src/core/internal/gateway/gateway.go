@@ -342,8 +342,9 @@ func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg Workspac
 
 	var id int64
 	err = tx.QueryRow(ctx, `
-		INSERT INTO workspaces (name, status, config_hash, created_by, clone_of)
-		VALUES ($1, 'draft', $2, $3, $4) RETURNING id`, name, hash, createdBy, cloneOf).Scan(&id)
+		INSERT INTO workspaces (name, status, config_hash, created_by, clone_of, instrument)
+		VALUES ($1, 'draft', $2, $3, $4, $5) RETURNING id`,
+		name, hash, createdBy, cloneOf, cfg.Instrument).Scan(&id)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return 0, ErrDuplicateConfig
@@ -361,9 +362,10 @@ func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg Workspac
 		return 0, err
 	}
 	now := g.now().UTC()
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO forward_tests (workspace_id, created_at, start_bar_ts, deadline_at)
-		VALUES ($1, $2, $2, $3)`, id, now, now.Add(ForwardTestDuration)); err != nil {
+	if _, err := prepareReplayTestTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
+		return 0, err
+	}
+	if err := startPaperTrackTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -381,8 +383,8 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var status string
-	if err := tx.QueryRow(ctx, `SELECT status FROM workspaces WHERE id = $1 FOR UPDATE`, id).Scan(&status); err != nil {
+	var status, instrument string
+	if err := tx.QueryRow(ctx, `SELECT status, instrument FROM workspaces WHERE id = $1 FOR UPDATE`, id).Scan(&status, &instrument); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -402,7 +404,7 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live' FOR UPDATE`).Scan(&currentLiveID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	// Promotion requires the entire account to be flat (Hard Invariant #1).
+	// Switching/promoting requires the entire account to be flat (Hard Invariant #1).
 	var openTotal int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&openTotal); err != nil {
 		return err
@@ -410,9 +412,39 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	if openTotal > 0 {
 		return ErrNotFlat
 	}
-
-	if currentLiveID != 0 {
-		if err := archiveWorkspaceTx(ctx, tx, currentLiveID, g.now().UTC()); err != nil {
+	now := g.now().UTC()
+	if currentLiveID != 0 && currentLiveID != id {
+		if instrument == "" {
+			_ = tx.QueryRow(ctx, `SELECT instrument FROM workspaces WHERE id = $2`, currentLiveID).Scan(&instrument)
+		}
+		var oldInstrument string
+		if err := tx.QueryRow(ctx, `SELECT instrument FROM workspaces WHERE id = $1`, currentLiveID).Scan(&oldInstrument); err != nil {
+			return err
+		}
+		var targetInstrument string
+		if err := tx.QueryRow(ctx, `SELECT c.instrument FROM workspace_configs c WHERE c.workspace_id = $1`, id).Scan(&targetInstrument); err != nil {
+			return err
+		}
+		if oldInstrument == targetInstrument {
+			if err := archiveWorkspaceTx(ctx, tx, currentLiveID, now); err != nil {
+				return err
+			}
+		} else if _, err := tx.Exec(ctx, `
+			UPDATE workspaces SET status = 'paper' WHERE id = $1`, currentLiveID); err != nil {
+			return err
+		}
+	}
+	if status == "draft" {
+		var oldSlot int64
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM workspaces
+			WHERE instrument = $1 AND status = 'paper' AND id <> $2
+			FOR UPDATE`, instrument, id).Scan(&oldSlot)
+		if err == nil {
+			if err := archiveWorkspaceTx(ctx, tx, oldSlot, now); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 	}
@@ -425,11 +457,23 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 		}
 		return err
 	}
-	// Manual activation overrides any unfinished forward test for this draft.
+	// Manual activation overrides any unfinished replay test for this draft.
+	var activeReplay int64
+	_ = tx.QueryRow(ctx, `
+		SELECT active_replay_test_id FROM replay_cursors
+		WHERE active_replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1 AND status = 'running')
+		LIMIT 1`, id).Scan(&activeReplay)
+	if activeReplay != 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE replay_cursors SET active_replay_test_id = NULL, updated_at = $2
+			WHERE active_replay_test_id = $1`, activeReplay, now); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE forward_tests
+		UPDATE replay_tests
 		SET status = 'cancelled', finished_at = $2, error = 'manual_activation_override'
-		WHERE workspace_id = $1 AND status = 'running'`, id, g.now().UTC()); err != nil {
+		WHERE workspace_id = $1 AND status = 'running'`, id, now); err != nil {
 		return err
 	}
 	if err := pruneArchivedTx(ctx, tx); err != nil {

@@ -58,7 +58,7 @@ def backtest(payload: dict) -> dict:
         raise ValueError(f"unknown family {family!r}")
     if not isinstance(params, dict):
         raise TypeError("params must be an object")
-    rows = core_client.bars(symbol, timeframe, limit)
+    rows = core_client.research_bars(symbol, timeframe, limit)
     if len(rows) < 50:
         raise ValueError(f"only {len(rows)} bars recorded")
     bars = [
@@ -122,7 +122,7 @@ def backtest_wfo(payload: dict) -> dict:
             "gate_reasons": ["synthetic_validation_failed", *report.errors],
         }
 
-    rows = core_client.bars(symbol, timeframe, limit)
+    rows = core_client.research_bars(symbol, timeframe, limit)
     if len(rows) < folds * 40:
         raise ValueError(f"only {len(rows)} bars recorded (need >= {folds * 40})")
     bars = [
