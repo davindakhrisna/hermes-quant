@@ -326,11 +326,12 @@ func (s *Server) backfillDataset(ctx context.Context, symbol, timeframe string) 
 		return errors.New("no bars available after backfill")
 	}
 	// 1 year of research history before the 3-year replay runway; if the broker
-	// has less depth, use the oldest 25% as research and the rest as replay.
+	// has less depth, keep a 90-day research history before the replay cursor
+	// (enough for M15/H1 research while leaving the remaining bars as replay).
 	cursor := maxTS.Add(-3 * 365 * 24 * time.Hour)
-	if !cursor.After(minTS) {
-		span := maxTS.Sub(minTS)
-		cursor = minTS.Add(span / 4).Truncate(time.Minute)
+	minResearch := minTS.Add(90 * 24 * time.Hour)
+	if cursor.Before(minResearch) {
+		cursor = minResearch.Truncate(time.Minute)
 	}
 	if !cursor.Before(maxTS) {
 		return errors.New("insufficient bar history for replay cursor")
