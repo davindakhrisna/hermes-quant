@@ -3,6 +3,7 @@ package recorder
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 
@@ -55,18 +56,53 @@ func (r *Recorder) Run(ctx context.Context, interval time.Duration) {
 
 // prune keeps the newest barsRetention bars per symbol and timeframe.
 func (r *Recorder) prune(ctx context.Context) {
-	_, err := r.pool.Exec(ctx, `
-		WITH ranked AS (
-			SELECT ctid,
-			       row_number() OVER (
-			           PARTITION BY symbol, timeframe ORDER BY ts DESC
-			       ) AS rn
-			FROM bars
-		)
-		DELETE FROM bars b USING ranked r
-		WHERE b.ctid = r.ctid AND r.rn > $1`, barsRetention)
+	rows, err := r.pool.Query(ctx, `
+		SELECT symbol, timeframe
+		FROM bars
+		GROUP BY symbol, timeframe
+		HAVING count(*) > $1`, barsRetention)
 	if err != nil {
-		log.Printf("recorder: prune: %v", err)
+		log.Printf("recorder: prune partitions: %v", err)
+		return
+	}
+	type partition struct{ symbol, timeframe string }
+	var partitions []partition
+	for rows.Next() {
+		var p partition
+		if err := rows.Scan(&p.symbol, &p.timeframe); err != nil {
+			rows.Close()
+			log.Printf("recorder: prune partitions scan: %v", err)
+			return
+		}
+		partitions = append(partitions, p)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		log.Printf("recorder: prune partitions rows: %v", err)
+		return
+	}
+	for _, p := range partitions {
+		var cutoff time.Time
+		err := r.pool.QueryRow(ctx, `
+			SELECT ts FROM bars
+			WHERE symbol = $1 AND timeframe = $2
+			ORDER BY ts DESC
+			OFFSET $3
+			LIMIT 1`, p.symbol, p.timeframe, barsRetention).Scan(&cutoff)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			log.Printf("recorder: prune cutoff %s/%s: %v", p.symbol, p.timeframe, err)
+			continue
+		}
+		if _, err := r.pool.Exec(ctx, `
+			DELETE FROM bars
+			WHERE symbol = $1 AND timeframe = $2 AND ts <= $3`,
+			p.symbol, p.timeframe, cutoff); err != nil {
+			log.Printf("recorder: prune delete %s/%s: %v", p.symbol, p.timeframe, err)
+		}
 	}
 }
 

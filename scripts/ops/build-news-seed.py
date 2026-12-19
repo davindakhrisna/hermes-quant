@@ -123,10 +123,22 @@ def main() -> int:
         "--csv", type=Path, default=None, help="use local CSV instead of downloading"
     )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--check", action="store_true", help="verify output matches without writing"
+    )
     args = parser.parse_args()
     payload = args.csv.read_bytes() if args.csv else download_csv()
     rows = parse_events(payload)
-    args.output.write_text(render_sql(rows), encoding="utf-8")
+    rendered = render_sql(rows)
+    if args.check:
+        if (
+            not args.output.exists()
+            or args.output.read_text(encoding="utf-8") != rendered
+        ):
+            raise SystemExit(f"{args.output} is out of date; rerun build-news-seed.py")
+        print(f"ok {args.output} events={len(rows)}")
+        return 0
+    args.output.write_text(rendered, encoding="utf-8")
     print(f"wrote {args.output} events={len(rows)} bytes={args.output.stat().st_size}")
     return 0
 
