@@ -56,12 +56,15 @@ func (r *Recorder) Run(ctx context.Context, interval time.Duration) {
 // prune keeps the newest barsRetention bars per symbol and timeframe.
 func (r *Recorder) prune(ctx context.Context) {
 	_, err := r.pool.Exec(ctx, `
-		DELETE FROM bars b
-		WHERE b.ts < (
-			SELECT same.ts FROM bars same
-			WHERE same.symbol = b.symbol AND same.timeframe = b.timeframe
-			ORDER BY same.ts DESC OFFSET $1 LIMIT 1
-		)`, barsRetention)
+		WITH ranked AS (
+			SELECT ctid,
+			       row_number() OVER (
+			           PARTITION BY symbol, timeframe ORDER BY ts DESC
+			       ) AS rn
+			FROM bars
+		)
+		DELETE FROM bars b USING ranked r
+		WHERE b.ctid = r.ctid AND r.rn > $1`, barsRetention)
 	if err != nil {
 		log.Printf("recorder: prune: %v", err)
 	}
