@@ -56,6 +56,25 @@ docker compose --profile hermes up -d
 
 The Hermes container supervises both the gateway and dashboard (`HERMES_DASHBOARD=1`). Run only one Hermes container per `/opt/data` volume.
 
+### Historical news calendar seed
+
+The replay gate is fail-closed on historical news coverage. Fresh databases get
+the pinned USD/All tier-1/2 ForexFactory calendar automatically from migration
+`027_seed_news_calendar.sql` (13,067 events, coverage `2007-01-01` through
+`2025-04-08`); no network fetch is needed at deploy time and existing volumes
+receive it once via the normal migration runner.
+
+To regenerate the embedded SQL from the pinned Hugging Face dataset (commit
+`5cf3d34732b7995b3bc455139495257e64b2e1b4`, verified SHA-256):
+
+```bash
+python3 scripts/ops/build-news-seed.py            # downloads + verifies + rewrites migration
+python3 scripts/ops/build-news-seed.py --csv path/to/forex_factory_cache.csv
+```
+
+Replay windows after `2025-04-08` still fail closed until a newer calendar
+source is imported.
+
 ## Execution Modes
 
 ### Autonomous mode (`auto`)
