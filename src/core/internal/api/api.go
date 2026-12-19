@@ -79,6 +79,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("POST /api/workspaces/{id}/activate", s.adminOnly(s.activate))
 	mux.HandleFunc("POST /api/workspaces/{id}/clone", s.adminOnly(s.cloneWorkspace))
+	mux.HandleFunc("POST /api/workspaces/{id}/trade-window", s.adminOnly(s.updateTradeWindow))
 	mux.HandleFunc("DELETE /api/workspaces/{id}", s.adminOnly(s.deleteWorkspace))
 	mux.HandleFunc("GET /api/forward-tests", s.listForwardTests)
 	mux.HandleFunc("POST /api/forward-tests/{id}/result", s.recordForwardTestResult)
@@ -1011,7 +1012,8 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT w.id, w.name, w.status, c.broker_symbol, c.timeframe, c.strategy_family, c.daily_dd_pct, w.created_by
+		SELECT w.id, w.name, w.status, c.broker_symbol, c.timeframe, c.strategy_family, c.daily_dd_pct, w.created_by,
+		       c.session_start_utc, c.session_end_utc
 		FROM workspaces w JOIN workspace_configs c ON c.workspace_id = w.id
 		ORDER BY w.id DESC LIMIT 50`)
 	if err != nil {
@@ -1022,15 +1024,16 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, 50)
 	for rows.Next() {
 		var id int64
-		var name, status, symbol, timeframe, family, createdBy string
+		var name, status, symbol, timeframe, family, createdBy, start, end string
 		var dailyDD float64
-		if err := rows.Scan(&id, &name, &status, &symbol, &timeframe, &family, &dailyDD, &createdBy); err != nil {
+		if err := rows.Scan(&id, &name, &status, &symbol, &timeframe, &family, &dailyDD, &createdBy, &start, &end); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		out = append(out, map[string]any{
 			"id": id, "name": name, "status": status, "symbol": symbol,
 			"timeframe": timeframe, "strategy_family": family, "daily_dd_pct": dailyDD, "created_by": createdBy,
+			"session_start_utc": start, "session_end_utc": end,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": out})

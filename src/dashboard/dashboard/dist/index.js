@@ -165,6 +165,13 @@
 			var confirmAction = confirmActionState[0];
 			var setConfirmAction = confirmActionState[1];
 
+			var windowEditState = React.useState(null);
+			var windowEdit = windowEditState[0];
+			var setWindowEdit = windowEditState[1];
+			var windowBusyState = React.useState(false);
+			var windowBusy = windowBusyState[0];
+			var setWindowBusy = windowBusyState[1];
+
 			var noticeState = React.useState({ text: "", danger: false });
 			var notice = noticeState[0];
 			var setNotice = noticeState[1];
@@ -523,6 +530,49 @@
 					})
 					.catch(function (err) {
 						flash("Clone failed: " + explainError(err), true);
+					});
+			}
+
+			function openTradeWindowEditor(w) {
+				setWindowEdit({
+					id: w.id,
+					name: w.name || "",
+					start: w.session_start_utc || "00:00",
+					end: w.session_end_utc || "00:00",
+				});
+			}
+
+			function saveTradeWindow(ev) {
+				ev.preventDefault();
+				if (!windowEdit) return;
+				setWindowBusy(true);
+				SDK.fetchJSON(API + "/workspaces/" + windowEdit.id + "/trade-window", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						session_start_utc: String(windowEdit.start || "").trim(),
+						session_end_utc: String(windowEdit.end || "").trim(),
+					}),
+				})
+					.then(function (res) {
+						flash(
+							"Trading window workspace #" +
+								windowEdit.id +
+								" updated to " +
+								(res && res.session_start_utc) +
+								"-" +
+								(res && res.session_end_utc) +
+								" UTC.",
+							false,
+						);
+						setWindowEdit(null);
+						reload();
+					})
+					.catch(function (err) {
+						flash("Window update failed: " + explainError(err), true);
+					})
+					.finally(function () {
+						setWindowBusy(false);
 					});
 			}
 
@@ -2403,7 +2453,7 @@
 											className: "text-text-secondary",
 											style: { fontSize: "12px" },
 										},
-										"Configs are immutable. Only one workspace may be live at a time, and activation requires a flat account.",
+										"Configs are immutable except the UTC trading session window. Only one workspace may be live at a time, and activation requires a flat account.",
 									),
 								]),
 								h(
@@ -2681,6 +2731,90 @@
 										],
 									)
 								: null,
+							windowEdit
+								? h(
+										"form",
+										{
+											key: "window-edit",
+											onSubmit: saveTradeWindow,
+											className: "q-callout",
+											style: {
+												display: "flex",
+												flexDirection: "column",
+												gap: "10px",
+											},
+										},
+										[
+											h(
+												"div",
+												{ key: "wt", className: "q-step-title" },
+												"Edit trading window — workspace #" +
+													windowEdit.id +
+													(windowEdit.name ? " " + windowEdit.name : ""),
+											),
+											h("div", { key: "wg", className: "q-form-grid" }, [
+												h(
+													"label",
+													{ key: "ws", className: "q-field" },
+													"Session start (UTC)",
+													h("input", {
+														className: "q-input",
+														placeholder: "14:00",
+														value: windowEdit.start,
+														onChange: function (e) {
+															setWindowEdit(
+																Object.assign({}, windowEdit, {
+																	start: e.target.value,
+																}),
+															);
+														},
+													}),
+												),
+												h(
+													"label",
+													{ key: "we", className: "q-field" },
+													"Session end (UTC)",
+													h("input", {
+														className: "q-input",
+														placeholder: "20:00",
+														value: windowEdit.end,
+														onChange: function (e) {
+															setWindowEdit(
+																Object.assign({}, windowEdit, {
+																	end: e.target.value,
+																}),
+															);
+														},
+													}),
+												),
+											]),
+											h("div", { key: "wa", className: "q-actions" }, [
+												h(
+													"button",
+													{
+														key: "save",
+														type: "submit",
+														className: "q-btn q-btn-primary",
+														disabled: windowBusy,
+													},
+													windowBusy ? "Saving..." : "Save window",
+												),
+												h(
+													"button",
+													{
+														key: "cancel",
+														type: "button",
+														className: "q-btn q-btn-ghost",
+														onClick: function () {
+															setWindowEdit(null);
+														},
+													},
+													"Cancel",
+												),
+											]),
+										],
+									)
+								: null,
 							wsList.length
 								? h(
 										"div",
@@ -2699,6 +2833,11 @@
 														"th",
 														{ key: "sym", className: "text-text-secondary" },
 														"Symbol / TF",
+													),
+													h(
+														"th",
+														{ key: "win", className: "text-text-secondary" },
+														"Window UTC",
 													),
 													h(
 														"th",
@@ -2744,6 +2883,14 @@
 															"td",
 															{ key: "sym" },
 															w.symbol + " " + w.timeframe,
+														),
+														h(
+															"td",
+															{ key: "win" },
+															(w.session_start_utc || "-") +
+																"–" +
+																(w.session_end_utc || "-") +
+																" UTC",
 														),
 														h(
 															"td",
@@ -2822,11 +2969,28 @@
 																			h(
 																				"button",
 																				{
+																					key: "window",
+																					type: "button",
+																					className: "q-btn q-btn-ghost",
+																					disabled: w.status === "archived",
+																					title:
+																						w.status === "archived"
+																							? "Archived workspaces keep their historical trading window"
+																							: "Edit UTC trading session window in place",
+																					onClick: function () {
+																						openTradeWindowEditor(w);
+																					},
+																				},
+																				"Edit window",
+																			),
+																			h(
+																				"button",
+																				{
 																					key: "clone",
 																					type: "button",
 																					className: "q-btn q-btn-ghost",
 																					title:
-																						"Clone this immutable config into a new draft with lineage (gets its own forward test)",
+																						"Clone this config into a new draft with lineage (gets its own forward test)",
 																					onClick: function () {
 																						cloneWorkspace(w.id);
 																					},

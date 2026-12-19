@@ -5,7 +5,7 @@ Single Docker Compose stack for a 24/7, single-account autonomous and Co-Pilot t
 ## Hard Invariants
 
 1. Exactly one live workspace at a time (enforced by Postgres partial unique index and order gateway).
-2. Workspace configuration is immutable; changes create a new draft workspace.
+2. Workspace configuration is immutable except the UTC trading session window, which can be edited in place from the dashboard; other changes create a new draft workspace.
 3. Account guardrails, live-order arming, workspace activation/deletion, and WhatsApp/Hermes connection verification are human-only (`CORE_ADMIN_TOKEN`); agent tools are read/propose-only on those paths. A deterministic core worker may auto-activate a draft only after its shadow forward test passes the code gate.
 4. Instrument metadata (`contract_size`, `tick_size`, `tick_value`, `volume_min/step/max`, swap, leverage) is read from MT5 at runtime; standard and cent accounts work without code changes.
 5. All internal schedules, bars, orders, and fills are stored in UTC.

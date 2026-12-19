@@ -13,7 +13,9 @@ trade-off.
 1. **Exactly one live workspace.** Postgres partial unique index, gateway check
    per order, promotion only when flat. Never allow a second order-sending
    workspace.
-2. **Workspace config is immutable.** Change means clone into a new workspace.
+2. **Workspace config is immutable, except the UTC trading session window.**
+   The human may edit `session_start_utc` / `session_end_utc` in place from the
+   dashboard; every other config change means clone into a new workspace.
    The RSI loop may create promoted drafts automatically; a human only chooses
    which workspace is live.
 3. **Guardrails are not agent-writable.** Daily/weekly/kill drawdown,

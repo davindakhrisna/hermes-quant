@@ -26,7 +26,7 @@ def _parse_ts(raw: str) -> int:
     value = str(raw or "").strip()
     if not value:
         raise ValueError("forward test start_bar_ts is required")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return int(parsed.timestamp())

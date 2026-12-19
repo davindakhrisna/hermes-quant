@@ -206,6 +206,11 @@ def clone_workspace(workspace_id: int) -> dict:
     return _post(f"/api/workspaces/{workspace_id}/clone", {})
 
 
+@router.post("/workspaces/{workspace_id}/trade-window")
+def update_trade_window(workspace_id: int, payload: dict) -> dict:
+    return _post(f"/api/workspaces/{workspace_id}/trade-window", dict(payload or {}))
+
+
 @router.get("/forward-tests")
 def forward_tests() -> dict:
     return _get("/api/forward-tests?status=all")
