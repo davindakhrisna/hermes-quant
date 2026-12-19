@@ -281,6 +281,10 @@ func (s *Server) backfillDataset(ctx context.Context, symbol, timeframe string) 
 	for chunk := 0; chunk < 200; chunk++ {
 		bars, err := s.market.BarsFrom(ctx, symbol, timeframe, chunkSize, false, startPos)
 		if err != nil {
+			if total > 0 {
+				log.Printf("replay backfill %s/%s stopped at available history (start_pos=%d): %v", symbol, timeframe, startPos, err)
+				break
+			}
 			return fmt.Errorf("bridge chunk start_pos=%d: %w", startPos, err)
 		}
 		if len(bars) == 0 {
