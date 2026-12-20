@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from engine import Bar, Costs, run
-from simulation import news_blackout_windows, schedule_block_entry
+from simulation import news_blackout_windows, schedule_block_entry, simulate
 
 
 class ConstantLong:
@@ -77,6 +78,37 @@ class ParallelReplayTests(unittest.TestCase):
         self.assertLessEqual(len(result.trades), 1)
         for trade in result.trades:
             self.assertLessEqual(trade.exit_ts, bars[6].ts)
+
+    def test_paper_simulation_can_ignore_weekend_holding(self) -> None:
+        # Saturday 2026-12-19 12:00 UTC, inside the weekend block window.
+        saturday = 1797672000
+        bars = [
+            Bar(ts=saturday + i * 900, open=100, high=102, low=98, close=100, volume=1)
+            for i in range(12)
+        ]
+        workspace = {
+            "strategy_family": "donchian-breakout",
+            "params": {},
+            "session_start_utc": "00:00",
+            "session_end_utc": "23:59",
+        }
+        profile = {
+            "no_weekend_holding": True,
+            "no_overnight_holding": False,
+            "max_risk_pct": 0.5,
+        }
+        with mock.patch("simulation.make_strategy", return_value=ConstantLong()):
+            gated = simulate(workspace, profile, bars, Costs(), start_ts=saturday - 1)
+            paper = simulate(
+                workspace,
+                profile,
+                bars,
+                Costs(),
+                start_ts=saturday - 1,
+                ignore_weekend_holding=True,
+            )
+        self.assertEqual(len(gated.trades), 0)
+        self.assertGreater(len(paper.trades), 0)
 
 
 if __name__ == "__main__":

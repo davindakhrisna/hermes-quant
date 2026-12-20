@@ -195,13 +195,16 @@ def simulate(
     news_windows: Sequence[tuple[int, int]] = (),
     macro_series: Sequence[dict | None] | None = None,
     initial_equity: float = 10_000.0,
+    ignore_weekend_holding: bool = False,
 ) -> Result:
     family = str(workspace.get("strategy_family") or "donchian-breakout")
     params = workspace.get("params") or {}
     strategy = make_strategy(params, family)
     spec = parse_strategy_spec(params, family)
     risk_pct = effective_risk_pct(workspace, profile)
-    no_weekend = bool(profile.get("no_weekend_holding"))
+    no_weekend = (
+        False if ignore_weekend_holding else bool(profile.get("no_weekend_holding"))
+    )
     no_overnight = bool(profile.get("no_overnight_holding"))
 
     def block_entry(ts: int) -> bool:
