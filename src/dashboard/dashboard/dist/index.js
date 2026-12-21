@@ -568,6 +568,7 @@
 						h(
 							Card,
 							{
+								className: "q-gate-panel",
 								title: "R-Gate live verdict",
 								sub: "Unified ledger: historical paper + pre-live paper + live execution.",
 								actions: h(
@@ -1412,7 +1413,7 @@
 											"tr",
 											null,
 											h("th", null, "Workspace"),
-											h("th", null, "Canonical / broker"),
+											h("th", null, "Canonical"),
 											h("th", null, "TF"),
 											h("th", null, "Family"),
 											h("th", null, "Status"),
@@ -3160,86 +3161,81 @@
 			else
 				content = h(SystemView, { rev: rev, reload: reload, notify: notify });
 
+			var statusItems = [
+				{
+					label: "Execution",
+					value: live ? "Live slot #" + st.live_workspace_id : "No live slot",
+					tone: live ? "q-pos" : "q-muted",
+					dot: true,
+				},
+				{
+					label: "System",
+					value: st.halted ? "Halted" : "Running",
+					tone: st.halted ? "q-neg" : "q-pos",
+				},
+				{
+					label: "Orders",
+					value: s.allow_live ? "Enabled" : "Locked",
+					tone: s.allow_live ? "q-pos" : "q-warn",
+				},
+				{ label: "Equity", value: num(st.equity, 2), tone: "" },
+				{
+					label: "Day P&L",
+					value: signed(st.day_pnl, 2),
+					tone: Number(st.day_pnl) >= 0 ? "q-pos" : "q-neg",
+				},
+				{
+					label: "Closed trades",
+					value: num((summary.data && summary.data.trades) || 0, 0),
+					tone: "",
+				},
+			];
+
 			return h(
 				"div",
 				{
 					className: "q-root",
-					style: { color: "var(--midground-base, var(--midground))" },
+					style: {
+						color:
+							"var(--dt-foreground, var(--midground-base, var(--midground)))",
+					},
 				},
 				h(
 					"div",
 					{ className: "q-shell" },
 					h(
 						"header",
-						{ className: "q-topbar" },
+						{ className: "q-masthead" },
 						h(
 							"div",
 							{ className: "q-brand" },
 							h(
 								"div",
-								{ className: "q-brand-kicker" },
-								"Hermes Quant Terminal",
-							),
-							h(
-								"h1",
-								{ className: "q-brand-title" },
-								"Autonomous multi-instrument control",
+								{ className: "q-brand-mark", "aria-hidden": "true" },
+								h(
+									"svg",
+									{
+										viewBox: "0 0 100 100",
+										width: "20",
+										height: "20",
+										fill: "currentColor",
+										focusable: "false",
+									},
+									h("path", {
+										d: "M52.5714 55H57.7143V34.4286H52.5714V29.2857H47.4286V34.4286H42.2857V55H47.4286V60.1429H52.5714V55ZM47.4286 70.4286H37.1429V65.2857H32V24.1429H37.1429V19H62.8571V24.1429H68V65.2857H57.7143V70.4286H68V80.7143H52.5714V75.5714H47.4286V70.4286Z",
+									}),
+								),
 							),
 							h(
 								"div",
-								{ className: "q-brand-sub" },
-								"Canonical XAUUSD, USTEC, BTCUSD -> MT5 execution with deterministic gates and recursive improvement.",
-							),
-						),
-						h(
-							"div",
-							{ className: "q-status-row" },
-							h(
-								"span",
-								{
-									className: cls(
-										"q-chip",
-										live ? "q-chip-pos" : "q-chip-muted",
-									),
-								},
-								h("span", { className: "q-dot" }),
-								live ? "LIVE" : "NO LIVE SLOT",
-							),
-							h(
-								"span",
-								{
-									className: cls(
-										"q-chip",
-										st.halted ? "q-chip-neg" : "q-chip-pos",
-									),
-								},
-								st.halted ? "HALTED" : "RUNNING",
-							),
-							h(
-								"span",
-								{
-									className: cls(
-										"q-chip",
-										s.allow_live ? "q-chip-pos" : "q-chip-warn",
-									),
-								},
-								s.allow_live ? "ORDERS ENABLED" : "ORDERS LOCKED",
-							),
-							h("span", { className: "q-chip" }, "Equity " + num(st.equity, 2)),
-							h(
-								"span",
-								{
-									className: cls(
-										"q-chip",
-										Number(st.day_pnl) >= 0 ? "q-chip-pos" : "q-chip-neg",
-									),
-								},
-								"Day " + signed(st.day_pnl, 2),
-							),
-							h(
-								"span",
-								{ className: "q-chip" },
-								"Trades " + num((summary.data && summary.data.trades) || 0, 0),
+								{ className: "q-brand-copy" },
+								h("div", { className: "q-brand-kicker" }, "Hermes Quant"),
+								h("h1", { className: "q-brand-title" }, "Trading control room"),
+								h(
+									"div",
+									{ className: "q-brand-sub" },
+									"XAUUSD, USTEC and BTCUSD execution under deterministic gates and autonomous research.",
+								),
 							),
 						),
 						h(
@@ -3279,6 +3275,27 @@
 							),
 						),
 					),
+					h(
+						"div",
+						{
+							className: "q-status-ribbon",
+							role: "status",
+							"aria-label": "Account and execution status",
+						},
+						statusItems.map(function (item) {
+							return h(
+								"div",
+								{ key: item.label, className: "q-status-item" },
+								h("span", { className: "q-status-label" }, item.label),
+								h(
+									"span",
+									{ className: cls("q-status-value", item.tone) },
+									item.dot ? h("span", { className: "q-dot" }) : null,
+									item.value,
+								),
+							);
+						}),
+					),
 					h(Notice, {
 						notice: notice,
 						onClear: function () {
@@ -3291,28 +3308,32 @@
 							})
 						: null,
 					h(
-						"nav",
-						{ className: "q-tabs", "aria-label": "Quant sections" },
-						TABS.map(function (item) {
-							return h(
-								"button",
-								{
-									key: item.id,
-									type: "button",
-									className: cls(
-										"q-tab",
-										tab === item.id ? "q-tab-active" : "",
-									),
-									"aria-current": tab === item.id ? "page" : undefined,
-									onClick: function () {
-										setTab(item.id);
+						"div",
+						{ className: "q-workspace" },
+						h(
+							"nav",
+							{ className: "q-tabs", "aria-label": "Quant sections" },
+							TABS.map(function (item) {
+								return h(
+									"button",
+									{
+										key: item.id,
+										type: "button",
+										className: cls(
+											"q-tab",
+											tab === item.id ? "q-tab-active" : "",
+										),
+										"aria-current": tab === item.id ? "page" : undefined,
+										onClick: function () {
+											setTab(item.id);
+										},
 									},
-								},
-								item.label,
-							);
-						}),
+									item.label,
+								);
+							}),
+						),
+						h("main", { className: "q-content" }, content),
 					),
-					content,
 				),
 			);
 		}
