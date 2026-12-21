@@ -43,6 +43,28 @@ for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
         r"border-left(?:-color|-width|-style)?\s*:", body
     ):
         raise SystemExit("FAIL dashboard test: q-gate-panel still has border-left")
+
+scroll_ok = False
+list_ok = False
+sticky_ok = False
+for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+    if re.search(r"\.q-scroll(?![\w-])", selector):
+        if re.search(r"max-height\s*:\s*360px", body) and re.search(
+            r"overflow-y\s*:\s*auto", body
+        ):
+            scroll_ok = True
+        if re.search(r"position\s*:\s*sticky", body):
+            sticky_ok = True
+    if re.search(r"\.q-list(?![\w-])", selector) and re.search(
+        r"max-height\s*:", body
+    ) and re.search(r"overflow-y\s*:\s*auto", body):
+        list_ok = True
+if not scroll_ok:
+    raise SystemExit("FAIL dashboard test: q-scroll lacks bounded vertical scrolling")
+if not sticky_ok:
+    raise SystemExit("FAIL dashboard test: q-scroll table header is not sticky")
+if not list_ok:
+    raise SystemExit("FAIL dashboard test: q-list lacks bounded vertical scrolling")
 PY
 
 root=$(mktemp -d)
