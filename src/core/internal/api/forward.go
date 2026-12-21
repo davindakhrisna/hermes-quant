@@ -177,7 +177,7 @@ func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 	if statusFilter == "" {
 		statusFilter = "running"
 	}
-	where := "rt.status = 'running' AND w.status IN ('draft', 'paper')"
+	where := "rt.status = 'running' AND w.status IN ('draft', 'paper', 'live')"
 	orderLimit := "ORDER BY rt.id ASC"
 	if statusFilter != "running" {
 		where = "1=1"
