@@ -304,7 +304,8 @@ func (g *Gateway) PauseWorkspace(ctx context.Context, id int64, reason string) (
 func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error {
 	rows, err := g.pool.Query(ctx, `
 		SELECT id, workspace_id FROM replay_tests
-		WHERE status = 'running' AND window_end_ts + interval '10 days' <= $1`, now)
+		WHERE status = 'running'
+		  AND COALESCE(last_bar_ts, created_at) < $1 - interval '1 day'`, now)
 	if err != nil {
 		return err
 	}
@@ -340,15 +341,15 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_tests
 			SET status = 'timeout', finished_at = $2,
-			    reasons = '["insufficient_sample_180d"]'::jsonb,
-			    error = 'replay test exceeded its 180-day window without verdict'
+			    reasons = '["replay_worker_stalled"]'::jsonb,
+			    error = 'replay worker made no progress for 24 hours'
 			WHERE id = $1 AND status = 'running'`, e.testID, now); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
 		}
 		var status string
 		err = tx.QueryRow(ctx, `SELECT status FROM workspaces WHERE id = $1 FOR UPDATE`, e.workspaceID).Scan(&status)
-		if err == nil && (status == "draft" || status == "paper") {
+		if err == nil && status == "draft" {
 			if err := archiveWorkspaceTx(ctx, tx, e.workspaceID, now); err != nil {
 				_ = tx.Rollback(ctx)
 				return err
