@@ -8,4 +8,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 python -m unittest discover -s src/bridge -p "test_*.py"
 python -m unittest discover -s src/tools-plugin -p "test_*.py"
 find scripts -name '*.sh' -exec shellcheck {} +
+bash scripts/verify/check-theme.sh
+bash scripts/test/theme-check.sh
 docker compose --env-file .env.example config -q

@@ -38,7 +38,7 @@ for token in \
 	--portal-text-danger \
 	--dt-background \
 	--dt-foreground; do
-	grep -q "var($token" "$css" || {
+	grep -qE "^[[:space:]]*--q-[a-z0-9-]+:[^;]*var\(${token}[,)]" "$css" || {
 		echo "FAIL theme: style.css does not map Hermes token $token" >&2
 		exit 1
 	}

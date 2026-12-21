@@ -8,11 +8,17 @@
 
 <p align="center">
   <img src="docs/screenshots/quant-overview-light.png" alt="Hermes Quant dashboard in light theme" width="860">
+  <br>
+  <sub>Light theme</sub>
 </p>
 
 <p align="center">
   <img src="docs/screenshots/quant-overview-dark.png" alt="Hermes Quant dashboard in dark theme with an accent color" width="860">
+  <br>
+  <sub>Dark theme with a custom accent</sub>
 </p>
+
+The Quant dashboard inherits Hermes' active theme, so light/dark mode and accent color changes repaint it automatically.
 
 ## How it works
 
