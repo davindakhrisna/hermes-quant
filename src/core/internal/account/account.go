@@ -69,6 +69,75 @@ func (s *Syncer) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
+// BrokerAccountChanged reports whether the broker account identity differs
+// from the stored binding. An unbound legacy row with prior synced state is
+// treated as changed so switching accounts fails closed.
+func BrokerAccountChanged(
+	storedLogin *int64,
+	storedServer string,
+	login int64,
+	server string,
+	hasPriorState bool,
+) bool {
+	server = strings.TrimSpace(server)
+	if storedLogin == nil || *storedLogin <= 0 || strings.TrimSpace(storedServer) == "" {
+		return hasPriorState
+	}
+	return *storedLogin != login || strings.TrimSpace(storedServer) != server
+}
+
+func (s *Syncer) handleBrokerAccountChange(
+	ctx context.Context,
+	acc market.Account,
+	storedLogin *int64,
+	storedServer string,
+	now time.Time,
+) error {
+	oldLabel := "unbound"
+	if storedLogin != nil && *storedLogin > 0 {
+		oldLabel = fmt.Sprintf("%d@%s", *storedLogin, strings.TrimSpace(storedServer))
+	}
+	server := strings.TrimSpace(acc.Server)
+	reason := fmt.Sprintf(
+		"broker account changed %s -> %d@%s; baselines reset and live trading locked",
+		oldLabel, acc.Login, server,
+	)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		UPDATE accounts
+		SET broker_login = $1, broker_server = $2,
+		    currency = COALESCE(NULLIF($3, ''), currency),
+		    equity = $4, balance = $5, initial_equity = $4,
+		    day_start_equity = $4, day_start_at = $6, day_pnl = 0,
+		    week_start_equity = $4, week_start_at = $6, peak_equity = $4,
+		    flow_cursor_ticket = NULL, halted = true
+		WHERE id = 1`,
+		acc.Login, server, acc.Currency, acc.Equity, acc.Balance, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO halts (reason, source) VALUES ($1, 'broker-account')`, reason); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE account_guardrails SET allow_live = false, updated_at = now()
+		WHERE account_id = 1`); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	log.Printf("account: %s", reason)
+	if err := CloseAll(ctx, s.client); err != nil {
+		return fmt.Errorf("account: close positions after broker switch: %w", err)
+	}
+	return nil
+}
+
 // SyncOnce mirrors broker equity into Postgres and trips the kill switch when
 // the day drawdown crosses the configured limit. It is idempotent.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
@@ -88,10 +157,16 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	var initialEquity *float64
 	var flowCursor *int64
 	var dayAt, weekAt *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT halted, initial_equity, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity, balance, flow_cursor_ticket
+	var storedLogin *int64
+	var storedServer string
+	if err := s.pool.QueryRow(ctx, `SELECT halted, initial_equity, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity, balance, flow_cursor_ticket, broker_login, broker_server
 		FROM accounts WHERE id = 1`).
-		Scan(&halted, &initialEquity, &dayStart, &dayAt, &weekStart, &weekAt, &peak, &prevBalance, &flowCursor); err != nil {
+		Scan(&halted, &initialEquity, &dayStart, &dayAt, &weekStart, &weekAt, &peak, &prevBalance, &flowCursor, &storedLogin, &storedServer); err != nil {
 		return err
+	}
+	hasPriorState := initialEquity != nil || prevBalance != 0 || flowCursor != nil
+	if BrokerAccountChanged(storedLogin, storedServer, acc.Login, acc.Server, hasPriorState) {
+		return s.handleBrokerAccountChange(ctx, acc, storedLogin, storedServer, now)
 	}
 	initEq := acc.Equity
 	if initialEquity != nil && *initialEquity > 0 {
@@ -148,22 +223,26 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if dayRolled {
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
 			currency = COALESCE(NULLIF($3, ''), currency),
+			broker_login = $11, broker_server = $12,
 			initial_equity = $9,
 			day_start_equity = $4, day_start_at = $5, day_pnl = 0,
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
 			flow_cursor_ticket = $10 WHERE id = 1`,
-			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor); err != nil {
+			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor,
+			acc.Login, strings.TrimSpace(acc.Server)); err != nil {
 			return err
 		}
 	} else {
 		// Do not clobber day_pnl updated concurrently by RecordCloseWithCosts.
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
 			currency = COALESCE(NULLIF($3, ''), currency),
+			broker_login = $11, broker_server = $12,
 			initial_equity = $9,
 			day_start_equity = $4, day_start_at = $5,
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
 			flow_cursor_ticket = $10 WHERE id = 1`,
-			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor); err != nil {
+			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor,
+			acc.Login, strings.TrimSpace(acc.Server)); err != nil {
 			return err
 		}
 	}

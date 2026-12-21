@@ -44,25 +44,40 @@ for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
     ):
         raise SystemExit("FAIL dashboard test: q-gate-panel still has border-left")
 
+def bounded_height(body):
+    match = re.search(r"max-height\s*:\s*([^;]+)", body)
+    if not match:
+        return False
+    value = match.group(1).strip().lower()
+    if value == "none":
+        return False
+    length = re.fullmatch(r"(-?[0-9]+(?:\.[0-9]+)?)\s*(?:px|rem|em|vh|%)?", value)
+    return bool(length and float(length.group(1)) > 0)
+
+
 scroll_ok = False
 list_ok = False
 sticky_ok = False
 for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
     if re.search(r"\.q-scroll(?![\w-])", selector):
-        if re.search(r"max-height\s*:\s*360px", body) and re.search(
-            r"overflow-y\s*:\s*auto", body
-        ):
+        if bounded_height(body) and re.search(r"overflow-y\s*:\s*auto", body):
             scroll_ok = True
-        if re.search(r"position\s*:\s*sticky", body):
+        if (
+            re.search(r"\.q-scroll(?![\w-])[^{}]*\bth\b", selector)
+            and re.search(r"position\s*:\s*sticky", body)
+            and re.search(r"(?:^|;)\s*top\s*:\s*0(?:px|rem|em)?\s*(?:;|$)", body)
+        ):
             sticky_ok = True
-    if re.search(r"\.q-list(?![\w-])", selector) and re.search(
-        r"max-height\s*:", body
-    ) and re.search(r"overflow-y\s*:\s*auto", body):
+    if (
+        re.search(r"\.q-list(?![\w-])", selector)
+        and bounded_height(body)
+        and re.search(r"overflow-y\s*:\s*auto", body)
+    ):
         list_ok = True
 if not scroll_ok:
     raise SystemExit("FAIL dashboard test: q-scroll lacks bounded vertical scrolling")
 if not sticky_ok:
-    raise SystemExit("FAIL dashboard test: q-scroll table header is not sticky")
+    raise SystemExit("FAIL dashboard test: q-scroll table header is not sticky at top: 0")
 if not list_ok:
     raise SystemExit("FAIL dashboard test: q-list lacks bounded vertical scrolling")
 PY

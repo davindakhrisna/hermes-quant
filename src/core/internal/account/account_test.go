@@ -5,6 +5,36 @@ import (
 	"time"
 )
 
+func TestBrokerAccountChanged(t *testing.T) {
+	login := int64(11982532)
+	cases := []struct {
+		name          string
+		storedLogin   *int64
+		storedServer  string
+		login         int64
+		server        string
+		hasPriorState bool
+		want          bool
+	}{
+		{"fresh account binds silently", nil, "", 11982532, "FundedNext-Server", false, false},
+		{"legacy unbound account with prior state fails closed", nil, "", 11982532, "FundedNext-Server", true, true},
+		{"same account", &login, "FundedNext-Server", 11982532, " FundedNext-Server ", true, false},
+		{"different login after prop switch", &login, "Exness-MT5Trial6", 11982532, "FundedNext-Server", true, true},
+		{"different server same login", &login, "Old-Server", 11982532, "FundedNext-Server", true, true},
+		{"blank stored server fails closed", &login, "  ", 11982532, "FundedNext-Server", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BrokerAccountChanged(
+				tc.storedLogin, tc.storedServer, tc.login, tc.server, tc.hasPriorState,
+			)
+			if got != tc.want {
+				t.Fatalf("BrokerAccountChanged() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTradingDayStartBoundariesAndDst(t *testing.T) {
 	for _, month := range []time.Month{time.January, time.July} {
 		beforeOpen := time.Date(2026, month, 15, 6, 59, 0, 0, time.UTC)

@@ -29,6 +29,7 @@ The Quant dashboard inherits Hermes' active theme, so light/dark mode and accent
 - **Runtime broker facts.** Contract size, tick value/size, swap and volume limits come from MT5 at runtime, so standard and cent accounts work without code changes.
 - **Everything in UTC and R.** Schedules, bars, orders and fills are stored in UTC; performance is measured in R-multiples so position sizing changes never invalidate a sample.
 - **Hermes-native UI.** The Quant dashboard is a Hermes plugin, inherits the active Hermes theme, and proxies to `core` internally. `core` publishes no host port.
+- **Broker account identity.** The account row binds to the broker `login@server`. A broker account change (or an unbound legacy row with prior synced state) resets drawdown baselines, halts the account and locks live trading until a human reviews guardrails and re-arms it.
 
 ## Quick start
 
