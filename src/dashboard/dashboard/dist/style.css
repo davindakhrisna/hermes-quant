@@ -78,20 +78,7 @@
 .q-brand {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
   min-width: 0;
-}
-
-.q-brand-mark {
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border: 1px solid var(--q-border-strong);
-  border-radius: calc(var(--q-radius) * 0.35);
-  background: var(--q-accent-soft);
-  color: var(--q-primary-solid);
 }
 
 .q-brand-copy {
@@ -469,7 +456,6 @@
 .q-gate-panel {
   padding: 17px 19px 18px;
   border: 1px solid var(--q-border);
-  border-left: 3px solid var(--q-primary);
   border-radius: calc(var(--q-radius) * 0.55);
   background: var(--q-surface);
 }
@@ -912,11 +898,6 @@
 @media (max-width: 640px) {
   .q-masthead {
     padding-bottom: 14px;
-  }
-
-  .q-brand-mark {
-    width: 32px;
-    height: 32px;
   }
 
   .q-actions {

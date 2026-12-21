@@ -3211,26 +3211,9 @@
 							{ className: "q-brand" },
 							h(
 								"div",
-								{ className: "q-brand-mark", "aria-hidden": "true" },
-								h(
-									"svg",
-									{
-										viewBox: "0 0 100 100",
-										width: "20",
-										height: "20",
-										fill: "currentColor",
-										focusable: "false",
-									},
-									h("path", {
-										d: "M52.5714 55H57.7143V34.4286H52.5714V29.2857H47.4286V34.4286H42.2857V55H47.4286V60.1429H52.5714V55ZM47.4286 70.4286H37.1429V65.2857H32V24.1429H37.1429V19H62.8571V24.1429H68V65.2857H57.7143V70.4286H68V80.7143H52.5714V75.5714H47.4286V70.4286Z",
-									}),
-								),
-							),
-							h(
-								"div",
 								{ className: "q-brand-copy" },
 								h("div", { className: "q-brand-kicker" }, "Hermes Quant"),
-								h("h1", { className: "q-brand-title" }, "Trading control room"),
+								h("h1", { className: "q-brand-title" }, "Quant Control"),
 								h(
 									"div",
 									{ className: "q-brand-sub" },
