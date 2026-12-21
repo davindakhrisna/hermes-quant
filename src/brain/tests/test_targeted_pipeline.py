@@ -38,6 +38,17 @@ class OptimizerGateBoundaryTests(unittest.TestCase):
             mutated[key] = below
             self.assertFalse(optimizer._passed(mutated, thresholds), key)
 
+    def test_optimizer_waits_for_bootstrap_marker(self) -> None:
+        class FakeCore:
+            def state(self):
+                return {"bootstrap_ready": False}
+
+            def canonical_symbols(self):
+                raise AssertionError("canonical_symbols called before bootstrap")
+
+        with mock.patch.object(optimizer, "core_client", FakeCore()):
+            self.assertEqual(optimizer.poll_once(), 0)
+
     def test_replay_runway_boundary_skips_before_research(self) -> None:
         latest = datetime(2026, 12, 21, tzinfo=UTC)
 

@@ -227,6 +227,7 @@ type StateView struct {
 	OpenPositions   int     `json:"open_positions"`
 	Trades          int     `json:"trades"`
 	GateTarget      int     `json:"gate_target"`
+	BootstrapReady  bool    `json:"bootstrap_ready"`
 	Paused          bool    `json:"paused"`
 	PauseReason     string  `json:"pause_reason,omitempty"`
 }
@@ -790,6 +791,10 @@ func (g *Gateway) State(ctx context.Context) (StateView, error) {
 		return v, err
 	}
 	if err := g.pool.QueryRow(ctx, `SELECT equity, day_pnl, halted FROM accounts WHERE id = 1`).Scan(&v.Equity, &v.DayPnL, &v.Halted); err != nil {
+		return v, err
+	}
+	if err := g.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM bootstrap_markers WHERE name = 'default-paper-slots')`).Scan(&v.BootstrapReady); err != nil {
 		return v, err
 	}
 	if v.LiveWorkspaceID != 0 {

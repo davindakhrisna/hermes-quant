@@ -6,10 +6,13 @@ import os
 import threading
 import time
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import core_client
 import simulation
-from engine import Bar, Costs
+
+if TYPE_CHECKING:
+    import engine
 
 INTERVAL_SECONDS = float(os.environ.get("OPTIMIZER_INTERVAL", "20"))
 WINDOW_SECONDS = 180 * 24 * 3600
@@ -312,7 +315,9 @@ def _parse_ts(value) -> float:
         return 0.0
 
 
-def _costs_for(symbol: str, info: dict) -> Costs:
+def _costs_for(symbol: str, info: dict) -> engine.Costs:
+    import engine
+
     spread = 0.0
     try:
         tick = core_client.price(symbol)
@@ -321,12 +326,14 @@ def _costs_for(symbol: str, info: dict) -> Costs:
         spread = 0.0
     tick_size = float(info.get("tick_size") or 0.0)
     tick_value = float(info.get("tick_value") or 0.0)
-    return Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+    return engine.Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
 
 
-def _bars(rows: list[dict]) -> list[Bar]:
+def _bars(rows: list[dict]) -> list[engine.Bar]:
+    import engine
+
     return [
-        Bar(
+        engine.Bar(
             ts=int(r["ts"]),
             open=float(r["open"]),
             high=float(r["high"]),
@@ -338,7 +345,7 @@ def _bars(rows: list[dict]) -> list[Bar]:
     ]
 
 
-def _windows(symbol: str, bars: list[Bar], timeframe: str) -> list[dict]:
+def _windows(symbol: str, bars: list[engine.Bar], timeframe: str) -> list[dict]:
     if len(bars) < 200:
         return []
     end_ts = bars[-1].ts
@@ -371,7 +378,7 @@ def _windows(symbol: str, bars: list[Bar], timeframe: str) -> list[dict]:
 def _evaluate_candidate(
     candidate: dict,
     windows: list[dict],
-    costs: Costs,
+    costs: engine.Costs,
     settings: dict,
     profile: dict,
     th: dict,
@@ -457,6 +464,15 @@ def _pending_replay(symbol: str) -> bool:
 
 
 def poll_once() -> int:
+    state_getter = getattr(core_client, "state", None)
+    if callable(state_getter):
+        try:
+            core_state = state_getter()
+        except (OSError, ValueError, KeyError, RuntimeError):
+            core_state = {}
+        if core_state.get("bootstrap_ready") is False:
+            print("optimizer: waiting for default paper slots bootstrap", flush=True)
+            return 0
     try:
         symbols = core_client.canonical_symbols()
         workspaces = core_client.workspaces()

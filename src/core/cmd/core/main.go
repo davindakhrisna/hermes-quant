@@ -85,6 +85,9 @@ func main() {
 			if seeded > 0 {
 				log.Printf("core: seeded %d default paper slots", seeded)
 			}
+			if err := gw.EnsureActiveSlotHistoricalPaper(ctx, time.Now().UTC()); err != nil {
+				return err
+			}
 			return nil
 		})
 	}

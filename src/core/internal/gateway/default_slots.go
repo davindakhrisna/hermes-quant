@@ -84,7 +84,10 @@ func buildDefaultPaperSlotConfigs(brokerSymbols map[string]string, dailyDD float
 // untouched. The marker prevents re-seeding after an operator deletes slots.
 func (g *Gateway) EnsureDefaultPaperSlots(ctx context.Context) (int, error) {
 	if !defaultPaperSlotsEnabled() {
-		return 0, nil
+		_, err := g.pool.Exec(ctx, `
+			INSERT INTO bootstrap_markers (name) VALUES ('default-paper-slots')
+			ON CONFLICT (name) DO NOTHING`)
+		return 0, err
 	}
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {
