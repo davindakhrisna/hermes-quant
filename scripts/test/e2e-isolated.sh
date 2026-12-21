@@ -52,6 +52,7 @@ docker run -d --rm --name "$CORE" --network "$NET" \
 	-e "DATABASE_URL=postgres://$USER:$PASS@postgres:5432/$DB?sslmode=disable" \
 	-e BROKER=http -e BRIDGE_URL=http://bridge:8090 \
 	-e ACCOUNT_EQUITY=10000 -e ACCOUNT_MODE=hedging \
+	-e DEFAULT_PAPER_SLOTS=0 \
 	"$CORE_IMAGE" >/dev/null
 if [[ -n "$EXEC_NET" && "$EXEC_NET" != "$NET" ]]; then
 	docker network connect "$EXEC_NET" "$CORE"

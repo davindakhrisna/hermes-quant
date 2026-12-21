@@ -107,6 +107,7 @@ services:
       - ACCOUNT_MODE=${ACCOUNT_MODE:-hedging}
       - KILL_DD_PCT=${KILL_DD_PCT:-20}
       - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:-}
+      - DEFAULT_PAPER_SLOTS=${DEFAULT_PAPER_SLOTS:-1}
     depends_on:
       postgres:
         condition: service_healthy

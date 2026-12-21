@@ -88,6 +88,7 @@ PY
 
 close_test_positions
 psql_t "TRUNCATE notifications, copilot_signals, replay_trades, replay_tests, replay_cursors, paper_trades, paper_tracks, knowledge_cards, proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
+psql_t "INSERT INTO bootstrap_markers (name) VALUES ('default-paper-slots') ON CONFLICT (name) DO NOTHING" >/dev/null
 psql_t "UPDATE whatsapp_config SET chat_id = '', verified = false, verified_at = NULL; UPDATE account_guardrails SET execution_mode = 'auto'" >/dev/null
 psql_t "UPDATE accounts SET day_pnl = 0, halted = false WHERE id = 1" >/dev/null
 psql_t "INSERT INTO replay_cursors (symbol, timeframe, replay_cursor_ts, realtime_cursor_ts, active_replay_test_id, updated_at)

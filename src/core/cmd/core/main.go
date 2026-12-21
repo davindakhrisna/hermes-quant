@@ -77,7 +77,16 @@ func main() {
 		syncFn = sync.SyncOnce
 		go sync.Run(runCtx, 30*time.Second)
 		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 10*time.Second)
-		go history.Bootstrap(runCtx, st.Pool, marketClient, nil)
+		go history.Bootstrap(runCtx, st.Pool, marketClient, func(ctx context.Context) error {
+			seeded, err := gw.EnsureDefaultPaperSlots(ctx)
+			if err != nil {
+				return err
+			}
+			if seeded > 0 {
+				log.Printf("core: seeded %d default paper slots", seeded)
+			}
+			return nil
+		})
 	}
 	go gw.RunForwardLifecycle(runCtx, 30*time.Second)
 

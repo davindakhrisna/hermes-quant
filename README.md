@@ -59,6 +59,7 @@ docker compose --profile hermes up -d
 1. Open `http://127.0.0.1:3000` (login: `CUSTOM_USER` / `PASSWORD`) and sign in to your broker in MT5. First boot takes 5 to 10 minutes.
 2. For `TRADING_MODE=NORMAL`, enable **Algo Trading** in MT5 so `order_send` is accepted. For `TRADING_MODE=HERETIC`, orders are entered through the terminal GUI and Algo Trading can stay off.
 3. Open the Quant dashboard at `http://127.0.0.1:9119/quant` (Hermes Webapp on port `HERMES_PORT`, default `9119`).
+4. On a fresh database the core seeds three paper slots once canonical symbols and M15 history are ready: BTCUSD (`donchian-breakout`), USTEC (`htf-trend-pullback`) and XAUUSD (`dv-zscore-regime`), marked `auto_generated`. They never go live automatically; if one degrades, RSI triggers a new candidate. Set `DEFAULT_PAPER_SLOTS=0` to disable the seed.
 
 Run only one Hermes container per `/opt/data` volume. The database ships with pinned news-calendar migrations; historical replay fails closed if a replay window has no news coverage.
 

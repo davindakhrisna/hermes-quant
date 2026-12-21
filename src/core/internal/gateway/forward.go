@@ -802,6 +802,13 @@ func (g *Gateway) RunForwardLifecycle(ctx context.Context, interval time.Duratio
 		if err := g.timeoutForwardTests(ctx, now); err != nil {
 			log.Printf("gateway: forward timeout: %v", err)
 		}
+		if seeded, err := g.EnsureDefaultPaperSlots(ctx); err != nil {
+			if !errors.Is(err, ErrDefaultSlotsPending) {
+				log.Printf("gateway: default paper slots: %v", err)
+			}
+		} else if seeded > 0 {
+			log.Printf("gateway: seeded %d default paper slots", seeded)
+		}
 		if err := g.EnsureActiveSlotHistoricalPaper(ctx, now); err != nil {
 			log.Printf("gateway: historical paper queue: %v", err)
 		}
