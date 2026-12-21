@@ -528,6 +528,10 @@ func thresholdsFromSnapshot(raw []byte) gate.Thresholds {
 	return t
 }
 
+func autoLiveEligible(allowLive, halted bool, openPositions int, executionMode string) bool {
+	return allowLive && !halted && openPositions == 0 && executionMode != "assist"
+}
+
 // TryAutoPromote consumes the best PASS replay candidate. A non-live
 // instrument's candidate replaces that instrument's paper slot immediately;
 // if the instrument is currently live it replaces live only after the account
@@ -665,7 +669,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
 				return false, err
 			}
-			autoLive = allowLive && !halted && open == 0 && executionMode != "assist"
+			autoLive = autoLiveEligible(allowLive, halted, open, executionMode)
 		}
 		if autoLive {
 			if _, err := tx.Exec(ctx, `
