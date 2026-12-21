@@ -251,6 +251,9 @@ def trade_payload(
                 "open_price": round(trade.entry, 6),
                 "close_price": round(trade.exit, 6),
                 "r_multiple": round(trade.r_multiple, 6),
+                "gross_r_multiple": round(
+                    getattr(trade, "gross_r_multiple", trade.r_multiple), 6
+                ),
                 "exit_reason": exit_reason,
                 "opened_at": int(trade.entry_ts),
                 "closed_at": int(trade.exit_ts),

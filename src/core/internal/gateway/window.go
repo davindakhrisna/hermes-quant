@@ -85,7 +85,7 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 		now := g.now().UTC()
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_cursors rc
-			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
 			    active_replay_test_id = NULL, updated_at = $3
 			FROM replay_tests rt
 			WHERE rc.symbol = $1 AND rc.timeframe = $2
@@ -102,8 +102,10 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 		if _, err := prepareReplayTestTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
 			return WorkspaceConfig{}, err
 		}
-		if err := startPaperTrackTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
-			return WorkspaceConfig{}, err
+		if status == "paper" {
+			if err := startPaperTrackTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
+				return WorkspaceConfig{}, err
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

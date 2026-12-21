@@ -162,6 +162,7 @@ func statusFor(err error) int {
 		errors.Is(err, gateway.ErrNotFlat),
 		errors.Is(err, gateway.ErrIntentConflict),
 		errors.Is(err, gateway.ErrDuplicateConfig),
+		errors.Is(err, gateway.ErrGateNotPassed),
 		errors.Is(err, gateway.ErrWorkspaceStatus):
 		return http.StatusConflict
 	default:
@@ -776,74 +777,16 @@ func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	th := gate.DefaultThresholds()
-	if err := s.pool.QueryRow(r.Context(), `
-		SELECT gate_target_trades, gate_min_expectancy_r, gate_min_profit_factor,
-		       gate_max_drawdown_r, gate_min_last50_r
-		FROM account_guardrails WHERE account_id = 1`).Scan(
-		&th.TargetTrades, &th.MinExpectancy, &th.MinProfitFactor,
-		&th.MaxDrawdownR, &th.MinLast50); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	rows, err := s.pool.Query(r.Context(), `
-		SELECT r_multiple, source FROM (
-			SELECT rt.r_multiple::double precision AS r_multiple,
-			       'historical_paper'::text AS source,
-			       rt.closed_at AS ts, rt.id AS tie
-			FROM replay_trades rt
-			JOIN replay_tests rtest ON rtest.id = rt.replay_test_id
-			WHERE rtest.workspace_id = $1 AND rtest.status <> 'cancelled'
-			UNION ALL
-			SELECT pt.r_multiple::double precision,
-			       'paper'::text,
-			       pt.closed_at, pt.id
-			FROM paper_trades pt
-			JOIN paper_tracks track ON track.id = pt.track_id
-			JOIN workspaces w ON w.id = track.workspace_id
-			WHERE track.workspace_id = $1 AND track.status = 'running'
-			  AND (w.status <> 'live' OR w.live_activated_at IS NULL
-			       OR pt.opened_at < w.live_activated_at)
-			UNION ALL
-			SELECT t.r_multiple::double precision,
-			       'live'::text,
-			       t.closed_at, t.id
-			FROM trades t
-			WHERE t.workspace_id = $1
-		) recent
-		ORDER BY ts DESC, tie DESC
-		LIMIT 5000`, wsID)
+	result, err := s.gw.EvaluateWorkspaceGate(r.Context(), wsID)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	defer rows.Close()
-	rs := make([]float64, 0, 256)
-	sources := map[string]int{"historical_paper": 0, "paper": 0, "live": 0}
-	for rows.Next() {
-		var rMultiple float64
-		var source string
-		if err := rows.Scan(&rMultiple, &source); err != nil {
-			writeErr(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		rs = append(rs, rMultiple)
-		if _, ok := sources[source]; ok {
-			sources[source]++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
-		rs[i], rs[j] = rs[j], rs[i]
-	}
-	verdict := gate.EvaluateWithThresholds(rs, th)
+	verdict := result.Verdict
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pass": verdict.Pass, "reasons": verdict.Reasons,
 		"metrics": verdict.Metrics, "target": verdict.Target,
-		"progress": verdict.Progress, "sources": sources,
+		"progress": verdict.Progress, "sources": result.Sources,
 	})
 }
 

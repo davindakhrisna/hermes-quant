@@ -16,6 +16,12 @@ Run these read-only tools before forming ANY opinion:
 4. `quant_macro_bias(instrument)` & `quant_market_snapshot(symbol, timeframe)` — read live VSI regime, DV-ZScore, KDAS AVWAP, spread-to-ATR drag, and macro/derivatives context.
 5. `quant_rag_search` with `card_types=["falsification_lesson"]` and `tickers=[instrument]` — **never re-propose a disproven idea**.
 
+### Cost vs Strategy Classification (Mandatory)
+- Before proposing a replacement, classify the failure using the execution diagnostics card: compare **gross** expectancy/PF (before spread/commission/swap) against **net**.
+- If gross clears the gate thresholds but net fails only because of spread/commission/swap → treat it as **operational cost drag**; do not replace the strategy solely for this failure—report/hold steady unless a higher-timeframe or structurally less cost-sensitive candidate is justified by evidence.
+- If gross expectancy/PF also fails, drawdown/consecutive losses are excessive, or the loss distribution shows regime/logic failure → classify as **strategy mismatch**; inspect the current strategy and current market snapshot, then decide whether to modify or replace it.
+- Failure lessons must describe runner execution behaviour (aggressiveness, trade frequency, direction bias, regime handling, cost sensitivity), never date-specific market causality like "market fell on date X because history says so".
+
 ### Data-Snooping / Anti-Cheating Rules (Mandatory)
 - Use only `quant_rsi_pending` packet context + `quant_backtest_wfo` / `quant_market_snapshot` which are server-bounded to the research cutoff; **never seek holdout bars, raw future bars, or failed replay trades/results**.
 - Do not tune on, inspect, or reuse another workspace's replay window. Every candidate advances the per-symbol/timeframe monotonic cursor; a rejected replay window is burned and cannot be retried with tweaked params.

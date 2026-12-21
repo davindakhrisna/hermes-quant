@@ -145,6 +145,17 @@ func (s *Server) switchLive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, errors.New("api: archived or killed workspace cannot become live"))
 		return
 	}
+	if status != "live" {
+		result, err := s.gw.EvaluateWorkspaceGate(r.Context(), body.WorkspaceID)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if !result.Verdict.Pass {
+			writeErr(w, http.StatusConflict, errors.New("api: workspace gate is not passed; live activation requires a passing gate"))
+			return
+		}
+	}
 	// Switching live flattens the current live workspace first. Any close error
 	// aborts the switch and leaves the old live workspace untouched.
 	closed, errs := s.flattenAllPositions(r.Context(), "live_switch_flatten")
@@ -247,14 +258,15 @@ func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 }
 
 type tradeInput struct {
-	Symbol     string  `json:"symbol"`
-	Side       string  `json:"side"`
-	OpenPrice  float64 `json:"open_price"`
-	ClosePrice float64 `json:"close_price"`
-	RMultiple  float64 `json:"r_multiple"`
-	ExitReason string  `json:"exit_reason"`
-	OpenedAt   int64   `json:"opened_at"`
-	ClosedAt   int64   `json:"closed_at"`
+	Symbol         string  `json:"symbol"`
+	Side           string  `json:"side"`
+	OpenPrice      float64 `json:"open_price"`
+	ClosePrice     float64 `json:"close_price"`
+	RMultiple      float64 `json:"r_multiple"`
+	GrossRMultiple float64 `json:"gross_r_multiple"`
+	ExitReason     string  `json:"exit_reason"`
+	OpenedAt       int64   `json:"opened_at"`
+	ClosedAt       int64   `json:"closed_at"`
 }
 
 func thresholdsFromRawProfile(raw []byte) gate.Thresholds {
@@ -308,14 +320,13 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 	var workspaceID int64
 	var profileSnapshot []byte
 	var symbol, timeframe string
-	var windowEnd time.Time
 	err = tx.QueryRow(r.Context(), `
-		SELECT rt.status, rt.workspace_id, rt.profile_snapshot, rt.window_end_ts,
+		SELECT rt.status, rt.workspace_id, rt.profile_snapshot,
 		       c.broker_symbol, c.timeframe
 		FROM replay_tests rt
 		JOIN workspace_configs c ON c.workspace_id = rt.workspace_id
 		WHERE rt.id = $1 FOR UPDATE OF rt`, testID).Scan(
-		&status, &workspaceID, &profileSnapshot, &windowEnd, &symbol, &timeframe)
+		&status, &workspaceID, &profileSnapshot, &symbol, &timeframe)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: replay test not found"))
@@ -340,10 +351,10 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		if _, err := tx.Exec(r.Context(), `
 			INSERT INTO replay_trades
 				(replay_test_id, seq, symbol, side, volume, open_price, close_price,
-				 pnl, r_multiple, exit_reason, opened_at, closed_at)
-			VALUES ($1, $2, $3, $4, 1, $5, $6, 0, $7, $8, to_timestamp($9), to_timestamp($10))`,
+				 pnl, r_multiple, gross_r_multiple, exit_reason, opened_at, closed_at)
+			VALUES ($1, $2, $3, $4, 1, $5, $6, 0, $7, $8, $9, to_timestamp($10), to_timestamp($11))`,
 			testID, seq, tr.Symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
-			tr.RMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
+			tr.RMultiple, tr.GrossRMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
@@ -396,13 +407,19 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		}
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE replay_cursors
-			SET replay_cursor_ts = GREATEST(replay_cursor_ts, $3),
+			SET replay_cursor_ts = GREATEST(replay_cursor_ts, COALESCE($3, replay_cursor_ts)),
 			    active_replay_test_id = CASE WHEN active_replay_test_id = $5 THEN NULL ELSE active_replay_test_id END,
 			    updated_at = $4
 			WHERE symbol = $1 AND timeframe = $2`,
-			symbol, timeframe, windowEnd, now, testID); err != nil {
+			symbol, timeframe, lastBar, now, testID); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
+		}
+		if finalStatus == "failed" {
+			if err := gateway.RecordReplayExecutionLearningTx(r.Context(), tx, workspaceID, testID, now); err != nil {
+				writeErr(w, http.StatusServiceUnavailable, err)
+				return
+			}
 		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
@@ -545,10 +562,10 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		if _, err := tx.Exec(r.Context(), `
 			INSERT INTO paper_trades
 				(track_id, seq, symbol, side, open_price, close_price, r_multiple,
-				 exit_reason, opened_at, closed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9), to_timestamp($10))`,
+				 gross_r_multiple, exit_reason, opened_at, closed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10), to_timestamp($11))`,
 			trackID, seq, tr.Symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
-			tr.RMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
+			tr.RMultiple, tr.GrossRMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}

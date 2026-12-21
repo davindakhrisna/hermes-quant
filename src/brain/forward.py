@@ -200,7 +200,10 @@ def _run_replay_test(test: dict, core) -> str | None:
     )
     trades = simulation.trade_payload(result, symbol, start, "replay")
     range_bars = [b for b in bars if start < b.ts <= end]
-    last_bar = range_bars[-1].ts if range_bars else start
+    if len(trades) >= target or result.failure_reason or result.target_reached:
+        last_bar = int(trades[-1]["closed_at"]) if trades else start
+    else:
+        last_bar = range_bars[-1].ts if range_bars else start
     complete = bool(
         len(trades) >= target
         or result.failure_reason

@@ -27,7 +27,7 @@ func PurgeWorkspaceTx(ctx context.Context, tx pgx.Tx, id int64) error {
 		"DELETE FROM proposals WHERE workspace_id = $1",
 		"UPDATE proposals SET created_workspace_id = NULL WHERE created_workspace_id = $1",
 		"DELETE FROM copilot_signals WHERE workspace_id = $1",
-		"UPDATE replay_cursors rc SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts), active_replay_test_id = NULL, updated_at = now() FROM replay_tests rt WHERE rt.workspace_id = $1 AND rt.status = 'running' AND rc.active_replay_test_id = rt.id",
+		"UPDATE replay_cursors rc SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)), active_replay_test_id = NULL, updated_at = now() FROM replay_tests rt WHERE rt.workspace_id = $1 AND rt.status = 'running' AND rc.active_replay_test_id = rt.id",
 		"DELETE FROM paper_trades WHERE track_id IN (SELECT id FROM paper_tracks WHERE workspace_id = $1)",
 		"DELETE FROM paper_tracks WHERE workspace_id = $1",
 		"DELETE FROM replay_trades WHERE replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1)",
@@ -164,6 +164,145 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 		cardID, title, summary, tickers, tags, sourceURL, verdict,
 		claims, []byte(`{}`), takeaways, boundaries, []string{},
 	)
+	return err
+}
+
+// RecordReplayExecutionLearningTx writes an execution-focused falsification
+// lesson when a historical paper run fails. It reports runner diagnostics
+// (cost drag vs strategy mismatch) without date-specific market claims or raw
+// holdout trade exposure.
+func RecordReplayExecutionLearningTx(ctx context.Context, tx pgx.Tx, workspaceID, replayTestID int64, now time.Time) error {
+	var profileSnapshot, reasonsJSON []byte
+	var name, instrument, symbol, timeframe, family string
+	err := tx.QueryRow(ctx, `
+		SELECT rt.profile_snapshot, rt.reasons, w.name, c.instrument,
+		       c.broker_symbol, c.timeframe, c.strategy_family
+		FROM replay_tests rt
+		JOIN workspaces w ON w.id = rt.workspace_id
+		JOIN workspace_configs c ON c.workspace_id = w.id
+		WHERE rt.id = $1 AND rt.workspace_id = $2`,
+		replayTestID, workspaceID).Scan(
+		&profileSnapshot, &reasonsJSON, &name, &instrument, &symbol, &timeframe, &family)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT r_multiple, gross_r_multiple, side FROM replay_trades
+		WHERE replay_test_id = $1 ORDER BY seq ASC`, replayTestID)
+	if err != nil {
+		return err
+	}
+	var rs, grossRs []float64
+	longs, shorts := 0, 0
+	for rows.Next() {
+		var r, grossR float64
+		var side string
+		if err := rows.Scan(&r, &grossR, &side); err != nil {
+			rows.Close()
+			return err
+		}
+		if grossR == 0 {
+			grossR = r
+		}
+		rs = append(rs, r)
+		grossRs = append(grossRs, grossR)
+		if side == "buy" {
+			longs++
+		} else if side == "sell" {
+			shorts++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	net := gate.Compute(rs)
+	gross := gate.Compute(grossRs)
+	th := thresholdsFromSnapshot(profileSnapshot)
+	grossPass := gross.N >= th.TargetTrades &&
+		gross.ExpectancyR >= th.MinExpectancy &&
+		gross.ProfitFactor >= th.MinProfitFactor &&
+		gross.MaxDrawdownR <= th.MaxDrawdownR &&
+		gross.Last50Expectancy >= th.MinLast50
+	class := "strategy_mismatch"
+	if net.N < th.TargetTrades {
+		class = "insufficient_sample"
+	} else if grossPass {
+		class = "operational_cost"
+	}
+	wins := 0
+	for _, r := range rs {
+		if r > 0 {
+			wins++
+		}
+	}
+	winRate := 0.0
+	if len(rs) > 0 {
+		winRate = 100 * float64(wins) / float64(len(rs))
+	}
+	streak, maxStreak := 0, 0
+	for _, r := range rs {
+		if r <= 0 {
+			streak++
+			if streak > maxStreak {
+				maxStreak = streak
+			}
+		} else {
+			streak = 0
+		}
+	}
+	costDrag := gross.ExpectancyR - net.ExpectancyR
+	reasonsText := string(reasonsJSON)
+	if len(reasonsText) > 400 {
+		reasonsText = reasonsText[:400] + "..."
+	}
+	verdict := "mixed"
+	if class == "strategy_mismatch" {
+		verdict = "contradicted"
+	}
+	cardID := fmt.Sprintf("exec-replay-%d", replayTestID)
+	title := fmt.Sprintf("Execution diagnostics: %s %s %s historical paper failed", family, symbol, timeframe)
+	summary := fmt.Sprintf(
+		"Runner execution failure classified as %s: n=%d (long=%d short=%d, WR=%.1f%%), net E=%.4fR PF=%.3f maxDD=%.2fR last50=%.4fR; gross E=%.4fR PF=%.3f (cost drag=%.4fR/trade); max consecutive losses=%d. Gate reasons: %s.",
+		class, net.N, longs, shorts, winRate, net.ExpectancyR, net.ProfitFactor,
+		net.MaxDrawdownR, net.Last50Expectancy, gross.ExpectancyR,
+		gross.ProfitFactor, costDrag, maxStreak, reasonsText)
+	claims, _ := json.Marshal([]string{
+		fmt.Sprintf("classification=%s", class),
+		fmt.Sprintf("family=%s symbol=%s timeframe=%s instrument=%s", family, symbol, timeframe, instrument),
+		fmt.Sprintf("net_sample n=%d expectancy_r=%.4f profit_factor=%.4f max_dd_r=%.4f last50_r=%.4f", net.N, net.ExpectancyR, net.ProfitFactor, net.MaxDrawdownR, net.Last50Expectancy),
+		fmt.Sprintf("gross_sample n=%d expectancy_r=%.4f profit_factor=%.4f max_dd_r=%.4f last50_r=%.4f", gross.N, gross.ExpectancyR, gross.ProfitFactor, gross.MaxDrawdownR, gross.Last50Expectancy),
+		fmt.Sprintf("execution_shape long=%d short=%d win_rate=%.2f max_consecutive_losses=%d cost_drag_r=%.4f", longs, shorts, winRate, maxStreak, costDrag),
+		fmt.Sprintf("gate_reasons=%s", reasonsText),
+	})
+	takeaways := []string{"Diagnostics describe simulated runner execution behaviour, not date-specific market causality."}
+	switch class {
+	case "operational_cost":
+		takeaways = append(takeaways, "Gross edge cleared the threshold but net failed after spread/commission/swap; treat as operational cost drag rather than automatic strategy replacement.")
+	case "insufficient_sample":
+		takeaways = append(takeaways, "Runner produced too few closed samples in the historical window; review trade frequency, aggressiveness, and session filters.")
+	default:
+		takeaways = append(takeaways, "Gross edge also failed or drawdown/streak risk is excessive; review aggressiveness, direction bias, and regime handling, then decide whether to modify or replace the strategy.")
+	}
+	takeawaysJSON, _ := json.Marshal(takeaways)
+	boundaries, _ := json.Marshal([]string{
+		"Execution diagnostics only; raw holdout bars and trade-by-trade data are not exposed through this card.",
+	})
+	tickers := []string{instrument}
+	tags := []string{"workspace/execution-failure", family, class}
+	sourceURL := fmt.Sprintf("quant://replay-test/%d", replayTestID)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO knowledge_cards
+			(card_id, card_type, title, summary, tickers, tags, source_url, source_grade,
+			 verdict, core_claims, fact_check, takeaways, boundaries, related_ids, published_at, status)
+		VALUES ($1, 'falsification_lesson', $2, $3, $4, $5, $6, 'B', $7, $8, $9, $10, $11, $12, $13, 'active')
+		ON CONFLICT DO NOTHING`,
+		cardID, title, summary, tickers, tags, sourceURL, verdict,
+		claims, []byte(`{}`), takeawaysJSON, boundaries, []string{}, now)
 	return err
 }
 
@@ -305,7 +444,7 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 	rows, err := g.pool.Query(ctx, `
 		SELECT id, workspace_id FROM replay_tests
 		WHERE status = 'running'
-		  AND COALESCE(last_bar_ts, created_at) < $1 - interval '1 day'`, now)
+		  AND COALESCE(last_bar_ts, created_at) < $1::timestamptz - interval '1 day'`, now)
 	if err != nil {
 		return err
 	}
@@ -331,7 +470,7 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_cursors rc
-			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
 			    active_replay_test_id = NULL, updated_at = $2
 			FROM replay_tests rt
 			WHERE rt.id = $1 AND rc.active_replay_test_id = rt.id`, e.testID, now); err != nil {
@@ -402,17 +541,18 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var testID, candidateID int64
-	var instrument string
+	var instrument, symbol, timeframe string
 	var snapshot []byte
 	err = tx.QueryRow(ctx, `
-		SELECT ft.id, ft.workspace_id, w.instrument, ft.profile_snapshot
+		SELECT ft.id, ft.workspace_id, w.instrument, c.broker_symbol, c.timeframe, ft.profile_snapshot
 		FROM replay_tests ft
 		JOIN workspaces w ON w.id = ft.workspace_id
+		JOIN workspace_configs c ON c.workspace_id = w.id
 		WHERE ft.status = 'passed' AND w.status = 'draft'
 		ORDER BY COALESCE((ft.metrics->>'expectancy_r')::double precision, -1e9) DESC,
 		         ft.finished_at ASC NULLS LAST, ft.id ASC
 		LIMIT 1
-		FOR UPDATE OF w`).Scan(&testID, &candidateID, &instrument, &snapshot)
+		FOR UPDATE OF w`).Scan(&testID, &candidateID, &instrument, &symbol, &timeframe, &snapshot)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -519,6 +659,9 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 			WHERE id = $1`, candidateID); err != nil {
 			return false, err
 		}
+	}
+	if err := startPaperTrackTx(ctx, tx, candidateID, symbol, timeframe, now); err != nil {
+		return false, err
 	}
 
 	// Archive other passed draft candidates for the same instrument so the slot

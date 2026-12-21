@@ -52,6 +52,7 @@ class Trade:
     target: float
     r_multiple: float
     costs: float
+    gross_r_multiple: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ def _close_position(
     net_move = gross_move - exit_spread
     # R is always normalized to INITIAL risk, not tightened BE/trailing stop!
     risk_price = abs(filled["entry"] - filled["initial_stop"])
+    cost_r = 0.0
     if risk_price > 0:
         if costs.tick_size > 0 and costs.tick_value > 0:
             risk_per_lot = (risk_price / costs.tick_size) * costs.tick_value
@@ -211,6 +213,7 @@ def _close_position(
         else:
             comm_swap_r = (2.0 * costs.commission + abs(costs.swap)) / risk_price
         r = (net_move / risk_price) - comm_swap_r
+        cost_r = costs.spread / risk_price + comm_swap_r
     else:
         r = 0.0
     risk_dollars = equity * (risk_pct / 100.0)
@@ -226,6 +229,7 @@ def _close_position(
             target=filled["target"],
             r_multiple=r,
             costs=costs.spread + 2.0 * costs.commission + abs(costs.swap),
+            gross_r_multiple=r + cost_r,
         )
     )
     result.equity.append(new_equity)

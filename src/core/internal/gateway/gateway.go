@@ -30,6 +30,7 @@ var (
 	ErrIntentConflict   = errors.New("gateway: idempotency key reused with a different payload")
 	ErrDuplicateConfig  = errors.New("gateway: a workspace with this config already exists")
 	ErrWorkspaceStatus  = errors.New("gateway: workspace status does not allow this action")
+	ErrGateNotPassed    = errors.New("gateway: workspace gate is not passed")
 )
 
 // GateTargetTrades is the sample window from the evaluation gate.
@@ -365,9 +366,6 @@ func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg Workspac
 	if _, err := prepareReplayTestTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
 		return 0, err
 	}
-	if err := startPaperTrackTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
-		return 0, err
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
@@ -396,6 +394,13 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	case "draft", "paper":
 	default:
 		return ErrWorkspaceStatus
+	}
+	gateResult, err := EvaluateWorkspaceGateTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if !gateResult.Verdict.Pass {
+		return ErrGateNotPassed
 	}
 
 	// Lock the currently live workspace (if any) BEFORE checking positions so a
@@ -461,7 +466,7 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	// Manual activation burns any unfinished historical window permanently.
 	if _, err := tx.Exec(ctx, `
 		UPDATE replay_cursors rc
-		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
 		    active_replay_test_id = NULL, updated_at = $2
 		FROM replay_tests rt
 		WHERE rt.workspace_id = $1 AND rt.status = 'running'

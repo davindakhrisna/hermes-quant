@@ -11,9 +11,95 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"hermes-quant/core/internal/gate"
 )
 
 const ReplayWindowDuration = 180 * 24 * time.Hour
+
+type gateQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+type WorkspaceGateResult struct {
+	Verdict gate.Verdict   `json:"verdict"`
+	Sources map[string]int `json:"sources"`
+}
+
+func EvaluateWorkspaceGateTx(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceGateResult, error) {
+	return evaluateWorkspaceGate(ctx, tx, workspaceID)
+}
+
+func (g *Gateway) EvaluateWorkspaceGate(ctx context.Context, workspaceID int64) (WorkspaceGateResult, error) {
+	return evaluateWorkspaceGate(ctx, g.pool, workspaceID)
+}
+
+func evaluateWorkspaceGate(ctx context.Context, q gateQuerier, workspaceID int64) (WorkspaceGateResult, error) {
+	th := gate.DefaultThresholds()
+	if err := q.QueryRow(ctx, `
+		SELECT gate_target_trades, gate_min_expectancy_r, gate_min_profit_factor,
+		       gate_max_drawdown_r, gate_min_last50_r
+		FROM account_guardrails WHERE account_id = 1`).Scan(
+		&th.TargetTrades, &th.MinExpectancy, &th.MinProfitFactor,
+		&th.MaxDrawdownR, &th.MinLast50); err != nil {
+		return WorkspaceGateResult{}, err
+	}
+	rows, err := q.Query(ctx, `
+		SELECT r_multiple, source FROM (
+			SELECT rt.r_multiple::double precision AS r_multiple,
+			       'historical_paper'::text AS source,
+			       rt.closed_at AS ts, rt.id AS tie
+			FROM replay_trades rt
+			JOIN replay_tests rtest ON rtest.id = rt.replay_test_id
+			WHERE rtest.workspace_id = $1 AND rtest.status <> 'cancelled'
+			UNION ALL
+			SELECT pt.r_multiple::double precision,
+			       'paper'::text,
+			       pt.closed_at, pt.id
+			FROM paper_trades pt
+			JOIN paper_tracks track ON track.id = pt.track_id
+			JOIN workspaces w ON w.id = track.workspace_id
+			WHERE track.workspace_id = $1 AND track.status = 'running'
+			  AND (w.status <> 'live' OR w.live_activated_at IS NULL
+			       OR pt.opened_at < w.live_activated_at)
+			UNION ALL
+			SELECT t.r_multiple::double precision,
+			       'live'::text,
+			       t.closed_at, t.id
+			FROM trades t
+			WHERE t.workspace_id = $1
+		) recent
+		ORDER BY ts DESC, tie DESC
+		LIMIT 5000`, workspaceID)
+	if err != nil {
+		return WorkspaceGateResult{}, err
+	}
+	defer rows.Close()
+	rs := make([]float64, 0, 256)
+	sources := map[string]int{"historical_paper": 0, "paper": 0, "live": 0}
+	for rows.Next() {
+		var rMultiple float64
+		var source string
+		if err := rows.Scan(&rMultiple, &source); err != nil {
+			return WorkspaceGateResult{}, err
+		}
+		rs = append(rs, rMultiple)
+		if _, ok := sources[source]; ok {
+			sources[source]++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return WorkspaceGateResult{}, err
+	}
+	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
+		rs[i], rs[j] = rs[j], rs[i]
+	}
+	return WorkspaceGateResult{
+		Verdict: gate.EvaluateWithThresholds(rs, th),
+		Sources: sources,
+	}, nil
+}
 
 var (
 	ErrReplayBusy          = errors.New("gateway: a replay test is already running for this symbol/timeframe")
@@ -205,7 +291,7 @@ func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) er
 	for _, d := range drafts {
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_cursors rc
-			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
 			    active_replay_test_id = NULL, updated_at = $3
 			FROM replay_tests rt
 			WHERE rc.symbol = $1 AND rc.timeframe = $2
@@ -241,7 +327,7 @@ func stopWorkspacePaperTrackTx(ctx context.Context, tx pgx.Tx, workspaceID int64
 func burnReplayWindowTx(ctx context.Context, tx pgx.Tx, testID int64, symbol, timeframe string, now time.Time) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE replay_cursors rc
-		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
 		    active_replay_test_id = CASE WHEN rc.active_replay_test_id = rt.id THEN NULL ELSE rc.active_replay_test_id END,
 		    updated_at = $4
 		FROM replay_tests rt
