@@ -129,6 +129,7 @@ def record_paper_result(
     trades: list[dict],
     last_bar_ts: int,
     equity: float,
+    open_position: dict | None = None,
 ) -> dict:
     return _request(
         "POST",
@@ -137,6 +138,7 @@ def record_paper_result(
             "trades": trades,
             "last_bar_ts": last_bar_ts,
             "equity": equity,
+            "open_position": open_position or {},
         },
         timeout=30.0,
     )

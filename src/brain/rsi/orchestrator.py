@@ -535,14 +535,18 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         cycles = client.rsi_cycles()
     except (OSError, ValueError, KeyError, RuntimeError):
         cycles = []
-    n_trials = max(
-        1,
-        int(payload.get("n_trials") or 0)
-        or (
-            sum(1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id)
-            + 1
-        ),
+    dataset_trials = sum(
+        1
+        for c in cycles
+        if str(c.get("instrument") or "").upper() == instrument
+        and str(c.get("timeframe") or "") == timeframe
     )
+    if dataset_trials == 0:
+        dataset_trials = sum(
+            1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
+        )
+    n_trials = max(1, int(payload.get("n_trials") or 0) or (dataset_trials + 1))
+    cand_config_hash = str(getattr(cand_wfo, "config_hash", "") or "")
 
     passed, reasons = evaluate_wfo_gate(
         cand_wfo,
@@ -581,6 +585,10 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                     "target_wr": float(workspace["target_wr"]),
                     "sample_size": len(rs),
                     "candidate_config": draft_cfg,
+                    "instrument": instrument,
+                    "timeframe": timeframe,
+                    "config_hash": cand_config_hash,
+                    "outcome": "rejected",
                     "evidence": {
                         "outcome": "rejected",
                         "reasons": reasons,
@@ -621,6 +629,10 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                 "target_wr": float(workspace["target_wr"]),
                 "sample_size": len(rs),
                 "candidate_config": draft_cfg,
+                "instrument": instrument,
+                "timeframe": timeframe,
+                "config_hash": cand_config_hash,
+                "outcome": "promoted",
                 "evidence": {
                     "outcome": "promoted",
                     "hypothesis": hypothesis,

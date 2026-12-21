@@ -450,25 +450,23 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE workspaces
-		SET status = 'live', paused_at = NULL, pause_reason = '', archived_at = NULL
-		WHERE id = $1`, id); err != nil {
+		SET status = 'live', paused_at = NULL, pause_reason = '', archived_at = NULL,
+		    live_activated_at = COALESCE(live_activated_at, $2)
+		WHERE id = $1`, id, now); err != nil {
 		if isUniqueViolation(err) {
 			return ErrWorkspaceNotLive
 		}
 		return err
 	}
-	// Manual activation overrides any unfinished replay test for this draft.
-	var activeReplay int64
-	_ = tx.QueryRow(ctx, `
-		SELECT active_replay_test_id FROM replay_cursors
-		WHERE active_replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1 AND status = 'running')
-		LIMIT 1`, id).Scan(&activeReplay)
-	if activeReplay != 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE replay_cursors SET active_replay_test_id = NULL, updated_at = $2
-			WHERE active_replay_test_id = $1`, activeReplay, now); err != nil {
-			return err
-		}
+	// Manual activation burns any unfinished historical window permanently.
+	if _, err := tx.Exec(ctx, `
+		UPDATE replay_cursors rc
+		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+		    active_replay_test_id = NULL, updated_at = $2
+		FROM replay_tests rt
+		WHERE rt.workspace_id = $1 AND rt.status = 'running'
+		  AND rc.active_replay_test_id = rt.id`, id, now); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE replay_tests

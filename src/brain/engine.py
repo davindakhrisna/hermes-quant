@@ -54,12 +54,23 @@ class Trade:
     costs: float
 
 
+@dataclass(frozen=True)
+class OpenTrade:
+    entry_ts: int
+    side: int
+    entry: float
+    initial_stop: float
+    stop: float
+    target: float
+
+
 @dataclass
 class Result:
     trades: list[Trade] = field(default_factory=list)
     equity: list[float] = field(default_factory=list)
     failure_reason: str = ""
     target_reached: bool = False
+    open_trade: OpenTrade | None = None
 
     @property
     def wins(self) -> int:
@@ -469,4 +480,13 @@ def run(
                         break
                 else:
                     position = filled
+    if position is not None:
+        result.open_trade = OpenTrade(
+            entry_ts=int(position["ts"]),
+            side=int(position["side"]),
+            entry=float(position["entry"]),
+            initial_stop=float(position["initial_stop"]),
+            stop=float(position["stop"]),
+            target=float(position["target"]),
+        )
     return result

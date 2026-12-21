@@ -195,6 +195,8 @@ def _run_replay_test(test: dict, core) -> str | None:
         news_windows=news_windows,
         macro_series=macro_series,
         initial_equity=10_000.0,
+        ignore_weekend_holding=True,
+        ignore_overnight_holding=True,
     )
     trades = simulation.trade_payload(result, symbol, start, "replay")
     range_bars = [b for b in bars if start < b.ts <= end]
@@ -249,12 +251,26 @@ def _run_paper_track(track: dict, core) -> str | None:
         macro_series=macro_series,
         initial_equity=initial_equity,
         ignore_weekend_holding=True,
+        ignore_overnight_holding=True,
     )
     trades = simulation.trade_payload(result, symbol, start, "paper")
     equity = result.equity[-1] if result.equity else initial_equity
     range_bars = [b for b in bars if b.ts > start]
     last_bar = range_bars[-1].ts if range_bars else start
-    core.record_paper_result(track_id, trades, last_bar, equity)
+    open_position = {}
+    if result.open_trade is not None and bars:
+        op = result.open_trade
+        risk = abs(op.entry - op.initial_stop)
+        unrealized = ((bars[-1].close - op.entry) * op.side / risk) if risk > 0 else 0.0
+        open_position = {
+            "side": "buy" if op.side > 0 else "sell",
+            "entry": round(op.entry, 6),
+            "stop": round(op.stop, 6),
+            "target": round(op.target, 6),
+            "opened_at": int(op.entry_ts),
+            "unrealized_r": round(unrealized, 4),
+        }
+    core.record_paper_result(track_id, trades, last_bar, equity, open_position)
     return None
 
 

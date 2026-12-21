@@ -180,6 +180,7 @@
 			var liveWs = useJson(API + "/workspace", rev);
 			var settings = useJson(API + "/settings", rev);
 			var gate = useJson(API + "/gate", rev);
+			var paperTracks = useJson(API + "/paper-tracks", rev);
 			var trades = useJson(API + "/trades", rev);
 			var cycles = useJson(API + "/cycles", rev);
 			var workspaces = useJson(API + "/workspace-list", rev);
@@ -687,9 +688,20 @@
 			var tradeList = (trades.data && trades.data.trades) || [];
 			var cycleList = (cycles.data && cycles.data.cycles) || [];
 			var pmList = (postmortems.data && postmortems.data.postmortems) || [];
-			var gateProgress = data.gate_target
-				? Math.min(100, Math.round((data.trades / data.gate_target) * 100))
+			var gateData = gate.data || {};
+			var gateTarget = Number(gateData.target || data.gate_target || 200);
+			var gateTotal = Number(gateData.progress || 0);
+			var gateProgress = gateTarget
+				? Math.min(100, Math.round((gateTotal / gateTarget) * 100))
 				: 0;
+			var gateSources = gateData.sources || {};
+			var gateBreakdown =
+				"Hist " +
+				Number(gateSources.historical_paper || 0) +
+				" + Paper " +
+				Number(gateSources.paper || 0) +
+				" + Live " +
+				Number(gateSources.live || 0);
 
 			// Live break-even check for the Create Workspace form
 			var rrNum = Number(draft.rr);
@@ -954,12 +966,13 @@
 				h(KpiCard, {
 					key: "gp",
 					label: "R-gate sample",
-					value: data.trades + " / " + data.gate_target,
+					value: gateTotal + " / " + gateTarget,
 					sub: gate.data
 						? (gate.data.pass ? "Gate passed" : "Collecting") +
 							" (" +
 							fmtSigned(gate.data.metrics.expectancy_r, 3, "R") +
-							")"
+							") · " +
+							gateBreakdown
 						: gateProgress + "% collected",
 				}),
 			]);
@@ -2347,8 +2360,13 @@
 													: "text-text-secondary"),
 										},
 										gate.data && gate.data.pass
-											? "Passing"
-											: gateProgress + "% sample",
+											? "Passing (" + gateTotal + "/" + gateTarget + ")"
+											: gateTotal +
+													"/" +
+													gateTarget +
+													" (" +
+													gateProgress +
+													"%)",
 									),
 								]),
 								h(
@@ -2361,6 +2379,11 @@
 								),
 								gate.data
 									? h("div", { key: "gkv", className: "q-kv-list" }, [
+											KvRow({
+												k: "gsrc",
+												label: "Unified sample sources",
+												value: gateBreakdown,
+											}),
 											KvRow({
 												k: "ge",
 												label: "Expectancy (target >= 0.15R)",
@@ -3151,6 +3174,117 @@
 										"div",
 										{ key: "wse", className: "q-empty text-text-secondary" },
 										"No workspaces yet. Create your first draft above.",
+									),
+						]),
+						h("div", { key: "paper-panel", className: "q-panel" }, [
+							h("div", { key: "pph", className: "q-panel-head" }, [
+								h(
+									"h3",
+									{ key: "ppt", className: "q-panel-title" },
+									"Paper tracks (continuous shadow)",
+								),
+							]),
+							(paperTracks.data && paperTracks.data.paper_tracks
+								? paperTracks.data.paper_tracks
+								: []
+							).length
+								? h(
+										"div",
+										{ key: "ppw", className: "q-table-wrap" },
+										h("table", { className: "q-table" }, [
+											h(
+												"thead",
+												{ key: "ppth" },
+												h("tr", null, [
+													h(
+														"th",
+														{ key: "s", className: "text-text-secondary" },
+														"Symbol",
+													),
+													h(
+														"th",
+														{ key: "st", className: "text-text-secondary" },
+														"Mode",
+													),
+													h(
+														"th",
+														{
+															key: "n",
+															className: "q-num text-text-secondary",
+														},
+														"Closed",
+													),
+													h(
+														"th",
+														{ key: "op", className: "text-text-secondary" },
+														"Open paper position",
+													),
+													h(
+														"th",
+														{
+															key: "eq",
+															className: "q-num text-text-secondary",
+														},
+														"Equity",
+													),
+													h(
+														"th",
+														{ key: "lb", className: "text-text-secondary" },
+														"Last bar UTC",
+													),
+												]),
+											),
+											h(
+												"tbody",
+												{ key: "pptb" },
+												(paperTracks.data.paper_tracks || []).map(
+													function (pt) {
+														var ws = pt.workspace || {};
+														var metrics = pt.metrics || {};
+														var op = pt.open_position || {};
+														var hasOpen = op && op.side;
+														return h("tr", { key: "pt-" + pt.id }, [
+															h(
+																"td",
+																{ key: "s" },
+																(ws.instrument || "-") +
+																	" " +
+																	(ws.timeframe || ""),
+															),
+															h("td", { key: "st" }, ws.status || "-"),
+															h(
+																"td",
+																{ key: "n", className: "q-num" },
+																String(metrics.n || 0),
+															),
+															h(
+																"td",
+																{ key: "op", className: "text-text-secondary" },
+																hasOpen
+																	? op.side +
+																			" @ " +
+																			fmtNum(op.entry, 5) +
+																			" (" +
+																			fmtSigned(op.unrealized_r, 2, "R") +
+																			")"
+																	: "flat",
+															),
+															h(
+																"td",
+																{ key: "eq", className: "q-num" },
+																fmtNum(pt.equity, 2),
+															),
+															h("td", { key: "lb" }, shortUtc(pt.last_bar_ts)),
+														]);
+													},
+												),
+											),
+										]),
+									)
+								: h(
+										"div",
+										{ key: "ppe", className: "q-empty text-text-secondary" },
+										"No running paper tracks.",
 									),
 						]),
 					],

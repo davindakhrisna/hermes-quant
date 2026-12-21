@@ -110,6 +110,24 @@ class ParallelReplayTests(unittest.TestCase):
         self.assertEqual(len(gated.trades), 0)
         self.assertGreater(len(paper.trades), 0)
 
+    def test_engine_exposes_open_position_snapshot(self) -> None:
+        bars = [
+            Bar(
+                ts=1797672000 + i * 900,
+                open=100,
+                high=100.5,
+                low=99.5,
+                close=100,
+                volume=1,
+            )
+            for i in range(8)
+        ]
+        result = run(bars, ConstantLong(), Costs(), trade_start_ts=1797672000 - 1)
+        self.assertEqual(len(result.trades), 0)
+        self.assertIsNotNone(result.open_trade)
+        self.assertEqual(result.open_trade.side, 1)
+        self.assertAlmostEqual(result.open_trade.stop, 99.0)
+
 
 if __name__ == "__main__":
     unittest.main()

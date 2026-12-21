@@ -755,32 +755,96 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) gateVerdict(w http.ResponseWriter, r *http.Request) {
-	// Bound the sample so gate latency stays flat as the ledger grows. The
-	// promotion decision only needs a representative window, not every trade.
+	wsID := int64(0)
+	if raw := r.URL.Query().Get("workspace_id"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: invalid workspace_id"))
+			return
+		}
+		wsID = parsed
+	} else if err := s.pool.QueryRow(r.Context(), `SELECT id FROM workspaces WHERE status = 'live' LIMIT 1`).Scan(&wsID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			t := gate.DefaultThresholds()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pass": false, "reasons": []string{"no_live_workspace"},
+				"metrics": gate.Compute(nil), "target": t.TargetTrades, "progress": 0,
+				"sources": map[string]int{"historical_paper": 0, "paper": 0, "live": 0},
+			})
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	th := gate.DefaultThresholds()
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT gate_target_trades, gate_min_expectancy_r, gate_min_profit_factor,
+		       gate_max_drawdown_r, gate_min_last50_r
+		FROM account_guardrails WHERE account_id = 1`).Scan(
+		&th.TargetTrades, &th.MinExpectancy, &th.MinProfitFactor,
+		&th.MaxDrawdownR, &th.MinLast50); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT r_multiple FROM (
-			SELECT t.r_multiple, t.closed_at FROM trades t
-			JOIN workspaces w ON w.id = t.workspace_id
-			WHERE w.status = 'live'
-			ORDER BY t.closed_at DESC
-			LIMIT 5000
+		SELECT r_multiple, source FROM (
+			SELECT rt.r_multiple::double precision AS r_multiple,
+			       'historical_paper'::text AS source,
+			       rt.closed_at AS ts, rt.id AS tie
+			FROM replay_trades rt
+			JOIN replay_tests rtest ON rtest.id = rt.replay_test_id
+			WHERE rtest.workspace_id = $1 AND rtest.status <> 'cancelled'
+			UNION ALL
+			SELECT pt.r_multiple::double precision,
+			       'paper'::text,
+			       pt.closed_at, pt.id
+			FROM paper_trades pt
+			JOIN paper_tracks track ON track.id = pt.track_id
+			JOIN workspaces w ON w.id = track.workspace_id
+			WHERE track.workspace_id = $1 AND track.status = 'running'
+			  AND (w.status <> 'live' OR w.live_activated_at IS NULL
+			       OR pt.opened_at < w.live_activated_at)
+			UNION ALL
+			SELECT t.r_multiple::double precision,
+			       'live'::text,
+			       t.closed_at, t.id
+			FROM trades t
+			WHERE t.workspace_id = $1
 		) recent
-		ORDER BY closed_at`)
+		ORDER BY ts DESC, tie DESC
+		LIMIT 5000`, wsID)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	defer rows.Close()
 	rs := make([]float64, 0, 256)
+	sources := map[string]int{"historical_paper": 0, "paper": 0, "live": 0}
 	for rows.Next() {
 		var rMultiple float64
-		if err := rows.Scan(&rMultiple); err != nil {
+		var source string
+		if err := rows.Scan(&rMultiple, &source); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		rs = append(rs, rMultiple)
+		if _, ok := sources[source]; ok {
+			sources[source]++
+		}
 	}
-	writeJSON(w, http.StatusOK, gate.Evaluate(rs))
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
+		rs[i], rs[j] = rs[j], rs[i]
+	}
+	verdict := gate.EvaluateWithThresholds(rs, th)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pass": verdict.Pass, "reasons": verdict.Reasons,
+		"metrics": verdict.Metrics, "target": verdict.Target,
+		"progress": verdict.Progress, "sources": sources,
+	})
 }
 
 func (s *Server) syncNow(w http.ResponseWriter, r *http.Request) {
@@ -1117,8 +1181,9 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) rsiCycles(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT id, live_workspace_id, sample_size, win_rate, target_wr, evidence,
-		       candidate_config, created_workspace_id, created_at
-		FROM rsi_cycles ORDER BY id DESC LIMIT 50`)
+		       candidate_config, created_workspace_id, created_at,
+		       instrument, timeframe, config_hash, outcome
+		FROM rsi_cycles ORDER BY id DESC LIMIT 500`)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -1132,7 +1197,9 @@ func (s *Server) rsiCycles(w http.ResponseWriter, r *http.Request) {
 		var evidence, config []byte
 		var createdID *int64
 		var createdAt time.Time
-		if err := rows.Scan(&id, &liveID, &sample, &winRate, &target, &evidence, &config, &createdID, &createdAt); err != nil {
+		var instrument, timeframe, configHash, outcome string
+		if err := rows.Scan(&id, &liveID, &sample, &winRate, &target, &evidence,
+			&config, &createdID, &createdAt, &instrument, &timeframe, &configHash, &outcome); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
@@ -1142,6 +1209,8 @@ func (s *Server) rsiCycles(w http.ResponseWriter, r *http.Request) {
 			"evidence": json.RawMessage(evidence), "candidate_config": json.RawMessage(config),
 			"created_workspace_id": createdID,
 			"created_at":           createdAt.UTC().Format(time.RFC3339),
+			"instrument":           instrument, "timeframe": timeframe,
+			"config_hash": configHash, "outcome": outcome,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cycles": out})
@@ -1156,6 +1225,10 @@ func (s *Server) recordRsiCycle(w http.ResponseWriter, r *http.Request) {
 		Evidence           json.RawMessage `json:"evidence"`
 		CandidateConfig    json.RawMessage `json:"candidate_config"`
 		CreatedWorkspaceID *int64          `json:"created_workspace_id"`
+		Instrument         string          `json:"instrument"`
+		Timeframe          string          `json:"timeframe"`
+		ConfigHash         string          `json:"config_hash"`
+		Outcome            string          `json:"outcome"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1171,10 +1244,12 @@ func (s *Server) recordRsiCycle(w http.ResponseWriter, r *http.Request) {
 	var id int64
 	if err := s.pool.QueryRow(r.Context(), `
 		INSERT INTO rsi_cycles (live_workspace_id, sample_size, win_rate, target_wr,
-		                        evidence, candidate_config, created_workspace_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		                        evidence, candidate_config, created_workspace_id,
+		                        instrument, timeframe, config_hash, outcome)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
 		body.LiveWorkspaceID, body.SampleSize, body.WinRate, body.TargetWR,
-		body.Evidence, body.CandidateConfig, body.CreatedWorkspaceID).Scan(&id); err != nil {
+		body.Evidence, body.CandidateConfig, body.CreatedWorkspaceID,
+		body.Instrument, body.Timeframe, body.ConfigHash, body.Outcome).Scan(&id); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}

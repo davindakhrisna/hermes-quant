@@ -23,12 +23,11 @@ const (
 func PurgeWorkspaceTx(ctx context.Context, tx pgx.Tx, id int64) error {
 	cleanup := []string{
 		"DELETE FROM postmortems WHERE workspace_id = $1 OR ticket IN (SELECT ticket FROM trades WHERE workspace_id = $1)",
-		"DELETE FROM rsi_cycles WHERE live_workspace_id = $1",
 		"UPDATE rsi_cycles SET created_workspace_id = NULL WHERE created_workspace_id = $1",
 		"DELETE FROM proposals WHERE workspace_id = $1",
 		"UPDATE proposals SET created_workspace_id = NULL WHERE created_workspace_id = $1",
 		"DELETE FROM copilot_signals WHERE workspace_id = $1",
-		"UPDATE replay_cursors SET active_replay_test_id = NULL WHERE active_replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1)",
+		"UPDATE replay_cursors rc SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts), active_replay_test_id = NULL, updated_at = now() FROM replay_tests rt WHERE rt.workspace_id = $1 AND rt.status = 'running' AND rc.active_replay_test_id = rt.id",
 		"DELETE FROM paper_trades WHERE track_id IN (SELECT id FROM paper_tracks WHERE workspace_id = $1)",
 		"DELETE FROM paper_tracks WHERE workspace_id = $1",
 		"DELETE FROM replay_trades WHERE replay_test_id IN (SELECT id FROM replay_tests WHERE workspace_id = $1)",
@@ -116,6 +115,17 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 	if len(forwardStatuses) == 0 {
 		forwardStatuses = []string{"none"}
 	}
+	replayStatus := "none"
+	replayMetrics := "{}"
+	replayReasons := "[]"
+	var latestReplayMetrics, latestReplayReasons []byte
+	if err := tx.QueryRow(ctx, `
+		SELECT status, metrics, reasons FROM replay_tests
+		WHERE workspace_id = $1 ORDER BY id DESC LIMIT 1`, id).
+		Scan(&replayStatus, &latestReplayMetrics, &latestReplayReasons); err == nil {
+		replayMetrics = string(latestReplayMetrics)
+		replayReasons = string(latestReplayReasons)
+	}
 
 	verdict := "mixed"
 	if metrics.N > 0 && metrics.ExpectancyR < 0 {
@@ -135,6 +145,7 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 		fmt.Sprintf("family=%s symbol=%s timeframe=%s instrument=%s", family, symbol, timeframe, instrument),
 		fmt.Sprintf("live sample n=%d expectancy_r=%.4f profit_factor=%.3f max_dd_r=%.2f", metrics.N, metrics.ExpectancyR, metrics.ProfitFactor, metrics.MaxDrawdownR),
 		fmt.Sprintf("replay_tests=%v", forwardStatuses),
+		fmt.Sprintf("historical_paper status=%s metrics=%s reasons=%s", replayStatus, replayMetrics, replayReasons),
 	})
 	takeaways, _ := json.Marshal([]string{
 		"Falsified or retired configurations are retained as falsification_lesson cards so future RSI drafts can avoid repeating them.",
@@ -318,8 +329,11 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE replay_cursors SET active_replay_test_id = NULL, updated_at = $2
-			WHERE active_replay_test_id = $1`, e.testID, now); err != nil {
+			UPDATE replay_cursors rc
+			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+			    active_replay_test_id = NULL, updated_at = $2
+			FROM replay_tests rt
+			WHERE rt.id = $1 AND rc.active_replay_test_id = rt.id`, e.testID, now); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
 		}
@@ -483,10 +497,11 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		if err := archiveWorkspaceTx(ctx, tx, liveID, now); err != nil {
 			return false, err
 		}
-		newStatus := "live"
 		if _, err := tx.Exec(ctx, `
-			UPDATE workspaces SET status = $2, paused_at = NULL, pause_reason = '', archived_at = NULL
-			WHERE id = $1`, candidateID, newStatus); err != nil {
+			UPDATE workspaces
+			SET status = 'live', paused_at = NULL, pause_reason = '', archived_at = NULL,
+			    live_activated_at = COALESCE(live_activated_at, $2)
+			WHERE id = $1`, candidateID, now); err != nil {
 			return false, err
 		}
 	} else {
@@ -615,6 +630,9 @@ func (g *Gateway) RunForwardLifecycle(ctx context.Context, interval time.Duratio
 		now := g.now().UTC()
 		if err := g.timeoutForwardTests(ctx, now); err != nil {
 			log.Printf("gateway: forward timeout: %v", err)
+		}
+		if err := g.EnsureActiveSlotHistoricalPaper(ctx, now); err != nil {
+			log.Printf("gateway: historical paper queue: %v", err)
 		}
 		if promoted, err := g.TryAutoPromote(ctx); err != nil {
 			log.Printf("gateway: auto-promote: %v", err)

@@ -308,12 +308,14 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 	var workspaceID int64
 	var profileSnapshot []byte
 	var symbol, timeframe string
+	var windowEnd time.Time
 	err = tx.QueryRow(r.Context(), `
-		SELECT rt.status, rt.workspace_id, rt.profile_snapshot, c.broker_symbol, c.timeframe
+		SELECT rt.status, rt.workspace_id, rt.profile_snapshot, rt.window_end_ts,
+		       c.broker_symbol, c.timeframe
 		FROM replay_tests rt
 		JOIN workspace_configs c ON c.workspace_id = rt.workspace_id
 		WHERE rt.id = $1 FOR UPDATE OF rt`, testID).Scan(
-		&status, &workspaceID, &profileSnapshot, &symbol, &timeframe)
+		&status, &workspaceID, &profileSnapshot, &windowEnd, &symbol, &timeframe)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: replay test not found"))
@@ -394,10 +396,11 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		}
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE replay_cursors
-			SET replay_cursor_ts = GREATEST(replay_cursor_ts, COALESCE($3, replay_cursor_ts)),
-			    active_replay_test_id = NULL, updated_at = $4
-			WHERE symbol = $1 AND timeframe = $2 AND active_replay_test_id = $5`,
-			symbol, timeframe, lastBar, now, testID); err != nil {
+			SET replay_cursor_ts = GREATEST(replay_cursor_ts, $3),
+			    active_replay_test_id = CASE WHEN active_replay_test_id = $5 THEN NULL ELSE active_replay_test_id END,
+			    updated_at = $4
+			WHERE symbol = $1 AND timeframe = $2`,
+			symbol, timeframe, windowEnd, now, testID); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
@@ -426,7 +429,9 @@ func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT pt.id, pt.workspace_id, pt.status, pt.start_bar_ts, pt.last_bar_ts,
 		       pt.initial_equity, pt.equity, pt.profile_snapshot, pt.metrics,
-		       w.status, w.paused_at IS NOT NULL, c.instrument, c.broker_symbol, c.timeframe,
+		       pt.open_position,
+		       w.status, w.paused_at IS NOT NULL, w.live_activated_at,
+		       c.instrument, c.broker_symbol, c.timeframe,
 		       c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr,
 		       c.strategy_family, c.params
 		FROM paper_tracks pt
@@ -445,12 +450,13 @@ func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
 		var status, wsStatus, instrument, symbol, timeframe, start, end, family string
 		var startBarTs time.Time
 		var lastBarTs *time.Time
+		var liveActivated *time.Time
 		var initialEquity, equity, targetWR, targetRR float64
-		var profileJSON, metricsJSON, paramsJSON []byte
+		var profileJSON, metricsJSON, openPosJSON, paramsJSON []byte
 		var paused bool
 		if err := rows.Scan(&id, &workspaceID, &status, &startBarTs, &lastBarTs,
-			&initialEquity, &equity, &profileJSON, &metricsJSON,
-			&wsStatus, &paused, &instrument, &symbol, &timeframe, &start, &end,
+			&initialEquity, &equity, &profileJSON, &metricsJSON, &openPosJSON,
+			&wsStatus, &paused, &liveActivated, &instrument, &symbol, &timeframe, &start, &end,
 			&targetWR, &targetRR, &family, &paramsJSON); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
@@ -459,8 +465,9 @@ func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
 			"id": id, "workspace_id": workspaceID, "status": status,
 			"start_bar_ts":   startBarTs.UTC().Format(time.RFC3339),
 			"initial_equity": initialEquity, "equity": equity,
-			"profile": json.RawMessage(profileJSON),
-			"metrics": json.RawMessage(metricsJSON),
+			"profile":       json.RawMessage(profileJSON),
+			"metrics":       json.RawMessage(metricsJSON),
+			"open_position": json.RawMessage(openPosJSON),
 			"workspace": map[string]any{
 				"id": workspaceID, "status": wsStatus, "paused": paused,
 				"instrument": instrument, "symbol": symbol, "timeframe": timeframe,
@@ -471,6 +478,9 @@ func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
 		}
 		if lastBarTs != nil {
 			item["last_bar_ts"] = lastBarTs.UTC().Format(time.RFC3339)
+		}
+		if liveActivated != nil {
+			item["live_activated_at"] = liveActivated.UTC().Format(time.RFC3339)
 		}
 		out = append(out, item)
 	}
@@ -488,9 +498,10 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body struct {
-		Trades    []tradeInput `json:"trades"`
-		LastBarTs int64        `json:"last_bar_ts"`
-		Equity    *float64     `json:"equity"`
+		Trades       []tradeInput    `json:"trades"`
+		LastBarTs    int64           `json:"last_bar_ts"`
+		Equity       *float64        `json:"equity"`
+		OpenPosition json.RawMessage `json:"open_position"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -559,10 +570,15 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		t := time.Unix(body.LastBarTs, 0).UTC()
 		lastBar = &t
 	}
+	openPos := body.OpenPosition
+	if len(openPos) == 0 {
+		openPos = json.RawMessage(`{}`)
+	}
 	if _, err := tx.Exec(r.Context(), `
 		UPDATE paper_tracks
-		SET metrics = $2, equity = $3, last_bar_ts = COALESCE($4, last_bar_ts), updated_at = $5
-		WHERE id = $1`, trackID, metricsJSON, equity, lastBar, now); err != nil {
+		SET metrics = $2, equity = $3, last_bar_ts = COALESCE($4, last_bar_ts),
+		    open_position = $6, updated_at = $5
+		WHERE id = $1`, trackID, metricsJSON, equity, lastBar, now, openPos); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}

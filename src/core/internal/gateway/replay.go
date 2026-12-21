@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -203,12 +204,13 @@ func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) er
 	rows.Close()
 	for _, d := range drafts {
 		if _, err := tx.Exec(ctx, `
-			UPDATE replay_cursors
-			SET active_replay_test_id = NULL, updated_at = $3
-			WHERE symbol = $1 AND timeframe = $2
-			  AND active_replay_test_id IN (
-				SELECT id FROM replay_tests WHERE workspace_id = $4 AND status = 'running'
-			  )`, d.symbol, d.tf, now, d.id); err != nil {
+			UPDATE replay_cursors rc
+			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+			    active_replay_test_id = NULL, updated_at = $3
+			FROM replay_tests rt
+			WHERE rc.symbol = $1 AND rc.timeframe = $2
+			  AND rt.workspace_id = $4 AND rt.status = 'running'
+			  AND rc.active_replay_test_id = rt.id`, d.symbol, d.tf, now, d.id); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -232,4 +234,72 @@ func stopWorkspacePaperTrackTx(ctx context.Context, tx pgx.Tx, workspaceID int64
 		SET status = $2, finished_at = $3, updated_at = $3
 		WHERE workspace_id = $1 AND status = 'running'`, workspaceID, status, now)
 	return err
+}
+
+// burnReplayWindowTx permanently consumes a reserved 180-day historical
+// window, even when its candidate is cancelled, failed, or manually activated.
+func burnReplayWindowTx(ctx context.Context, tx pgx.Tx, testID int64, symbol, timeframe string, now time.Time) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE replay_cursors rc
+		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, rt.window_end_ts),
+		    active_replay_test_id = CASE WHEN rc.active_replay_test_id = rt.id THEN NULL ELSE rc.active_replay_test_id END,
+		    updated_at = $4
+		FROM replay_tests rt
+		WHERE rt.id = $1 AND rc.symbol = $2 AND rc.timeframe = $3`, testID, symbol, timeframe, now)
+	return err
+}
+
+// EnsureActiveSlotHistoricalPaper queues the historical paper segment for
+// active paper/live slots that do not have a non-cancelled replay test yet.
+func (g *Gateway) EnsureActiveSlotHistoricalPaper(ctx context.Context, now time.Time) error {
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT w.id, c.broker_symbol, c.timeframe
+		FROM workspaces w
+		JOIN workspace_configs c ON c.workspace_id = w.id
+		WHERE w.status IN ('paper', 'live')
+		  AND NOT EXISTS (
+			SELECT 1 FROM replay_tests rt
+			WHERE rt.workspace_id = w.id
+			  AND rt.status IN ('running', 'passed', 'failed', 'timeout')
+		  )
+		ORDER BY w.id ASC`)
+	if err != nil {
+		return err
+	}
+	type slot struct {
+		id         int64
+		symbol, tf string
+	}
+	var slots []slot
+	for rows.Next() {
+		var s slot
+		if err := rows.Scan(&s.id, &s.symbol, &s.tf); err != nil {
+			rows.Close()
+			return err
+		}
+		slots = append(slots, s)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(slots) == 0 {
+		return nil
+	}
+	for _, s := range slots {
+		if _, err := prepareReplayTestTx(ctx, tx, s.id, s.symbol, s.tf, now); err != nil {
+			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) {
+				log.Printf("gateway: historical paper for workspace %d skipped: %v", s.id, err)
+				continue
+			}
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }

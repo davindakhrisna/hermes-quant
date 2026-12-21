@@ -196,6 +196,7 @@ def simulate(
     macro_series: Sequence[dict | None] | None = None,
     initial_equity: float = 10_000.0,
     ignore_weekend_holding: bool = False,
+    ignore_overnight_holding: bool = False,
 ) -> Result:
     family = str(workspace.get("strategy_family") or "donchian-breakout")
     params = workspace.get("params") or {}
@@ -205,7 +206,9 @@ def simulate(
     no_weekend = (
         False if ignore_weekend_holding else bool(profile.get("no_weekend_holding"))
     )
-    no_overnight = bool(profile.get("no_overnight_holding"))
+    no_overnight = (
+        False if ignore_overnight_holding else bool(profile.get("no_overnight_holding"))
+    )
 
     def block_entry(ts: int) -> bool:
         return schedule_block_entry(ts, no_weekend, no_overnight)
