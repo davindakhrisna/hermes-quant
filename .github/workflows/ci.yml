@@ -19,6 +19,8 @@ jobs:
         run: nix develop --command bash -c 'cd src/core && go vet ./... && go test ./...'
       - name: python tests
         run: nix develop --command bash -c 'cd src/brain && python -m unittest discover -s tests -t .'
+      - name: bridge and engine tests
+        run: nix develop --command bash -c 'python -m unittest discover -s src/bridge -p "test_*.py" && (cd src/engine && python -m unittest discover -s . -p "test_*.py")'
       - name: tool tests
         run: nix develop --command bash -c 'python -m unittest discover -s src/tools-plugin -p "test_*.py"'
       - name: compose config

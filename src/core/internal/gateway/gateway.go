@@ -629,7 +629,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 
-	brokerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	brokerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	fill, placeErr := g.broker.Place(brokerCtx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume, SL: req.SL, TP: req.TP})
 

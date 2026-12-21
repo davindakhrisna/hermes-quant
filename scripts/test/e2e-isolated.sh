@@ -69,6 +69,11 @@ docker exec "$CORE" curl -sf http://127.0.0.1:8080/healthz >/dev/null || {
 # database (read-only) so the RSI sandbox has a realistic sample immediately.
 "${DC[@]}" exec -T postgres bash -c "pg_dump -U $USER -d ${POSTGRES_DB:-cloudquant} --data-only --table=bars" |
 	"${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" >/dev/null
+# The resolved canonical -> broker symbol map is broker-account specific, so
+# carry it over from the operator database as well.
+"${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" -c "TRUNCATE canonical_symbols" >/dev/null
+"${DC[@]}" exec -T postgres bash -c "pg_dump -U $USER -d ${POSTGRES_DB:-cloudquant} --data-only --table=canonical_symbols" |
+	"${DC[@]}" exec -T postgres psql -U "$USER" -d "$DB" >/dev/null
 
 export E2E_DB="$DB"
 export E2E_CORE_MODE=docker

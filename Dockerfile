@@ -35,9 +35,15 @@ RUN set -eux; \
       openbox \
       procps \
       python3 \
+      python3-pil \
       python3-pip \
+      scrot \
+      tesseract-ocr \
       websockify \
+      x11-utils \
       x11vnc \
+      xclip \
+      xdotool \
       xvfb; \
     mkdir -pm755 /etc/apt/keyrings; \
     curl -fsSL -o /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key; \
@@ -72,7 +78,7 @@ RUN set -eux; \
 COPY /src/engine /engine
 RUN chmod +x /engine/entrypoint.sh /engine/start.sh /engine/healthcheck.sh
 
-EXPOSE 3000 8001
+EXPOSE 3000 8001 8091 8092
 VOLUME /config
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15m --retries=3 \

@@ -85,7 +85,7 @@ func main() {
 		Addr:              ":" + port,
 		Handler:           api.New(gw, st.Pool, marketClient, syncFn),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	go func() {

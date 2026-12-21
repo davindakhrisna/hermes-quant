@@ -4,6 +4,8 @@ set -uo pipefail
 
 readonly KASM_PORT="${CUSTOM_PORT:-3000}"
 readonly MT5_SERVER_PORT="${MT5_SERVER_PORT:-8001}"
+readonly MT5_GUI_AGENT_PORT="${MT5_GUI_AGENT_PORT:-8091}"
+readonly MT5_WIN_GUI_PORT="${MT5_WIN_GUI_PORT:-8092}"
 readonly MT5_ENABLE_VNC="${MT5_ENABLE_VNC:-1}"
 
 port_is_open() {
@@ -23,6 +25,14 @@ case "$MT5_ENABLE_VNC" in
 esac
 if ! port_is_open 127.0.0.1 "$MT5_SERVER_PORT"; then
 	printf 'mt5linux is not listening on port %s\n' "$MT5_SERVER_PORT" >&2
+	status=1
+fi
+if ! port_is_open 127.0.0.1 "$MT5_GUI_AGENT_PORT"; then
+	printf 'MT5 GUI agent is not listening on port %s\n' "$MT5_GUI_AGENT_PORT" >&2
+	status=1
+fi
+if ! port_is_open 127.0.0.1 "$MT5_WIN_GUI_PORT"; then
+	printf 'MT5 Win32 GUI helper is not listening on port %s\n' "$MT5_WIN_GUI_PORT" >&2
 	status=1
 fi
 if ! pgrep -fi 'terminal64\.exe' >/dev/null 2>&1; then

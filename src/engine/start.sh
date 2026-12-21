@@ -11,6 +11,8 @@ readonly MT5_EXE="$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 readonly MT5_CMD_OPTIONS="${MT5_CMD_OPTIONS:-}"
 readonly MT5_SERVER_HOST="${MT5_SERVER_HOST:-0.0.0.0}"
 readonly MT5_SERVER_PORT="${MT5_SERVER_PORT:-8001}"
+readonly GUI_AGENT_PORT="${MT5_GUI_AGENT_PORT:-8091}"
+readonly WIN_GUI_PORT="${MT5_WIN_GUI_PORT:-8092}"
 
 readonly RPYC_VERSION="${RPYC_VERSION:-5.3.1}"
 readonly PLUMBUM_VERSION="${PLUMBUM_VERSION:-1.7.0}"
@@ -291,6 +293,70 @@ start_server() {
 	log "[7/7] The mt5linux server is listening on port $MT5_SERVER_PORT"
 }
 
+run_win_gui() {
+	"$WINE" python 'Z:\engine\win_gui.py'
+}
+
+supervise_win_gui() {
+	local status
+	while true; do
+		log "[8/9] Starting the MT5 Win32 GUI helper on port $WIN_GUI_PORT"
+		status=0
+		run_win_gui || status=$?
+		warn "The MT5 Win32 GUI helper exited with status $status; restarting in ${SERVER_RESTART_DELAY}s"
+		sleep "$SERVER_RESTART_DELAY"
+	done
+}
+
+start_win_gui() {
+	supervise_win_gui &
+	local supervisor_pid=$!
+	local attempt=0
+
+	until port_is_open 127.0.0.1 "$WIN_GUI_PORT"; do
+		if ! kill -0 "$supervisor_pid" 2>/dev/null; then
+			die 'The MT5 Win32 GUI helper supervisor exited during startup'
+		fi
+		attempt=$((attempt + 1))
+		((attempt <= SERVER_START_TIMEOUT / 2)) ||
+			die "The MT5 Win32 GUI helper did not listen on port $WIN_GUI_PORT within ${SERVER_START_TIMEOUT}s"
+		sleep 2
+	done
+	log "[8/9] The MT5 Win32 GUI helper is listening on port $WIN_GUI_PORT"
+}
+
+run_gui_agent() {
+	python3 /engine/gui_agent.py
+}
+
+supervise_gui_agent() {
+	local status
+	while true; do
+		log "[9/9] Starting the MT5 GUI agent on port $GUI_AGENT_PORT"
+		status=0
+		run_gui_agent || status=$?
+		warn "The MT5 GUI agent exited with status $status; restarting in ${SERVER_RESTART_DELAY}s"
+		sleep "$SERVER_RESTART_DELAY"
+	done
+}
+
+start_gui_agent() {
+	supervise_gui_agent &
+	local supervisor_pid=$!
+	local attempt=0
+
+	until port_is_open 127.0.0.1 "$GUI_AGENT_PORT"; do
+		if ! kill -0 "$supervisor_pid" 2>/dev/null; then
+			die 'The MT5 GUI agent supervisor exited during startup'
+		fi
+		attempt=$((attempt + 1))
+		((attempt <= SERVER_START_TIMEOUT / 2)) ||
+			die "The MT5 GUI agent did not listen on port $GUI_AGENT_PORT within ${SERVER_START_TIMEOUT}s"
+		sleep 2
+	done
+	log "[9/9] The MT5 GUI agent is listening on port $GUI_AGENT_PORT"
+}
+
 # --- Entry point -------------------------------------------------------------
 
 main() {
@@ -311,6 +377,8 @@ main() {
 	install_wine_python
 	install_wine_packages
 	start_server
+	start_win_gui
+	start_gui_agent
 
 	log 'Bootstrap finished'
 }

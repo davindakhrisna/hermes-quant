@@ -53,7 +53,7 @@ type Client struct {
 }
 
 func New(baseURL string) *Client {
-	return &Client{base: baseURL, http: &http.Client{Timeout: 10 * time.Second}}
+	return &Client{base: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
 }
 
 func (c *Client) get(ctx context.Context, path string, out any) error {

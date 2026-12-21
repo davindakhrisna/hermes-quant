@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -18,6 +21,11 @@ from mt5linux import MetaTrader5
 MT5_HOST = os.environ.get("MT5_HOST", "mt5")
 MT5_PORT = int(os.environ.get("MT5_PORT", "8001"))
 BROKER_TZ_OFFSET_SECONDS = int(os.environ.get("BROKER_TZ_OFFSET_SECONDS", "0"))
+TRADING_MODE = os.environ.get("TRADING_MODE", "NORMAL").strip().upper()
+GUI_AGENT_URL = os.environ.get("GUI_AGENT_URL", "http://mt5:8091").rstrip("/")
+GUI_TIMEOUT = float(os.environ.get("GUI_TIMEOUT", "20"))
+GUI_CONFIRM_TIMEOUT = float(os.environ.get("GUI_CONFIRM_TIMEOUT", "6"))
+GUI_POLL_INTERVAL = float(os.environ.get("GUI_POLL_INTERVAL", "0.05"))
 _RPYC_LOCK = threading.Lock()
 FILLED_RETCODES = (10009, 10010)
 
@@ -374,6 +382,286 @@ def modify_payload(client: MetaTrader5, body: dict) -> dict:
     }
 
 
+def _gui_call(
+    path: str, payload: dict | None = None, timeout: float | None = None
+) -> dict:
+    url = f"{GUI_AGENT_URL}{path}"
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="GET" if payload is None else "POST",
+        headers={"Content-Type": "application/json"} if data is not None else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or GUI_TIMEOUT) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace").strip()
+        raise RuntimeError(f"gui agent {path}: HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise RuntimeError(f"gui agent {path}: {exc}") from exc
+    try:
+        out = json.loads(body or b"{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gui agent {path}: invalid JSON response") from exc
+    if out.get("ok") is not True:
+        raise RuntimeError(f"gui agent {path}: {out.get('error', 'request failed')}")
+    return out
+
+
+def _decimal_places(step: float) -> int:
+    if step <= 0:
+        return 8
+    text = f"{step:.10f}".rstrip("0")
+    if text.endswith("."):
+        return 0
+    return len(text.split(".", 1)[1])
+
+
+def _format_volume(volume: float, step: float) -> str:
+    if step > 0 and abs(volume / step - round(volume / step)) > 1e-6:
+        raise ValueError(f"volume {volume} is not a multiple of volume_step {step}")
+    places = _decimal_places(step)
+    return f"{volume:.{places}f}"
+
+
+def _symbol_info(client: MetaTrader5, symbol: str):
+    info = client.symbol_info(symbol)
+    if info is None:
+        raise ValueError(f"symbol {symbol!r} not found")
+    return info
+
+
+def _tick_tolerance(info, digits: int) -> float:
+    tick = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+    if tick <= 0:
+        tick = 10 ** (-digits)
+    return tick * 1.01
+
+
+def _wait_for_position(
+    client: MetaTrader5,
+    before: dict[int, object],
+    symbol: str,
+    side: str,
+    volume: float,
+    sl: float,
+    tp: float,
+    info,
+) -> object:
+    digits = int(getattr(info, "digits", 2) or 2)
+    step = float(getattr(info, "volume_step", 0.0) or 0.0)
+    vol_tol = (step * 1.01) if step > 0 else 1e-8
+    price_tol = _tick_tolerance(info, digits)
+    expected_type = 0 if side == "buy" else 1
+    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
+    while time.monotonic() < deadline:
+        rows = client.positions_get()
+        if rows is None:
+            raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+        current = {int(p.ticket): p for p in rows}
+        for ticket, position in current.items():
+            if str(position.symbol) != symbol:
+                continue
+            if int(getattr(position, "type", -1)) != expected_type:
+                continue
+            magic = getattr(position, "magic", None)
+            if magic is not None and int(magic) != 0:
+                continue
+            if ticket in before:
+                expected_volume = float(before[ticket].volume) + volume
+            else:
+                expected_volume = volume
+            if abs(float(position.volume) - expected_volume) > vol_tol:
+                continue
+            if abs(float(getattr(position, "sl", 0.0) or 0.0) - sl) > price_tol:
+                continue
+            if abs(float(getattr(position, "tp", 0.0) or 0.0) - tp) > price_tol:
+                continue
+            return position
+        time.sleep(GUI_POLL_INTERVAL)
+    raise RuntimeError(
+        "gui order not confirmed within "
+        f"{GUI_CONFIRM_TIMEOUT}s: symbol={symbol} side={side} volume={volume} sl={sl} tp={tp}"
+    )
+
+
+def order_payload_gui(client: MetaTrader5, body: dict) -> dict:
+    symbol = str(body["symbol"])
+    side_str = body["side"]
+    if side_str not in ("buy", "sell"):
+        raise ValueError(f"invalid side {side_str!r}")
+    volume = float(body["volume"])
+    if volume <= 0:
+        raise ValueError("volume must be > 0")
+    if not client.symbol_select(symbol, True):
+        raise ValueError(f"symbol {symbol!r} is not selectable")
+    info = _symbol_info(client, symbol)
+    digits = int(getattr(info, "digits", 2) or 2)
+    step = float(getattr(info, "volume_step", 0.0) or 0.0)
+    sl = round_price(client, symbol, float(body.get("sl") or 0.0))
+    tp = round_price(client, symbol, float(body.get("tp") or 0.0))
+    rows = client.positions_get()
+    if rows is None:
+        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+    before = {int(p.ticket): p for p in rows}
+    gui = _gui_call(
+        "/order",
+        {
+            "symbol": symbol,
+            "side": side_str,
+            "volume": _format_volume(volume, step),
+            "sl": f"{sl:.{digits}f}",
+            "tp": f"{tp:.{digits}f}",
+            "expected_volume": volume,
+            "expected_sl": sl,
+            "expected_tp": tp,
+        },
+    )
+    position = _wait_for_position(
+        client, before, symbol, side_str, volume, sl, tp, info
+    )
+    print(
+        f"bridge: heretic order {symbol} {side_str} gui_ms={gui.get('latency_ms')}",
+        flush=True,
+    )
+    return {
+        "retcode": 10009,
+        "ticket": int(position.ticket),
+        "price": float(position.price_open),
+        "comment": "gui",
+    }
+
+
+def _close_deal_price(client: MetaTrader5, ticket: int) -> float:
+    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
+    while True:
+        deals = deals_payload(client, 1)
+        matching = [
+            deal
+            for deal in deals
+            if int(deal.get("position", 0)) == ticket
+            and int(deal.get("entry", 0)) == 1
+            and float(deal.get("price", 0.0)) > 0
+        ]
+        if matching:
+            latest = max(
+                matching,
+                key=lambda deal: (int(deal.get("time", 0)), int(deal.get("ticket", 0))),
+            )
+            return float(latest["price"])
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"gui close filled but closing deal for ticket {ticket} was not found"
+            )
+        time.sleep(GUI_POLL_INTERVAL)
+
+
+def close_payload_gui(client: MetaTrader5, body: dict) -> dict:
+    ticket = int(body["ticket"])
+    rows = client.positions_get()
+    if rows is None:
+        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+    matches = [p for p in rows if int(p.ticket) == ticket]
+    if not matches:
+        raise ValueError(f"position {ticket} not found")
+    position = matches[0]
+    volume = float(position.volume)
+    info = client.symbol_info(position.symbol)
+    if info is None:
+        raise ValueError(f"symbol {position.symbol!r} not found")
+    step = float(getattr(info, "volume_step", 0.0) or 0.0)
+    gui = _gui_call(
+        "/close",
+        {
+            "ticket": ticket,
+            "volume": _format_volume(volume, step),
+            "expected_volume": volume,
+        },
+    )
+    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
+    while time.monotonic() < deadline:
+        current = client.positions_get()
+        if current is None:
+            raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+        if not any(int(p.ticket) == ticket for p in current):
+            price = _close_deal_price(client, ticket)
+            print(
+                f"bridge: heretic close {ticket} gui_ms={gui.get('latency_ms')}",
+                flush=True,
+            )
+            return {"retcode": 10009, "price": price}
+        time.sleep(GUI_POLL_INTERVAL)
+    raise RuntimeError(
+        f"gui close not confirmed within {GUI_CONFIRM_TIMEOUT}s for ticket {ticket}"
+    )
+
+
+def modify_payload_gui(client: MetaTrader5, body: dict) -> dict:
+    ticket = int(body["ticket"])
+    if "sl" not in body and "tp" not in body:
+        raise ValueError("sl or tp required")
+    rows = client.positions_get()
+    if rows is None:
+        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+    matches = [p for p in rows if int(p.ticket) == ticket]
+    if not matches:
+        raise ValueError(f"position {ticket} not found")
+    position = matches[0]
+    symbol = position.symbol
+    info = client.symbol_info(symbol)
+    if info is None:
+        raise ValueError(f"symbol {symbol!r} not found")
+    digits = int(getattr(info, "digits", 2) or 2)
+    current_sl = float(getattr(position, "sl", 0.0) or 0.0)
+    current_tp = float(getattr(position, "tp", 0.0) or 0.0)
+    sl = (
+        round_price(client, symbol, float(body["sl"]))
+        if body.get("sl") is not None
+        else current_sl
+    )
+    tp = (
+        round_price(client, symbol, float(body["tp"]))
+        if body.get("tp") is not None
+        else current_tp
+    )
+    gui = _gui_call(
+        "/modify",
+        {
+            "ticket": ticket,
+            "sl": f"{sl:.{digits}f}",
+            "tp": f"{tp:.{digits}f}",
+            "expected_sl": sl,
+            "expected_tp": tp,
+            "current_sl": round(current_sl, digits),
+            "current_tp": round(current_tp, digits),
+            "current_sl_text": f"{round(current_sl, digits):.{digits}f}",
+            "current_tp_text": f"{round(current_tp, digits):.{digits}f}",
+        },
+    )
+    price_tol = _tick_tolerance(info, digits)
+    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
+    while time.monotonic() < deadline:
+        current = client.positions_get()
+        if current is None:
+            raise RuntimeError(f"positions_get returned None: {client.last_error()}")
+        updated = next((p for p in current if int(p.ticket) == ticket), None)
+        if updated is not None:
+            sl_ok = abs(float(getattr(updated, "sl", 0.0) or 0.0) - sl) <= price_tol
+            tp_ok = abs(float(getattr(updated, "tp", 0.0) or 0.0) - tp) <= price_tol
+            if sl_ok and tp_ok:
+                print(
+                    f"bridge: heretic modify {ticket} gui_ms={gui.get('latency_ms')}",
+                    flush=True,
+                )
+                return {"retcode": 10009, "sl": sl, "tp": tp, "comment": "gui"}
+        time.sleep(GUI_POLL_INTERVAL)
+    raise RuntimeError(
+        f"gui modify not confirmed within {GUI_CONFIRM_TIMEOUT}s for ticket {ticket}"
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hermes-quant-bridge/0.1.0"
 
@@ -395,13 +683,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        if parsed.path == "/healthz":
+            try:
+                if TRADING_MODE == "HERETIC":
+                    _gui_call("/healthz", timeout=3.0)
+                    acquired = _RPYC_LOCK.acquire(timeout=0.5)
+                else:
+                    acquired = _RPYC_LOCK.acquire()
+                if acquired:
+                    client = None
+                    try:
+                        client = connect()
+                    finally:
+                        if client is not None:
+                            close_rpyc(client)
+                        _RPYC_LOCK.release()
+                self._json(
+                    200,
+                    {
+                        "status": "ok",
+                        "service": "bridge",
+                        "trading_mode": TRADING_MODE,
+                    },
+                )
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                RuntimeError,
+                OSError,
+                EOFError,
+            ) as exc:
+                self._json(503, {"status": "error", "error": str(exc)})
+            return
         with _RPYC_LOCK:
             client = None
             try:
                 client = connect()
-                if parsed.path == "/healthz":
-                    self._json(200, {"status": "ok", "service": "bridge"})
-                elif parsed.path == "/account":
+                if parsed.path == "/account":
                     self._json(200, account_payload(client))
                 elif parsed.path == "/bars":
                     include_forming = query.get("include_forming", "0").lower() in (
@@ -452,11 +771,20 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._body()
                 client = connect()
                 if self.path == "/order":
-                    self._json(200, order_payload(client, body))
+                    if TRADING_MODE == "HERETIC":
+                        self._json(200, order_payload_gui(client, body))
+                    else:
+                        self._json(200, order_payload(client, body))
                 elif self.path == "/close":
-                    self._json(200, close_payload(client, body))
+                    if TRADING_MODE == "HERETIC":
+                        self._json(200, close_payload_gui(client, body))
+                    else:
+                        self._json(200, close_payload(client, body))
                 elif self.path == "/modify":
-                    self._json(200, modify_payload(client, body))
+                    if TRADING_MODE == "HERETIC":
+                        self._json(200, modify_payload_gui(client, body))
+                    else:
+                        self._json(200, modify_payload(client, body))
                 else:
                     self._json(404, {"error": "not found"})
             except (
@@ -477,8 +805,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    if TRADING_MODE not in ("NORMAL", "HERETIC"):
+        raise SystemExit(f"bridge: invalid TRADING_MODE {TRADING_MODE!r}")
     port = int(os.environ.get("PORT", "8090"))
-    print(f"bridge listening on :{port}", flush=True)
+    print(f"bridge listening on :{port} mode={TRADING_MODE}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
     return 0
 

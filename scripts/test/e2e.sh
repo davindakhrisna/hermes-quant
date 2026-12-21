@@ -13,6 +13,7 @@ fi
 
 ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
 DC=(docker compose --env-file "$ENV_FILE")
+bridge_mode=$("${DC[@]}" exec -T bridge python -c "import json, urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5)).get('trading_mode', 'NORMAL'))" 2>/dev/null || echo NORMAL)
 
 E2E_DB="${E2E_DB:-${POSTGRES_DB:-cloudquant}}"
 E2E_CORE_MODE="${E2E_CORE_MODE:-compose}"
@@ -74,17 +75,31 @@ import bridge
 client = bridge.connect()
 try:
     for position in (client.positions_get() or []):
-        if (position.comment or '').startswith('hermes-quant'):
-            bridge.close_payload(client, {'ticket': int(position.ticket)})
+        if (position.comment or '').startswith('hermes-quant') or bridge.TRADING_MODE == 'HERETIC':
+            payload = {'ticket': int(position.ticket)}
+            if bridge.TRADING_MODE == 'HERETIC':
+                bridge.close_payload_gui(client, payload)
+            else:
+                bridge.close_payload(client, payload)
 finally:
     bridge.close_rpyc(client)
 PY
 }
 
 close_test_positions
-psql_t "TRUNCATE notifications, copilot_signals, forward_trades, forward_tests, knowledge_cards, proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
+psql_t "TRUNCATE notifications, copilot_signals, replay_trades, replay_tests, replay_cursors, paper_trades, paper_tracks, knowledge_cards, proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
 psql_t "UPDATE whatsapp_config SET chat_id = '', verified = false, verified_at = NULL; UPDATE account_guardrails SET execution_mode = 'auto'" >/dev/null
 psql_t "UPDATE accounts SET day_pnl = 0, halted = false WHERE id = 1" >/dev/null
+psql_t "INSERT INTO replay_cursors (symbol, timeframe, replay_cursor_ts, realtime_cursor_ts, active_replay_test_id, updated_at)
+  VALUES
+    ('BTCUSDm', 'M15', now() - interval '200 days', now(), NULL, now()),
+    ('USTECm', 'M15', now() - interval '200 days', now(), NULL, now()),
+    ('XAUUSDm', 'M15', now() - interval '200 days', now(), NULL, now())
+  ON CONFLICT (symbol, timeframe) DO UPDATE
+    SET replay_cursor_ts = EXCLUDED.replay_cursor_ts,
+        realtime_cursor_ts = EXCLUDED.realtime_cursor_ts,
+        active_replay_test_id = NULL,
+        updated_at = now()" >/dev/null
 pass 'database reset'
 
 metrics=$(req GET /api/metrics)
@@ -125,13 +140,23 @@ pass "workspace A created (id=$id_a)"
 [[ "$(status_of POST /api/workspaces "$body_a")" == "409" ]] || fail 'duplicate config must be rejected'
 pass 'duplicate config rejected'
 
-cfg_b="${cfg_a//BTCUSDm/ETHUSDm}"
+cfg_b=$(jq -c '.instrument = "USTEC" | .broker_symbol = "USTECm"' <<<"$cfg_a")
 body_b=$(printf '{"name":"B","created_by":"operator","config":%s}' "$cfg_b")
 resp=$(req POST /api/workspaces "$body_b")
 id_b=$(jq -er .id <<<"$resp")
 pass "workspace B created (id=$id_b)"
 
-[[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "200" ]] || fail 'activation failed'
+[[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "409" ]] || fail 'activation passed without a proven sample'
+pass 'activation is gated by the 200-trade gate'
+
+psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
+  SELECT $id_a, 'seed-a-' || g, 'BTCUSDm', 'buy', 0.01, 100, 100,
+         CASE WHEN g % 3 = 0 THEN -1 ELSE 1.5 END,
+         CASE WHEN g % 3 = 0 THEN -1 ELSE 1.5 END,
+         'sl/tp'
+  FROM generate_series(1, 210) AS g" >/dev/null
+[[ "$(status_of POST "/api/workspaces/$id_a/activate")" == "200" ]] || fail 'activation failed after gate pass'
+psql_t "DELETE FROM trades WHERE ticket LIKE 'seed-a-%'" >/dev/null
 pass 'workspace A is the single live workspace'
 
 if psql_t "UPDATE workspace_configs SET target_wr = 60 WHERE workspace_id = $id_a" >/dev/null 2>&1; then
@@ -161,7 +186,7 @@ req POST "/api/proposals/$prop2_id/reject" >/dev/null
 [[ "$(status_of POST "/api/proposals/$prop2_id/promote")" == "410" ]] || fail 'rejected proposal promotion must be disabled'
 pass 'rejected proposal cannot be promoted'
 
-del_body=$(printf '{"name":"delete-test","created_by":"operator","config":{"instrument":"XRPUSD","broker_symbol":"XRPUSDm","timeframe":"M5","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}}')
+del_body=$(printf '{"name":"delete-test","created_by":"operator","config":{"instrument":"XAUUSD","broker_symbol":"XAUUSDm","timeframe":"M15","session_start_utc":"00:00","session_end_utc":"23:59","target_wr":55,"target_rr":2,"strategy_family":"donchian-breakout"}}')
 del_id=$(req POST /api/workspaces "$del_body" | jq -er .id)
 [[ "$(status_of DELETE "/api/workspaces/$del_id")" == "200" ]] || fail 'draft delete failed'
 [[ "$(psql_t "SELECT count(*) FROM workspaces WHERE id = $del_id")" == "0" ]] || fail 'draft still exists'
@@ -205,17 +230,53 @@ price=$(req GET "/api/price?name=BTCUSDm" | jq -er .ask)
 sl=$(jq -n "$price - 50")
 tp=$(jq -n "$price + 100")
 intent=$(printf '{"workspace_id":%s,"idem_key":"e2e-1","symbol":"BTCUSDm","side":"buy","volume":1.0,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_a" "$sl" "$tp")
+order_started=$(date +%s%3N)
 resp=$(req POST /api/intents "$intent")
+order_ms=$(($(date +%s%3N) - order_started))
 jq -e '.state == "filled"' <<<"$resp" >/dev/null || fail "intent was not filled: $resp"
 intent_id=$(jq -er .intent_id <<<"$resp")
 ticket=$(jq -er .ticket <<<"$resp")
 [[ "$ticket" != "DRY-"* ]] || fail 'fill must come from the broker, not a simulation'
-pass "order executed on MT5 (ticket=$ticket)"
+pass "order executed on MT5 (ticket=$ticket, ${order_ms}ms)"
+provenance=$(
+	"${DC[@]}" exec -T bridge python - "$ticket" <<'PY'
+import sys
+import bridge
+
+client = bridge.connect()
+try:
+    for position in client.positions_get() or []:
+        if int(position.ticket) == int(sys.argv[1]):
+            print(f"{int(getattr(position, 'magic', 0) or 0)}|{getattr(position, 'comment', '') or ''}")
+            break
+finally:
+    bridge.close_rpyc(client)
+PY
+)
+order_magic="${provenance%%|*}"
+order_comment="${provenance#*|}"
+if [[ "$bridge_mode" == "HERETIC" ]]; then
+	[[ "$order_magic" == "0" ]] || fail "HERETIC position magic is $order_magic"
+	[[ "$order_comment" != hermes-quant* ]] || fail "HERETIC position carried bot comment: $order_comment"
+	pass "HERETIC order recorded as manual (magic=$order_magic, comment='$order_comment')"
+else
+	[[ "$order_comment" == hermes-quant* ]] || fail "NORMAL order missing bridge comment: $order_comment"
+	pass "NORMAL order used API transport (comment='$order_comment')"
+fi
 [[ "$(psql_t "SELECT sl FROM positions WHERE ticket = '$ticket'")" != "0.00000" ]] || fail 'stop loss was not stored'
 pass 'stop loss stored on the position'
 stored_volume=$(psql_t "SELECT volume FROM positions WHERE ticket = '$ticket'")
 awk -v v="$stored_volume" 'BEGIN{exit !(v < 1)}' || fail "server accepted the caller volume: $stored_volume"
 pass "server sized the order to $stored_volume lots"
+
+bid=$(req GET "/api/price?name=BTCUSDm" | jq -er .bid)
+new_sl=$(jq -n --argjson sl "$sl" --argjson bid "$bid" \
+	'((($sl + 5) * 100 | round) / 100) as $cand | if $cand < $bid then $cand else $sl end')
+mod_resp=$(req POST "/api/positions/$ticket/modify" "$(jq -n --argjson sl "$new_sl" '{sl:$sl}')")
+jq -e --argjson sl "$new_sl" '.sl == $sl' <<<"$mod_resp" >/dev/null || fail "modify failed: $mod_resp"
+stored_sl=$(psql_t "SELECT sl FROM positions WHERE ticket = '$ticket'")
+awk -v a="$stored_sl" -v b="$new_sl" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<0.0001)}' || fail "modified stop loss not stored: $stored_sl != $new_sl"
+pass "position stop loss modified to $new_sl"
 
 resp2=$(req POST /api/intents "$intent")
 [[ "$(jq -r .intent_id <<<"$resp2")" == "$intent_id" ]] || fail 'idempotent replay created a new intent'
@@ -285,15 +346,22 @@ if [[ "$generated" != "0" ]]; then
 	pass 'proposal carries strategy params'
 fi
 
+psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
+  SELECT $id_b, 'seed-b-' || g, 'USTECm', 'buy', 0.01, 100, 100,
+         CASE WHEN g % 3 = 0 THEN -1 ELSE 1.5 END,
+         CASE WHEN g % 3 = 0 THEN -1 ELSE 1.5 END,
+         'sl/tp'
+  FROM generate_series(1, 210) AS g" >/dev/null
 [[ "$(status_of POST "/api/workspaces/$id_b/activate")" == "200" ]] || fail 'activation after flatten failed'
+psql_t "DELETE FROM trades WHERE ticket LIKE 'seed-b-%'" >/dev/null
 pass 'workspace B promoted after flatten'
 
 # Exit detection: close the position at the broker only, bypassing core. The
 # monitor must find the closing deal and write the trade with its R.
-price_b=$(req GET "/api/price?name=ETHUSDm" | jq -er .ask)
+price_b=$(req GET "/api/price?name=USTECm" | jq -er .ask)
 sl_b=$(jq -n "$price_b - 20")
 tp_b=$(jq -n "$price_b + 40")
-intent_b=$(printf '{"workspace_id":%s,"idem_key":"e2e-exit","symbol":"ETHUSDm","side":"buy","volume":0.1,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_b" "$sl_b" "$tp_b")
+intent_b=$(printf '{"workspace_id":%s,"idem_key":"e2e-exit","symbol":"USTECm","side":"buy","volume":0.1,"risk_pct":0.25,"sl":%s,"tp":%s}' "$id_b" "$sl_b" "$tp_b")
 resp=$(req POST /api/intents "$intent_b")
 jq -e '.state == "filled"' <<<"$resp" >/dev/null || fail "second order was not filled: $resp"
 ticket_b=$(jq -er .ticket <<<"$resp")
@@ -305,7 +373,10 @@ import bridge
 ticket = int(sys.argv[1])
 client = bridge.connect()
 try:
-    bridge.close_payload(client, {'ticket': ticket})
+    if bridge.TRADING_MODE == 'HERETIC':
+        bridge.close_payload_gui(client, {'ticket': ticket})
+    else:
+        bridge.close_payload(client, {'ticket': ticket})
 finally:
     bridge.close_rpyc(client)
 PY
@@ -342,15 +413,24 @@ pass 'live trading disabled again'
 # workspace automatically, without any human approval.
 live_id=$(psql_t "SELECT id FROM workspaces WHERE status = 'live'")
 for _ in $(seq 1 25); do
-	bar_count=$(psql_t "SELECT count(*) FROM bars WHERE symbol = 'ETHUSDm' AND timeframe = 'M15'")
+	bar_count=$(psql_t "SELECT count(*) FROM bars WHERE symbol = 'USTECm' AND timeframe = 'M15'")
 	[[ "$bar_count" -ge 100 ]] && break
 	sleep 3
 done
 psql_t "INSERT INTO trades (workspace_id, ticket, symbol, side, volume, open_price, close_price, pnl, r_multiple, exit_reason)
-  SELECT $live_id, 'rsi-sim-' || g, 'ETHUSDm', 'buy', 0.01, 100, 100, -1, -1, 'sl/tp'
+  SELECT $live_id, 'rsi-sim-' || g, 'USTECm', 'buy', 0.01, 100, 100, -1, -1, 'sl/tp'
   FROM generate_series(1, 30) AS g" >/dev/null
-promoted=$(run_py 'import core_client, rsi; print(rsi.run(core_client))' | tail -1)
-[[ "$promoted" =~ ^[0-9]+$ ]] && [[ "$promoted" != "0" ]] || fail "rsi did not promote: $promoted"
+# The isolated suite runs without the brain forward worker, so release the
+# historical replay slot that the core lifecycle queued for USTECm.
+psql_t "UPDATE replay_cursors SET active_replay_test_id = NULL WHERE symbol = 'USTECm' AND timeframe = 'M15'" >/dev/null
+rsi_raw=$(run_py 'import core_client, rsi, urllib.error
+try:
+    print(rsi.run(core_client))
+except urllib.error.HTTPError as exc:
+    print("RSIERR", exc.code, exc.read().decode())
+    print(0)' 2>&1)
+promoted=$(tail -1 <<<"$rsi_raw")
+[[ "$promoted" =~ ^[0-9]+$ ]] && [[ "$promoted" != "0" ]] || fail "rsi did not promote: $rsi_raw"
 [[ "$(psql_t "SELECT created_by FROM workspaces WHERE id = $promoted")" == "rsi-agent" ]] || fail 'rsi workspace has the wrong author'
 [[ "$(req GET /api/rsi/cycles | jq '.cycles | length')" -ge 1 ]] || fail 'rsi cycle was not recorded'
 psql_t "DELETE FROM trades WHERE ticket LIKE 'rsi-sim-%'" >/dev/null

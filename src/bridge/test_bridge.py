@@ -6,6 +6,7 @@ import importlib
 import sys
 import types
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 
 
@@ -221,3 +222,206 @@ class BridgeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GuiBridgeTests(unittest.TestCase):
+    def test_gui_order_uses_manual_dialog_and_waits_for_exact_position(self) -> None:
+        client = FakeClient()
+        client.positions = []
+        calls = []
+
+        def fake_gui(path, payload=None, timeout=None):
+            calls.append((path, payload))
+            client.positions = [
+                SimpleNamespace(
+                    ticket=100,
+                    symbol="BTCUSDm",
+                    type=0,
+                    volume=0.01,
+                    price_open=90010.0,
+                    sl=89000.0,
+                    tp=92000.0,
+                    magic=0,
+                    comment="",
+                )
+            ]
+            return {"ok": True}
+
+        with unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui):
+            res = bridge.order_payload_gui(
+                client,
+                {
+                    "symbol": "BTCUSDm",
+                    "side": "buy",
+                    "volume": 0.01,
+                    "sl": 89000.0,
+                    "tp": 92000.0,
+                },
+            )
+        self.assertEqual(res["retcode"], 10009)
+        self.assertEqual(res["ticket"], 100)
+        self.assertEqual(res["price"], 90010.0)
+        self.assertEqual(client.orders_sent, [])
+        self.assertEqual(calls[-1][0], "/order")
+        payload = calls[-1][1]
+        self.assertEqual(payload["volume"], "0.01")
+        self.assertEqual(payload["sl"], "89000.00")
+        self.assertEqual(payload["tp"], "92000.00")
+
+    def test_gui_order_fails_loud_when_position_mismatches(self) -> None:
+        client = FakeClient()
+        client.positions = []
+
+        def fake_gui(path, payload=None, timeout=None):
+            client.positions = [
+                SimpleNamespace(
+                    ticket=101,
+                    symbol="BTCUSDm",
+                    type=0,
+                    volume=0.01,
+                    price_open=90010.0,
+                    sl=1.0,
+                    tp=92000.0,
+                    magic=0,
+                    comment="",
+                )
+            ]
+            return {"ok": True}
+
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.05),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaises(RuntimeError),
+        ):
+            bridge.order_payload_gui(
+                client,
+                {
+                    "symbol": "BTCUSDm",
+                    "side": "buy",
+                    "volume": 0.01,
+                    "sl": 89000.0,
+                    "tp": 92000.0,
+                },
+            )
+        self.assertEqual(client.orders_sent, [])
+
+    def test_gui_order_propagates_agent_failure_without_api_fallback(self) -> None:
+        client = FakeClient()
+
+        with (
+            unittest.mock.patch.object(
+                bridge,
+                "_gui_call",
+                side_effect=RuntimeError("dialog readback failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "readback failed"),
+        ):
+            bridge.order_payload_gui(
+                client,
+                {
+                    "symbol": "BTCUSDm",
+                    "side": "buy",
+                    "volume": 0.01,
+                    "sl": 89000.0,
+                    "tp": 92000.0,
+                },
+            )
+        self.assertEqual(client.orders_sent, [])
+
+    def test_gui_close_waits_for_flat_position_and_reads_closing_deal(self) -> None:
+        client = FakeClient()
+        calls = []
+
+        def fake_gui(path, payload=None, timeout=None):
+            calls.append((path, payload))
+            client.positions = []
+            return {"ok": True}
+
+        deals = [
+            {
+                "ticket": 500,
+                "position": 42,
+                "entry": 1,
+                "price": 90005.5,
+                "time": 1700000100,
+            }
+        ]
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui),
+            unittest.mock.patch.object(bridge, "deals_payload", return_value=deals),
+        ):
+            res = bridge.close_payload_gui(client, {"ticket": 42})
+        self.assertEqual(res["retcode"], 10009)
+        self.assertEqual(res["price"], 90005.5)
+        self.assertEqual(calls[-1][0], "/close")
+        self.assertEqual(calls[-1][1]["expected_volume"], 0.05)
+
+    def test_gui_modify_rounds_and_confirms_new_stops(self) -> None:
+        client = FakeClient()
+        calls = []
+
+        def fake_gui(path, payload=None, timeout=None):
+            calls.append((path, payload))
+            client.positions[0].sl = payload["expected_sl"]
+            client.positions[0].tp = payload["expected_tp"]
+            return {"ok": True}
+
+        with unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui):
+            res = bridge.modify_payload_gui(
+                client,
+                {"ticket": 42, "sl": 90000.12345, "tp": 92500.55678},
+            )
+        self.assertEqual(res["retcode"], 10009)
+        self.assertEqual(res["sl"], 90000.12)
+        self.assertEqual(res["tp"], 92500.56)
+        payload = calls[-1][1]
+        self.assertEqual(payload["current_sl"], 89000.0)
+        self.assertEqual(payload["current_tp"], 92000.0)
+        self.assertEqual(payload["sl"], "90000.12")
+        self.assertEqual(payload["tp"], "92500.56")
+
+
+class GuiTimeoutTests(unittest.TestCase):
+    def test_gui_order_times_out_when_no_position_appears(self) -> None:
+        client = FakeClient()
+        client.positions = []
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", return_value={"ok": True}),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaisesRegex(RuntimeError, "gui order not confirmed"),
+        ):
+            bridge.order_payload_gui(
+                client,
+                {
+                    "symbol": "BTCUSDm",
+                    "side": "buy",
+                    "volume": 0.01,
+                    "sl": 89000.0,
+                    "tp": 92000.0,
+                },
+            )
+        self.assertEqual(client.orders_sent, [])
+
+    def test_gui_modify_times_out_when_stops_do_not_change(self) -> None:
+        client = FakeClient()
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", return_value={"ok": True}),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaisesRegex(RuntimeError, "gui modify not confirmed"),
+        ):
+            bridge.modify_payload_gui(client, {"ticket": 42, "sl": 90000.0})
+        self.assertEqual(client.orders_sent, [])
+
+    def test_gui_close_times_out_when_position_stays_open(self) -> None:
+        client = FakeClient()
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", return_value={"ok": True}),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaisesRegex(RuntimeError, "gui close not confirmed"),
+        ):
+            bridge.close_payload_gui(client, {"ticket": 42})
+        self.assertEqual(client.orders_sent, [])

@@ -38,9 +38,11 @@ until [ -S /tmp/.X11-unix/X0 ]; do
 	sleep 0.5
 done
 
-if ((vnc_enabled == 1)); then
-	openbox &
+# Start the window manager even without VNC so xdotool can activate and focus
+# MetaTrader dialogs in HERETIC mode.
+openbox &
 
+if ((vnc_enabled == 1)); then
 	# Bind VNC strictly to container loopback; disable XDamage/XRecord on Xvfb to prevent cursor/input freezes in Wine.
 	x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 -localhost -nopw -noxdamage -noxrecord -xkb -quiet &
 
