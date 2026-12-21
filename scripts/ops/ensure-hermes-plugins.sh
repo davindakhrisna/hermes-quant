@@ -92,3 +92,16 @@ if txt != orig:
     path.write_text(txt, encoding="utf-8")
     print("changed")
 PY
+
+# Install the Webapp desktop plugin as a standalone plugin (no unified-package
+# marker) so it is enabled by default and does not wait for an opt-in toggle.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+plugin_src="$script_dir/src/dashboard/webapp/plugin.js"
+if [ -f "$plugin_src" ]; then
+	home_dir="$(dirname "$cfg")"
+	target_dir="$home_dir/desktop-plugins/quant"
+	install -d -m 0755 "$target_dir"
+	rm -f "$target_dir/.hermes-package.json" "$target_dir/.hermes-catalog.json"
+	install -m 0644 "$plugin_src" "$target_dir/plugin.js"
+	chown 1000:1000 "$target_dir" "$target_dir/plugin.js" 2>/dev/null || true
+fi

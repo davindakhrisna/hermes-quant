@@ -121,6 +121,26 @@ def signal_for(rows: list[dict], strategy) -> int:
     return strategy.signal(to_bars(rows))
 
 
+def in_utc_session(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
+    start_text = str(start_hhmm or "").strip()
+    end_text = str(end_hhmm or "").strip()
+    if not start_text or not end_text:
+        return True
+    try:
+        sh, sm = (int(x) for x in start_text.split(":"))
+        eh, em = (int(x) for x in end_text.split(":"))
+    except ValueError:
+        return True
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return True
+    minute_of_day = (int(ts) % 86400) // 60
+    if end_m > start_m:
+        return start_m <= minute_of_day < end_m
+    return minute_of_day >= start_m or minute_of_day < end_m
+
+
 def poll_seconds(workspace: dict) -> float:
     """How often to look for a new bar. Scalping needs a fast loop."""
     params = workspace.get("params") or {}
@@ -545,9 +565,19 @@ def main(
                     )
                     if macro_note:
                         print(f"runner: {macro_note}", flush=True)
+            tf_span = TIMEFRAME_SECONDS.get(
+                str(workspace.get("timeframe", "")).upper(), 0
+            )
+            entry_ts = last_ts + tf_span if tf_span > 0 else last_ts
+            session_open = in_utc_session(
+                entry_ts,
+                str(workspace.get("session_start_utc") or ""),
+                str(workspace.get("session_end_utc") or ""),
+            )
             if (
                 not schedule_block_entry
                 and not workspace.get("paused")
+                and session_open
                 and should_act(current, last_ts, last_acted, signal)
             ):
                 symbol = core_client.symbol(workspace["symbol"])

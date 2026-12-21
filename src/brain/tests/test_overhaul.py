@@ -4,6 +4,7 @@ import unittest
 
 from engine import Bar, Costs, run
 from optimizer import _metrics, _passed, _thresholds
+from runner import in_utc_session
 from strategy import MeanReversion
 
 
@@ -65,6 +66,13 @@ class CalendarGateTests(unittest.TestCase):
         self.assertTrue(_passed(metrics, thresholds))
         metrics["dd"] = 19.0
         self.assertFalse(_passed(metrics, thresholds))
+
+    def test_runner_session_gate_enforces_utc_window(self) -> None:
+        ts = 1704067200 + 7 * 3600
+        self.assertTrue(in_utc_session(ts, "00:00", "23:59"))
+        self.assertFalse(in_utc_session(ts, "13:00", "21:00"))
+        self.assertTrue(in_utc_session(1704067200 + 14 * 3600, "13:00", "21:00"))
+        self.assertTrue(in_utc_session(1704067200 + 23 * 3600, "22:00", "02:00"))
 
     def test_mean_reversion_filters_are_causal(self) -> None:
         bars = [
