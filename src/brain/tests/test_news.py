@@ -1,9 +1,13 @@
 import io
+import json
+import tempfile
 import unittest
 import urllib.error
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest import mock
 
+import news_service
 from news import Event, halt_state
 from news_service import AtrRatioCache, needs_atr_ratio, sync_news_halt
 
@@ -96,3 +100,133 @@ class NewsTests(unittest.TestCase):
             self.assertEqual(patched.call_count, 1)
             self.assertEqual(cache.get(object(), now_mono=161.0), 1.80)
             self.assertEqual(patched.call_count, 2)
+
+
+class CalendarRefreshTests(unittest.TestCase):
+    def _patches(self, seed: Path, cache: Path):
+        return mock.patch.multiple(
+            news_service,
+            CALENDAR=str(seed),
+            CALENDAR_CACHE=str(cache),
+            CACHE_SECONDS=1800.0,
+            RETRY_SECONDS=600.0,
+            SOURCE="forexfactory",
+            _cache_loaded=False,
+            _cache_events=[],
+            _next_refresh_at=0.0,
+        )
+
+    def test_events_now_refreshes_persists_and_reuses_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.json"
+            cache = root / "state" / "calendar.json"
+            seed.write_text(
+                json.dumps(
+                    [{"name": "OLD", "at": T0.isoformat(), "tier": 1}]
+                ),
+                encoding="utf-8",
+            )
+            fetcher = mock.Mock(return_value=[Event("CPI", T0, 1)])
+            with (
+                self._patches(seed, cache),
+                mock.patch.object(news_service, "fetch_feed", fetcher),
+                mock.patch.object(news_service.time, "time", return_value=1000.0),
+            ):
+                self.assertEqual(news_service.events_now(), [Event("CPI", T0, 1)])
+                self.assertEqual(fetcher.call_count, 1)
+                self.assertTrue(cache.exists())
+                self.assertEqual(
+                    news_service.load(str(cache)), [Event("CPI", T0, 1)]
+                )
+                news_service.events_now()
+                self.assertEqual(fetcher.call_count, 1)
+                fetcher.return_value = [Event("NFP", T0 + timedelta(days=1), 1)]
+                with mock.patch.object(
+                    news_service.time, "time", return_value=2801.0
+                ):
+                    self.assertEqual(
+                        news_service.events_now(),
+                        [Event("NFP", T0 + timedelta(days=1), 1)],
+                    )
+                self.assertEqual(fetcher.call_count, 2)
+                self.assertEqual(
+                    news_service.load(str(cache)),
+                    [Event("NFP", T0 + timedelta(days=1), 1)],
+                )
+
+    def test_events_now_falls_back_to_persisted_cache_and_backs_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.json"
+            cache = root / "state" / "calendar.json"
+            seed.write_text("[]", encoding="utf-8")
+            cache.parent.mkdir(parents=True)
+            cache.write_text(
+                json.dumps(
+                    [{"name": "CACHED", "at": T0.isoformat(), "tier": 2}]
+                ),
+                encoding="utf-8",
+            )
+            fetcher = mock.Mock(side_effect=OSError("429"))
+            with (
+                self._patches(seed, cache),
+                mock.patch.object(news_service, "fetch_feed", fetcher),
+                mock.patch.object(news_service.time, "time", return_value=1000.0),
+            ):
+                self.assertEqual(
+                    news_service.events_now(), [Event("CACHED", T0, 2)]
+                )
+                self.assertEqual(fetcher.call_count, 1)
+                news_service.events_now()
+                self.assertEqual(fetcher.call_count, 1)
+                with mock.patch.object(
+                    news_service.time, "time", return_value=1601.0
+                ):
+                    self.assertEqual(
+                        news_service.events_now(), [Event("CACHED", T0, 2)]
+                    )
+                self.assertEqual(fetcher.call_count, 2)
+
+    def test_events_now_falls_back_to_seed_when_cache_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.json"
+            cache = root / "state" / "calendar.json"
+            seed.write_text(
+                json.dumps(
+                    [{"name": "SEED", "at": T0.isoformat(), "tier": 1}]
+                ),
+                encoding="utf-8",
+            )
+            with (
+                self._patches(seed, cache),
+                mock.patch.object(
+                    news_service, "fetch_feed", side_effect=OSError("unavailable")
+                ),
+                mock.patch.object(news_service.time, "time", return_value=1000.0),
+            ):
+                self.assertEqual(news_service.events_now(), [Event("SEED", T0, 1)])
+
+    def test_events_now_does_not_overwrite_cache_with_empty_feed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.json"
+            cache = root / "state" / "calendar.json"
+            seed.write_text("[]", encoding="utf-8")
+            cache.parent.mkdir(parents=True)
+            cache.write_text(
+                json.dumps(
+                    [{"name": "KEEP", "at": T0.isoformat(), "tier": 1}]
+                ),
+                encoding="utf-8",
+            )
+            with (
+                self._patches(seed, cache),
+                mock.patch.object(news_service, "fetch_feed", return_value=[]),
+                mock.patch.object(news_service.time, "time", return_value=1000.0),
+            ):
+                self.assertEqual(news_service.events_now(), [Event("KEEP", T0, 1)])
+                self.assertEqual(
+                    news_service.load(str(cache)), [Event("KEEP", T0, 1)]
+                )

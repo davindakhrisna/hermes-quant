@@ -9,9 +9,9 @@ import time
 import urllib.error
 import zlib
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import core_client
-from engine import Bar
 from headlines import bias as headline_bias
 from headlines import fetch as fetch_headlines
 from indicators.common import atr_last
@@ -27,50 +27,81 @@ from news import COOLDOWN, Event, halt_state
 from news_feed import fetch as fetch_feed
 
 CALENDAR = os.environ.get("NEWS_CALENDAR", "/app/news/calendar.json")
+CALENDAR_CACHE = os.environ.get(
+    "NEWS_CALENDAR_CACHE", str(Path(CALENDAR).with_name("calendar.live.json"))
+)
 INTERVAL = float(os.environ.get("NEWS_INTERVAL", "60"))
 ATR_CACHE_SECONDS = float(os.environ.get("NEWS_ATR_CACHE_SECONDS", "60"))
 SOURCE = os.environ.get("NEWS_SOURCE", "forexfactory")
+CACHE_SECONDS = float(os.environ.get("NEWS_REFRESH_SECONDS", "1800"))
+RETRY_SECONDS = float(os.environ.get("NEWS_RETRY_SECONDS", "600"))
 
 
-def load() -> list[Event]:
-    with open(CALENDAR) as handle:
+def load(path: str = CALENDAR) -> list[Event]:
+    with open(path, encoding="utf-8") as handle:
         rows = json.load(handle)
     return [
         Event(
-            name=row["name"],
-            at=datetime.fromisoformat(row["at"]).astimezone(UTC),
+            name=str(row["name"]),
+            at=datetime.fromisoformat(str(row["at"])).astimezone(UTC),
             tier=int(row["tier"]),
         )
         for row in rows
     ]
 
 
-CACHE_SECONDS = 900.0
-_cache_at: float = 0.0
+def _write_calendar(events: list[Event]) -> None:
+    path = Path(CALENDAR_CACHE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"name": event.name, "at": event.at.astimezone(UTC).isoformat(), "tier": event.tier}
+        for event in sorted(events, key=lambda item: (item.at, item.name, item.tier))
+    ]
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+_next_refresh_at: float = 0.0
 _cache_loaded: bool = False
 _cache_events: list[Event] = []
 
 
 def events_now() -> list[Event]:
-    global _cache_at, _cache_loaded, _cache_events
+    global _cache_events, _cache_loaded, _next_refresh_at
     if SOURCE != "forexfactory":
-        return load()
+        return load(CALENDAR)
     now = time.time()
-    if _cache_loaded and now - _cache_at < CACHE_SECONDS:
+    if _cache_loaded and now < _next_refresh_at:
         return _cache_events
     try:
         events = fetch_feed()
+        if not events:
+            raise ValueError("feed returned no USD high/medium events")
         _cache_events = events
         _cache_loaded = True
-        _cache_at = now
+        _next_refresh_at = now + CACHE_SECONDS
+        try:
+            _write_calendar(events)
+        except OSError as exc:
+            print(f"news: calendar cache write failed ({exc})", flush=True)
+        print(
+            f"news: calendar refreshed ({len(events)} events, next in {int(CACHE_SECONDS)}s)",
+            flush=True,
+        )
         return events
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"news: feed unavailable ({exc}), keeping the last calendar", flush=True)
         _cache_loaded = True
-        _cache_at = now  # back off before retrying, the feed rate-limits
+        _next_refresh_at = now + RETRY_SECONDS
+        if not _cache_events:
+            try:
+                _cache_events = load(CALENDAR_CACHE)
+            except (OSError, ValueError, KeyError, TypeError):
+                _cache_events = []
         if _cache_events:
             return _cache_events
-    return load()
+    return load(CALENDAR)
 
 
 def needs_atr_ratio(now_utc: datetime, events: list[Event]) -> bool:
@@ -108,13 +139,15 @@ class AtrRatioCache:
 
 def current_atr_ratio(client) -> float:
     """Compute live ATR5 / ATR20 ratio from the active workspace's recent closed bars."""
+    import engine
+
     try:
         ws = client.workspace()
         rows = client.bars(ws["symbol"], ws["timeframe"], 40)
         if len(rows) < 22:
             return 1.0
         bars = [
-            Bar(
+            engine.Bar(
                 ts=int(r["ts"]),
                 open=float(r["open"]),
                 high=float(r["high"]),
@@ -133,6 +166,8 @@ def current_atr_ratio(client) -> float:
 
 def current_vsi_regime(client) -> tuple[str, str]:
     """Return (instrument, vsi_regime) for the live workspace when bars suffice."""
+    import engine
+
     try:
         ws = client.workspace()
         inst = str(ws.get("instrument") or "").upper()
@@ -140,7 +175,7 @@ def current_vsi_regime(client) -> tuple[str, str]:
         if len(rows) < 70:
             return inst, "normal"
         bars = [
-            Bar(
+            engine.Bar(
                 ts=int(r["ts"]),
                 open=float(r["open"]),
                 high=float(r["high"]),

@@ -150,8 +150,13 @@ services:
       - BRAIN_RUN_WORKERS=1
       - OPTIMIZER_INTERVAL=10
       - NEWS_CALENDAR=/app/news/calendar.json
+      - NEWS_CALENDAR_CACHE=/app/state/calendar.json
       - NEWS_SOURCE=${NEWS_SOURCE:-forexfactory}
       - NEWS_INTERVAL=${NEWS_INTERVAL:-60}
+      - NEWS_REFRESH_SECONDS=${NEWS_REFRESH_SECONDS:-1800}
+      - NEWS_RETRY_SECONDS=${NEWS_RETRY_SECONDS:-600}
+    volumes:
+      - newsdata:/app/state
     depends_on:
       core:
         condition: service_healthy
@@ -237,3 +242,4 @@ networks:
 volumes:
   qdrantdata:
   pgdata:
+  newsdata:

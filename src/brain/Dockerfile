@@ -9,7 +9,7 @@ COPY backtest ./backtest
 COPY macro ./macro
 COPY knowledge ./knowledge
 COPY rsi ./rsi
-RUN chmod -R a+rX /app
+RUN mkdir -p /app/state && chown -R app:app /app/state && chmod -R a+rX /app
 USER app
 EXPOSE 8081
 CMD ["python", "app.py"]

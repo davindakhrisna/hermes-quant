@@ -59,7 +59,8 @@ docker compose --profile hermes up -d
 1. Open `http://127.0.0.1:3000` (login: `CUSTOM_USER` / `PASSWORD`) and sign in to your broker in MT5. First boot takes 5 to 10 minutes.
 2. For `TRADING_MODE=NORMAL`, enable **Algo Trading** in MT5 so `order_send` is accepted. For `TRADING_MODE=HERETIC`, orders are entered through the terminal GUI and Algo Trading can stay off.
 3. Open the Quant dashboard at `http://127.0.0.1:9119/quant` (Hermes Webapp on port `HERMES_PORT`, default `9119`).
-4. On a fresh database the core seeds three paper slots once canonical symbols and M15 history are ready: BTCUSD (`donchian-breakout`), USTEC (`htf-trend-pullback`) and XAUUSD (`dv-zscore-regime`), marked `auto_generated`. They never go live automatically; if one degrades, RSI triggers a new candidate. Set `DEFAULT_PAPER_SLOTS=0` to disable the seed.
+4. On a fresh database the core seeds three paper slots once canonical symbols and M15 history are ready: BTCUSD (`donchian-breakout`), USTEC (`htf-trend-pullback`) and XAUUSD (`dv-zscore-regime`), marked `auto_generated`. When a seeded slot fails its replay gate, the deterministic optimizer and RSI loop produce replacement candidates subject to the account gate and live-arming guardrails. Set `DEFAULT_PAPER_SLOTS=0` to disable the seed.
+5. The news worker refreshes the live ForexFactory USD high/medium calendar on startup and every `NEWS_REFRESH_SECONDS` (default 1800), retries failed fetches after `NEWS_RETRY_SECONDS` (default 600), and atomically persists the latest good calendar in `/app/state/calendar.json` inside the `newsdata` volume. If the feed is unavailable it falls back to the persisted cache, then to the baked seed calendar.
 
 Run only one Hermes container per `/opt/data` volume. The database ships with pinned news-calendar migrations; historical replay fails closed if a replay window has no news coverage.
 
