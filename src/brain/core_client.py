@@ -90,6 +90,9 @@ def workspaces() -> list[dict]:
     return _request("GET", "/api/workspaces")["workspaces"]
 
 
+def replay_cursors() -> list[dict]:
+    return _request("GET", "/api/replay/cursors", timeout=10.0).get("cursors", [])
+
 def canonical_symbols() -> list[dict]:
     return _request("GET", "/api/canonical-symbols", timeout=10.0)["symbols"]
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from datetime import UTC, datetime
 
 import core_client
 import simulation
@@ -299,6 +300,18 @@ def _passed(m: dict, th: dict) -> bool:
     )
 
 
+def _parse_ts(value) -> float:
+    if not value:
+        return 0.0
+    try:
+        parsed = datetime.fromisoformat(str(value))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    except ValueError:
+        return 0.0
+
+
 def _costs_for(symbol: str, info: dict) -> Costs:
     spread = 0.0
     try:
@@ -453,6 +466,10 @@ def poll_once() -> int:
         return 0
     th = _thresholds(settings)
     profile = _profile(settings)
+    try:
+        cursors = {str(c.get("symbol") or ""): c for c in core_client.replay_cursors()}
+    except (OSError, ValueError, KeyError, RuntimeError):
+        cursors = {}
     created = 0
     for info in symbols:
         canonical = str(info.get("canonical") or "").upper()
@@ -479,6 +496,16 @@ def poll_once() -> int:
                     need_candidate = False
                     break
         if not need_candidate:
+            continue
+        cursor_row = cursors.get(symbol) or {}
+        cursor_ts = _parse_ts(cursor_row.get("replay_cursor_ts"))
+        latest_ts = _parse_ts(cursor_row.get("realtime_cursor_ts"))
+        if cursor_ts and latest_ts and cursor_ts + 180 * 86400 > latest_ts + 86400:
+            print(
+                f"optimizer: {canonical} skipped (insufficient replay runway: "
+                f"cursor={cursor_row.get('replay_cursor_ts')} latest={cursor_row.get('realtime_cursor_ts')})",
+                flush=True,
+            )
             continue
         try:
             rows = core_client.research_bars(canonical, "M15", 45000)

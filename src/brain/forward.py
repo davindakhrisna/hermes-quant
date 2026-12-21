@@ -161,6 +161,19 @@ def _run_replay_test(test: dict, core) -> str | None:
     start = _parse_ts(test.get("start_bar_ts"))
     end = _parse_ts(test.get("window_end_ts"))
     target = int(profile.get("gate_target_trades") or 200)
+    if end > time.time() + 300:
+        core.record_replay_result(
+            test_id,
+            [],
+            start,
+            True,
+            "replay_window_ahead_of_clock",
+        )
+        print(
+            f"forward: replay #{test_id} failed closed: window end is in the future",
+            flush=True,
+        )
+        return None
     if not core.news_coverage(start, end):
         core.record_replay_result(
             test_id,
