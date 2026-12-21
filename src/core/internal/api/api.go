@@ -484,7 +484,7 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	var params []byte
 	var pausedAt *time.Time
 	var pauseReason string
-	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params, w.paused_at, w.pause_reason FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
+	err := s.pool.QueryRow(r.Context(), "SELECT w.id, c.instrument, COALESCE(NULLIF((SELECT broker_symbol FROM canonical_symbols WHERE canonical = c.instrument), ''), c.broker_symbol), c.timeframe, c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params, w.paused_at, w.pause_reason FROM workspace_configs c JOIN workspaces w ON w.id = c.workspace_id WHERE w.status = 'live'").
 		Scan(&id, &instrument, &symbol, &timeframe, &start, &end, &targetWR, &targetRR, &dailyDD, &family, &params, &pausedAt, &pauseReason)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, errors.New("api: no live workspace"))
@@ -1291,6 +1291,12 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.market != nil {
+		resolvedSymbol, err := s.resolveSymbol(r.Context(), req.Symbol)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		req.Symbol = resolvedSymbol
 		info, err := s.market.Symbol(r.Context(), req.Symbol)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)

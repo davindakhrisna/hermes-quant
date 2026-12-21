@@ -18,6 +18,7 @@ import (
 
 	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/broker"
+	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/risk"
 	"hermes-quant/core/internal/trade"
 )
@@ -250,6 +251,13 @@ func New(pool *pgxpool.Pool, b broker.Broker) *Gateway {
 }
 
 // SeedAccount makes the single account row idempotent.
+
+func sameCanonicalInstrument(a, b string) bool {
+	ca, okA := canonical.CanonicalOf(a)
+	cb, okB := canonical.CanonicalOf(b)
+	return okA && okB && ca == cb
+}
+
 func (g *Gateway) SeedAccount(ctx context.Context, equity float64, mode string) error {
 	if mode != "hedging" && mode != "netting" {
 		return fmt.Errorf("gateway: account mode %q must be hedging or netting", mode)
@@ -585,7 +593,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		}
 		return IntentResult{IntentID: intentID, State: "rejected", Reason: "live trading disabled (enable it in the dashboard)"}, nil
 	}
-	if req.Symbol != cfg.BrokerSymbol {
+	if req.Symbol != cfg.BrokerSymbol && !sameCanonicalInstrument(req.Symbol, cfg.BrokerSymbol) {
 		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
 			return IntentResult{}, err
 		}

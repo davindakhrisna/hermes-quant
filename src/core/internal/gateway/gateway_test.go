@@ -157,3 +157,17 @@ func TestSamePayloadNormalisesKeyOrder(t *testing.T) {
 		t.Fatal("different payloads must not match")
 	}
 }
+func TestSameCanonicalInstrument(t *testing.T) {
+	if !sameCanonicalInstrument("XAUUSDm", "XAUUSD") {
+		t.Fatal("expected broker suffix alias to match canonical XAUUSD")
+	}
+	if !sameCanonicalInstrument("XAUUSD", "XAUUSDm") {
+		t.Fatal("expected canonical and suffix alias to match")
+	}
+	if sameCanonicalInstrument("XAUUSDm", "BTCUSDm") {
+		t.Fatal("different instruments must not match")
+	}
+	if sameCanonicalInstrument("XAUUSDm", "BOGUS") {
+		t.Fatal("unknown symbol must not match")
+	}
+}
