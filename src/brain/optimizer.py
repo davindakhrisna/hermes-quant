@@ -507,7 +507,7 @@ def poll_once() -> int:
             if best is None:
                 continue
             score, candidate, results = best
-            trial = int(time.time())
+            trial = int(time.time()) % 99991 or 1
             day = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
             config = {
                 "instrument": canonical,
