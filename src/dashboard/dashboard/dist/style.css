@@ -197,8 +197,7 @@
   width: 100%;
   padding: 8px 11px;
   border: 0;
-  border-left: 2px solid transparent;
-  border-radius: 0 calc(var(--q-radius) * 0.35) calc(var(--q-radius) * 0.35) 0;
+  border-radius: calc(var(--q-radius) * 0.35);
   background: transparent;
   color: var(--q-muted-ink);
   font: inherit;
@@ -225,7 +224,6 @@
   color: var(--q-ink);
   font-weight: 650;
   background: var(--q-accent-soft);
-  border-left-color: var(--q-primary);
 }
 
 .q-content {
@@ -316,8 +314,7 @@
   margin-top: 12px;
   padding: 10px 14px;
   border: 1px solid var(--q-border);
-  border-left: 3px solid var(--q-primary);
-  border-radius: 0 calc(var(--q-radius) * 0.35) calc(var(--q-radius) * 0.35) 0;
+  border-radius: calc(var(--q-radius) * 0.35);
   background: var(--q-surface);
   color: var(--q-ink);
   font-size: 12.5px;
@@ -326,14 +323,12 @@
 
 .q-banner-danger {
   border-color: color-mix(in srgb, var(--q-danger) 40%, var(--q-border));
-  border-left-color: var(--q-danger);
   color: var(--q-danger);
   background: color-mix(in srgb, var(--q-danger) 7%, var(--q-surface));
 }
 
 .q-banner-ok {
   border-color: color-mix(in srgb, var(--q-pos) 40%, var(--q-border));
-  border-left-color: var(--q-pos);
   color: var(--q-pos);
   background: color-mix(in srgb, var(--q-pos) 7%, var(--q-surface));
 }
@@ -774,8 +769,7 @@
 .q-lesson {
   padding: 11px 13px;
   border: 1px solid var(--q-border);
-  border-left: 2px solid var(--q-border-strong);
-  border-radius: 0 calc(var(--q-radius) * 0.35) calc(var(--q-radius) * 0.35) 0;
+  border-radius: calc(var(--q-radius) * 0.35);
   background: var(--q-surface);
 }
 
@@ -873,7 +867,6 @@
     flex: 0 0 auto;
     width: auto;
     padding: 8px 10px;
-    border-left: 0;
     border-bottom: 2px solid transparent;
     border-radius: 0;
   }
