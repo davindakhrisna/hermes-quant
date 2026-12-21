@@ -8,6 +8,12 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+from backtest.validation import (
+    MIN_OBSERVATIONS,
+    moment_shape,
+    probabilistic_sharpe_ratio,
+    sharpe_ratio,
+)
 from engine import Bar, Costs, Result, run
 
 
@@ -31,6 +37,8 @@ class WFOResult:
     oos_profit_factor: float = 0.0
     oos_max_dd_r: float = 0.0
     oos_win_rate: float = 0.0
+    oos_sharpe: float = 0.0
+    oos_psr: float = 0.0
     positive_folds: int = 0
     positive_fold_ratio: float = 0.0
     data_hash: str = ""
@@ -55,6 +63,22 @@ def multiple_testing_hurdle(base_expectancy_r: float, n_trials: int) -> float:
     """Increase required OOS expectancy logarithmically with cumulative trials tested."""
     trials = max(1, int(n_trials))
     return base_expectancy_r + 0.03 * math.log1p(trials - 1)
+
+
+def sample_sharpe_stats(rs: Sequence[float]) -> tuple[float, float]:
+    if len(rs) < 2:
+        return 0.0, 0.0
+    try:
+        sharpe = sharpe_ratio(rs)
+    except ValueError:
+        return 0.0, 0.0
+    if not math.isfinite(sharpe):
+        return 0.0, 0.0
+    psr = 0.0
+    if len(rs) >= MIN_OBSERVATIONS:
+        skew, kurtosis = moment_shape(rs)
+        psr = probabilistic_sharpe_ratio(sharpe, len(rs), skew=skew, kurtosis=kurtosis)
+    return round(sharpe, 4), round(psr, 4)
 
 
 def _pf(rs: list[float]) -> float:
@@ -174,6 +198,7 @@ def walk_forward(
     total_n = len(all_oos_rs)
     agg_exp = sum(all_oos_rs) / total_n if total_n else 0.0
     agg_wr = 100.0 * sum(1 for r in all_oos_rs if r > 0) / total_n if total_n else 0.0
+    oos_sharpe, oos_psr = sample_sharpe_stats(all_oos_rs)
     return WFOResult(
         folds=fold_rows,
         total_oos_n=total_n,
@@ -181,6 +206,8 @@ def walk_forward(
         oos_profit_factor=round(_pf(all_oos_rs), 3),
         oos_max_dd_r=round(_max_dd_r(all_oos_rs), 2),
         oos_win_rate=round(agg_wr, 1),
+        oos_sharpe=oos_sharpe,
+        oos_psr=oos_psr,
         positive_folds=pos_folds,
         positive_fold_ratio=round(pos_folds / folds, 3),
         data_hash=bars_digest(bars),
@@ -198,6 +225,7 @@ def evaluate_wfo_gate(
     min_improvement_r: float = 0.05,
     min_pf: float = 1.25,
     max_dd_r: float = 10.0,
+    min_psr: float = 0.0,
 ) -> tuple[bool, list[str]]:
     """Deterministic Stage-4 promotion gate for candidate strategies."""
     reasons: list[str] = []
@@ -218,4 +246,6 @@ def evaluate_wfo_gate(
         reasons.append(f"oos_pf {candidate.oos_profit_factor:.3f} < {min_pf:.2f}")
     if candidate.oos_max_dd_r > max_dd_r:
         reasons.append(f"oos_max_dd_r {candidate.oos_max_dd_r:.2f} > {max_dd_r:.2f}")
+    if min_psr > 0.0 and candidate.oos_psr < min_psr:
+        reasons.append(f"oos_psr {candidate.oos_psr:.3f} < {min_psr:.2f}")
     return len(reasons) == 0, reasons

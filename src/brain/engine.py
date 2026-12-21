@@ -160,11 +160,47 @@ def compute_managed_sl(
     return best if moved else None
 
 
+class _BarsView(Sequence):
+    __slots__ = ("_bars", "_length", "_offset")
+
+    def __init__(
+        self, bars: Sequence[Bar], offset: int = 0, length: int | None = None
+    ) -> None:
+        self._bars = bars
+        self._offset = offset
+        self._length = len(bars) - offset if length is None else length
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self._length)
+            if step == 1:
+                return _BarsView(self._bars, self._offset + start, max(0, stop - start))
+            return [self._bars[self._offset + i] for i in range(start, stop, step)]
+        index = key + self._length if key < 0 else key
+        if index < 0 or index >= self._length:
+            raise IndexError(key)
+        return self._bars[self._offset + index]
+
+    def __iter__(self):
+        end = self._offset + self._length
+        for index in range(self._offset, end):
+            yield self._bars[index]
+
+
 def _signal_series(bars: Sequence[Bar], strategy) -> list[int]:
     """Signals are produced with only bars[0..i] visible."""
+    compute = getattr(strategy, "signals", None)
+    if callable(compute):
+        out = list(compute(bars))
+        if len(out) != len(bars):
+            raise ValueError("engine: strategy.signals must align 1:1 with bars")
+        return [int(signal) for signal in out]
     out: list[int] = [0] * len(bars)
     for i in range(len(bars)):
-        out[i] = strategy.signal(bars[: i + 1])
+        out[i] = strategy.signal(_BarsView(bars, 0, i + 1))
     return out
 
 
@@ -374,6 +410,7 @@ def run(
         want = signals[i]
         if trade_start_ts is not None and curr.ts <= trade_start_ts:
             want = 0
+        roll_calendar(nxt.ts, equity)
 
         if position is not None:
             filled = position

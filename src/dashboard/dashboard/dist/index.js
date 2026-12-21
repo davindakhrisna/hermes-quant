@@ -1,9 +1,3 @@
-/* Quant control center dashboard plugin.
- *
- * Theme contract: zero hardcoded colors or palettes; relies exclusively on
- * Hermes dashboard CSS variables (var(--...)) and semantic classes
- * text-text-primary / text-text-secondary.
- */
 (function () {
 	"use strict";
 
@@ -12,3612 +6,3349 @@
 		var h = React.createElement;
 		var API = "/api/plugins/quant";
 		var POLL_MS = 5000;
-
-		var INSTRUMENTS = [
-			{ tag: "BTCUSD", defaultSymbol: "BTCUSDm", start: "00:00", end: "00:00" },
-			{ tag: "USTEC", defaultSymbol: "USTECm", start: "13:30", end: "20:00" },
-			{ tag: "XAUUSD", defaultSymbol: "XAUUSDm", start: "07:00", end: "20:00" },
-		];
+		var CANONICAL = ["BTCUSD", "USTEC", "XAUUSD"];
 		var TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"];
 		var FAMILIES = [
-			{ id: "dv-zscore-regime", label: "DV-ZScore Regime (VSI adaptive)" },
-			{ id: "htf-trend-pullback", label: "HTF Trend Pullback (KDAS AVWAP)" },
-			{ id: "donchian-breakout", label: "Donchian Breakout" },
-			{ id: "mean-reversion", label: "Mean Reversion (Z-Score)" },
-			{ id: "scalp-momentum", label: "Scalp Momentum (EMA cross)" },
+			"mean-reversion",
+			"technical-basic",
+			"donchian-breakout",
+			"scalp-momentum",
+			"dv-zscore-regime",
+			"htf-trend-pullback",
+		];
+		var TABS = [
+			{ id: "overview", label: "Overview" },
+			{ id: "analytics", label: "Analytics" },
+			{ id: "workspaces", label: "Strategies" },
+			{ id: "symbols", label: "Symbols" },
+			{ id: "execution", label: "Execution" },
+			{ id: "replay", label: "Replay & Shadow" },
+			{ id: "ai", label: "AI Lab" },
+			{ id: "controls", label: "Risk & Controls" },
+			{ id: "system", label: "System" },
 		];
 
-		function useJson(path, rev) {
-			var state = React.useState({ data: null, error: null });
+		function num(value, digits) {
+			if (value === null || value === undefined || value === "") return "-";
+			var n = Number(value);
+			if (!isFinite(n)) return "-";
+			return n.toLocaleString(undefined, {
+				minimumFractionDigits: digits === undefined ? 2 : digits,
+				maximumFractionDigits: digits === undefined ? 2 : digits,
+			});
+		}
+
+		function signed(value, digits) {
+			var n = Number(value);
+			if (!isFinite(n)) return "-";
+			return (n > 0 ? "+" : "") + num(n, digits === undefined ? 2 : digits);
+		}
+
+		function pct(value, digits) {
+			var n = Number(value);
+			if (!isFinite(n)) return "-";
+			return num(n, digits === undefined ? 1 : digits) + "%";
+		}
+
+		function shortTime(value) {
+			if (!value) return "-";
+			return String(value).replace("T", " ").replace("Z", "").slice(0, 19);
+		}
+
+		function age(value) {
+			if (!value) return "no bars";
+			var sec = Math.max(
+				0,
+				Math.round((Date.now() - new Date(value).getTime()) / 1000),
+			);
+			if (!isFinite(sec)) return "unknown";
+			if (sec < 120) return sec + "s ago";
+			if (sec < 7200) return Math.round(sec / 60) + "m ago";
+			if (sec < 172800) return Math.round(sec / 3600) + "h ago";
+			return Math.round(sec / 86400) + "d ago";
+		}
+
+		function cls() {
+			return Array.prototype.slice.call(arguments).filter(Boolean).join(" ");
+		}
+
+		function textOf(value) {
+			if (value === null || value === undefined) return "";
+			if (typeof value === "string") return value;
+			try {
+				return JSON.stringify(value);
+			} catch (err) {
+				return String(value);
+			}
+		}
+
+		function statusBadge(status) {
+			var tone = "q-badge";
+			if (status === "live") tone += " q-badge-live";
+			else if (status === "passed" || status === "paper")
+				tone += " q-badge-pos";
+			else if (status === "failed" || status === "timeout")
+				tone += " q-badge-neg";
+			else if (status === "running" || status === "draft")
+				tone += " q-badge-warn";
+			return h("span", { className: tone }, String(status || "unknown"));
+		}
+
+		function useJson(path, rev, interval) {
+			var state = React.useState({ data: null, error: null, loading: true });
 			var value = state[0];
 			var setValue = state[1];
-
 			React.useEffect(
 				function () {
 					var alive = true;
+					if (!path) {
+						setValue({ data: null, error: null, loading: false });
+						return function () {};
+					}
 					function tick() {
-						SDK.fetchJSON(path)
+						SDK.fetchJSON(API + path)
 							.then(function (data) {
-								if (alive) setValue({ data: data, error: null });
+								if (alive)
+									setValue({ data: data, error: null, loading: false });
 							})
 							.catch(function (err) {
-								if (alive) setValue({ data: null, error: String(err) });
+								if (alive)
+									setValue({ data: null, error: String(err), loading: false });
 							});
 					}
 					tick();
-					var handle = setInterval(tick, POLL_MS);
+					var handle = setInterval(tick, interval || POLL_MS);
 					return function () {
 						alive = false;
 						clearInterval(handle);
 					};
 				},
-				[path, rev],
+				[path, rev, interval],
 			);
-
 			return value;
 		}
 
-		function fmtNum(v, decimals) {
-			if (v === null || v === undefined || v === "") return "-";
-			var n = Number(v);
-			if (!isFinite(n)) return "-";
-			return n.toFixed(decimals === undefined ? 2 : decimals);
-		}
-
-		function fmtSigned(v, decimals, suffix) {
-			if (v === null || v === undefined || v === "") return "-";
-			var n = Number(v);
-			if (!isFinite(n)) return "-";
-			return (
-				(n > 0 ? "+" : "") +
-				n.toFixed(decimals === undefined ? 2 : decimals) +
-				(suffix || "")
+		function request(path, options) {
+			var opts = options || {};
+			opts.headers = Object.assign(
+				{ "Content-Type": "application/json" },
+				opts.headers || {},
 			);
+			return SDK.fetchJSON(API + path, opts);
 		}
 
-		function barAge(iso) {
-			if (!iso) return "No bars yet";
-			var sec = Math.max(
-				0,
-				Math.round((Date.now() - new Date(iso).getTime()) / 1000),
-			);
-			if (!isFinite(sec)) return "Unknown";
-			if (sec < 120) return sec + "s ago";
-			var min = Math.round(sec / 60);
-			return min + "m ago" + (min > 60 ? " (stale)" : "");
+		function post(path, body) {
+			return request(path, {
+				method: "POST",
+				body: JSON.stringify(body || {}),
+			});
 		}
 
-		function shortUtc(iso) {
-			if (!iso) return "-";
-			return String(iso).replace("T", " ").replace("Z", " UTC").slice(0, 20);
+		function del(path) {
+			return request(path, { method: "DELETE" });
 		}
 
-		function explainError(err) {
-			var text = String(err);
-			if (text.indexOf("open positions") >= 0) {
-				return "Close open positions first before switching or deleting workspaces.";
-			}
-			return text;
-		}
-
-		function KpiCard(props) {
+		function Kpi(props) {
 			return h(
 				"div",
 				{ className: "q-kpi" },
-				h("div", { className: "q-kpi-label text-text-secondary" }, props.label),
-				h("div", { className: "q-kpi-val text-text-primary" }, props.value),
-				props.sub
-					? h("div", { className: "q-kpi-sub text-text-secondary" }, props.sub)
+				h("div", { className: "q-kpi-label" }, props.label),
+				h("div", { className: cls("q-kpi-value", props.tone) }, props.value),
+				props.sub ? h("div", { className: "q-kpi-sub" }, props.sub) : null,
+			);
+		}
+
+		function Card(props) {
+			return h(
+				"section",
+				{ className: cls("q-card", props.className) },
+				props.title || props.sub
+					? h(
+							"div",
+							{ className: "q-card-head" },
+							h(
+								"div",
+								{ className: "q-stack", style: { gap: "2px" } },
+								props.title
+									? h("h3", { className: "q-card-title" }, props.title)
+									: null,
+								props.sub
+									? h("div", { className: "q-card-sub" }, props.sub)
+									: null,
+							),
+							props.actions
+								? h("div", { className: "q-row-tight" }, props.actions)
+								: null,
+						)
 					: null,
+				props.children,
 			);
 		}
 
-		function KvRow(props) {
-			return h("div", { key: props.k, className: "q-kv-row" }, [
-				h(
-					"span",
-					{ key: props.k + "-l", className: "text-text-secondary" },
-					props.label,
-				),
-				h(
-					"span",
-					{ key: props.k + "-v", className: "q-num text-text-primary" },
-					String(props.value),
-				),
-			]);
-		}
-
-		var initialDraft = {
-			name: "",
-			instrument: "BTCUSD",
-			broker_symbol: "BTCUSDm",
-			timeframe: "M15",
-			family: "dv-zscore-regime",
-			start: "00:00",
-			end: "00:00",
-			wr: "48",
-			rr: "1.8",
-			dd: "5",
-		};
-
-		function QuantPage() {
-			var bumpState = React.useState(0);
-			var rev = bumpState[0];
-			var setRev = bumpState[1];
-
-			var tabState = React.useState("overview");
-			var activeTab = tabState[0];
-			var setActiveTab = tabState[1];
-
-			var macroInstState = React.useState("BTCUSD");
-			var macroInst = macroInstState[0];
-			var setMacroInst = macroInstState[1];
-
-			var draftState = React.useState(initialDraft);
-			var draft = draftState[0];
-			var setDraft = draftState[1];
-
-			var showCreateState = React.useState(false);
-			var showCreate = showCreateState[0];
-			var setShowCreate = showCreateState[1];
-
-			var confirmActionState = React.useState("");
-			var confirmAction = confirmActionState[0];
-			var setConfirmAction = confirmActionState[1];
-
-			var windowEditState = React.useState(null);
-			var windowEdit = windowEditState[0];
-			var setWindowEdit = windowEditState[1];
-			var windowBusyState = React.useState(false);
-			var windowBusy = windowBusyState[0];
-			var setWindowBusy = windowBusyState[1];
-
-			var noticeState = React.useState({ text: "", danger: false });
-			var notice = noticeState[0];
-			var setNotice = noticeState[1];
-
-			var state = useJson(API + "/state", rev);
-			var liveWs = useJson(API + "/workspace", rev);
-			var settings = useJson(API + "/settings", rev);
-			var gate = useJson(API + "/gate", rev);
-			var paperTracks = useJson(API + "/paper-tracks", rev);
-			var trades = useJson(API + "/trades", rev);
-			var cycles = useJson(API + "/cycles", rev);
-			var workspaces = useJson(API + "/workspace-list", rev);
-			var metrics = useJson(API + "/metrics", rev);
-			var positions = useJson(API + "/positions", rev);
-			var postmortems = useJson(API + "/postmortems", rev);
-			var macro = useJson(API + "/macro-bias?instrument=" + macroInst, rev);
-			var rsiPending = useJson(API + "/rsi-pending", rev);
-			var viability = useJson(API + "/viability", rev);
-			var copilot = useJson(API + "/copilot-signals", rev);
-			var whatsapp = useJson(API + "/copilot/whatsapp", rev);
-			var equityCurve = useJson(API + "/equity-curve", rev);
-
-			var waDraftState = React.useState({
-				chat_id: "",
-				lead_seconds: "180",
-			});
-			var waDraft = waDraftState[0];
-			var setWaDraft = waDraftState[1];
-
-			var waBusyState = React.useState("");
-			var waBusy = waBusyState[0];
-			var setWaBusy = waBusyState[1];
-
-			var waSyncedRef = React.useRef(false);
-			React.useEffect(
-				function () {
-					if (whatsapp.data && !waSyncedRef.current) {
-						waSyncedRef.current = true;
-						setWaDraft({
-							chat_id: String(whatsapp.data.chat_id || ""),
-							lead_seconds: String(
-								whatsapp.data.lead_seconds != null
-									? whatsapp.data.lead_seconds
-									: 180,
-							),
-						});
-					}
+		function Notice(props) {
+			if (!props.notice || !props.notice.text) return null;
+			return h(
+				"div",
+				{
+					className: cls(
+						"q-banner",
+						props.notice.kind === "error"
+							? "q-banner-danger"
+							: props.notice.kind === "ok"
+								? "q-banner-ok"
+								: "",
+					),
 				},
-				[whatsapp.data],
+				h("span", { className: "q-wrap" }, props.notice.text),
+				h(
+					"button",
+					{
+						className: "q-button q-button-ghost q-button-sm",
+						onClick: props.onClear,
+					},
+					"Dismiss",
+				),
 			);
+		}
 
-			function saveWhatsAppConfig(ev) {
-				ev.preventDefault();
-				setWaBusy("save");
-				var payload = {
-					chat_id: String(waDraft.chat_id || "").trim(),
-					lead_seconds: Number(waDraft.lead_seconds || 0),
-				};
-				SDK.fetchJSON(API + "/copilot/whatsapp", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(payload),
-				})
-					.then(function (res) {
-						setWaDraft({
-							chat_id: String((res && res.chat_id) || payload.chat_id),
-							lead_seconds: String(
-								res && res.lead_seconds != null
-									? res.lead_seconds
-									: payload.lead_seconds,
-							),
-						});
-						flash(
-							res && res.verified
-								? "WhatsApp settings updated."
-								: "WhatsApp target saved. Send a test message to verify the Hermes connection.",
-							false,
-						);
-						reload();
-					})
-					.catch(function (err) {
-						flash("WhatsApp save failed: " + explainError(err), true);
-					})
-					.finally(function () {
-						setWaBusy("");
-					});
-			}
+		function ErrorLine(props) {
+			if (!props.error) return null;
+			return h(
+				"div",
+				{ className: "q-banner q-banner-danger q-wrap" },
+				props.error,
+			);
+		}
 
-			function testWhatsAppConfig() {
-				setWaBusy("test");
-				SDK.fetchJSON(API + "/copilot/whatsapp/test", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: "{}",
-				})
-					.then(function () {
-						flash(
-							"Test message delivered through Hermes WhatsApp. Assist and Full modes are unlocked.",
-							false,
-						);
-						reload();
-					})
-					.catch(function (err) {
-						flash("WhatsApp test failed: " + explainError(err), true);
-						reload();
-					})
-					.finally(function () {
-						setWaBusy("");
-					});
-			}
+		function Empty(props) {
+			return h(
+				"div",
+				{ className: "q-empty" },
+				props.children || "No records yet.",
+			);
+		}
 
-			function setExecutionMode(nextMode) {
-				if (!settings.data) {
-					flash(
-						"Cannot change execution mode while settings are unavailable.",
-						true,
-					);
-					return;
-				}
-				var waVerified = Boolean(
-					(whatsapp.data && whatsapp.data.verified) ||
-						(settings.data && settings.data.whatsapp_verified),
-				);
-				if ((nextMode === "assist" || nextMode === "full") && !waVerified) {
-					flash(
-						"Verify the Hermes WhatsApp connection in Modes & WhatsApp first.",
-						true,
-					);
-					setActiveTab("copilot");
-					return;
-				}
-				var curProf = settings.data.profile || "standard";
-				SDK.fetchJSON(API + "/settings/guardrails", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						profile: curProf === "custom" ? "custom" : curProf,
-						max_risk_pct: settings.data.max_risk_pct,
-						daily_dd_pct: settings.data.daily_dd_pct,
-						weekly_dd_pct: settings.data.weekly_dd_pct,
-						kill_dd_pct: settings.data.kill_dd_pct,
-						max_positions: settings.data.max_positions,
-						max_consec_losses: settings.data.max_consec_losses,
-						dd_mode: settings.data.dd_mode,
-						profit_target_pct: settings.data.profit_target_pct,
-						execution_mode: nextMode,
-						no_weekend_holding: Boolean(settings.data.no_weekend_holding),
-						no_overnight_holding: Boolean(settings.data.no_overnight_holding),
-						gate_target_trades: settings.data.gate_target_trades,
-						gate_min_expectancy_r: settings.data.gate_min_expectancy_r,
-						gate_min_profit_factor: settings.data.gate_min_profit_factor,
-						gate_max_drawdown_r: settings.data.gate_max_drawdown_r,
-						gate_min_last50_r: settings.data.gate_min_last50_r,
-					}),
-				})
-					.then(function () {
-						flash(
-							nextMode === "assist"
-								? "Switched to ASSIST (WhatsApp signals only, zero auto orders)."
-								: nextMode === "full"
-									? "Switched to FULL (auto execution + WhatsApp signal/execution/close alerts)."
-									: "Switched to AUTO execution mode.",
-							false,
-						);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Execution mode switch failed: " + explainError(err), true);
-					});
-			}
-
-			function decideCopilotSignal(id, action) {
-				SDK.fetchJSON(API + "/copilot-signals/" + id + "/" + action, {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: "{}",
-				})
-					.then(function () {
-						flash("Signal #" + id + " " + action + ".", false);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Signal update failed: " + explainError(err), true);
-					});
-			}
-
-			var editGuardState = React.useState(false);
-			var showGuardForm = editGuardState[0];
-			var setShowGuardForm = editGuardState[1];
-
-			var guardDraftState = React.useState({
-				profile: "standard",
-				max_risk_pct: "0.5",
-				daily_dd_pct: "3.0",
-				weekly_dd_pct: "8.0",
-				kill_dd_pct: "20.0",
-				max_positions: "1",
-				max_consec_losses: "3",
-				dd_mode: "trailing",
-				profit_target_pct: "0",
-				no_weekend_holding: false,
-				no_overnight_holding: false,
-				gate_target_trades: "200",
-				gate_min_expectancy_r: "0.15",
-				gate_min_profit_factor: "1.3",
-				gate_max_drawdown_r: "12",
-				gate_min_last50_r: "0",
-				reset_initial_equity: false,
-			});
-			var guardDraft = guardDraftState[0];
-			var setGuardDraft = guardDraftState[1];
-
-			function applyProfilePreset(presetName, resetAnchor) {
-				SDK.fetchJSON(API + "/settings/guardrails", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						profile: presetName,
-						reset_initial_equity: Boolean(resetAnchor),
-					}),
-				})
-					.then(function () {
-						flash("Account profile switched to " + presetName + ".", false);
-						setShowGuardForm(false);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Profile update failed: " + explainError(err), true);
-					});
-			}
-
-			function saveCustomGuardrails(ev) {
-				ev.preventDefault();
-				SDK.fetchJSON(API + "/settings/guardrails", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						profile: "custom",
-						max_risk_pct: Number(guardDraft.max_risk_pct),
-						daily_dd_pct: Number(guardDraft.daily_dd_pct),
-						weekly_dd_pct: Number(guardDraft.weekly_dd_pct),
-						kill_dd_pct: Number(guardDraft.kill_dd_pct),
-						max_positions: Number(guardDraft.max_positions),
-						max_consec_losses: Number(guardDraft.max_consec_losses),
-						dd_mode: guardDraft.dd_mode,
-						profit_target_pct: Number(guardDraft.profit_target_pct),
-						no_weekend_holding: Boolean(guardDraft.no_weekend_holding),
-						no_overnight_holding: Boolean(guardDraft.no_overnight_holding),
-						gate_target_trades: Number(guardDraft.gate_target_trades),
-						gate_min_expectancy_r: Number(guardDraft.gate_min_expectancy_r),
-						gate_min_profit_factor: Number(guardDraft.gate_min_profit_factor),
-						gate_max_drawdown_r: Number(guardDraft.gate_max_drawdown_r),
-						gate_min_last50_r: Number(guardDraft.gate_min_last50_r),
-						reset_initial_equity: Boolean(guardDraft.reset_initial_equity),
-					}),
-				})
-					.then(function () {
-						flash("Custom account guardrails saved.", false);
-						setShowGuardForm(false);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Guardrails update failed: " + explainError(err), true);
-					});
-			}
-
-			function reload() {
-				setRev(function (n) {
-					return n + 1;
-				});
-			}
-
-			function flash(text, danger) {
-				setNotice({ text: text, danger: Boolean(danger) });
-			}
-
-			function editDraft(field, value) {
-				var next = Object.assign({}, draft);
-				var i;
-				next[field] = value;
-				if (field === "instrument") {
-					for (i = 0; i < INSTRUMENTS.length; i++) {
-						if (INSTRUMENTS[i].tag === value) {
-							next.broker_symbol = INSTRUMENTS[i].defaultSymbol;
-							next.start = INSTRUMENTS[i].start;
-							next.end = INSTRUMENTS[i].end;
-						}
-					}
-				}
-				setDraft(next);
-			}
-
-			function toggleLive() {
-				if (!settings.data) {
-					flash(
-						"Cannot toggle live switch while settings are unavailable.",
-						true,
-					);
-					return;
-				}
-				var allow = !settings.data.allow_live;
-				SDK.fetchJSON(API + "/settings/live", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ allow: allow }),
-				})
-					.then(function () {
-						flash(
-							allow
-								? "Live order execution enabled."
-								: "Live order execution paused.",
-							false,
-						);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Could not update live switch: " + explainError(err), true);
-					});
-			}
-
-			function toggleHalt(isHalted) {
-				var endpoint = isHalted ? API + "/resume" : API + "/halt";
-				var body = isHalted ? {} : { reason: "manual dashboard halt" };
-				SDK.fetchJSON(endpoint, {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(body),
-				})
-					.then(function () {
-						setConfirmAction("");
-						flash(
-							isHalted
-								? "System resumed."
-								: "Emergency halt activated and positions flattened.",
-							!isHalted,
-						);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Halt/resume failed: " + explainError(err), true);
-					});
-			}
-
-			function flattenAll() {
-				SDK.fetchJSON(API + "/positions/close-all", { method: "POST" })
-					.then(function (res) {
-						setConfirmAction("");
-						flash("Closed " + (res.closed || 0) + " open position(s).", false);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Close all failed: " + explainError(err), true);
-					});
-			}
-
-			function cloneWorkspace(id) {
-				SDK.fetchJSON(API + "/workspaces/" + id + "/clone", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({}),
-				})
-					.then(function (res) {
-						flash(
-							"Draft workspace #" +
-								res.id +
-								" cloned from #" +
-								id +
-								" (forward test running).",
-							false,
-						);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Clone failed: " + explainError(err), true);
-					});
-			}
-
-			function openTradeWindowEditor(w) {
-				setWindowEdit({
-					id: w.id,
-					name: w.name || "",
-					start: w.session_start_utc || "00:00",
-					end: w.session_end_utc || "00:00",
-				});
-			}
-
-			function saveTradeWindow(ev) {
-				ev.preventDefault();
-				if (!windowEdit) return;
-				setWindowBusy(true);
-				SDK.fetchJSON(API + "/workspaces/" + windowEdit.id + "/trade-window", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						session_start_utc: String(windowEdit.start || "").trim(),
-						session_end_utc: String(windowEdit.end || "").trim(),
-					}),
-				})
-					.then(function (res) {
-						flash(
-							"Trading window workspace #" +
-								windowEdit.id +
-								" updated to " +
-								(res && res.session_start_utc) +
-								"-" +
-								(res && res.session_end_utc) +
-								" UTC.",
-							false,
-						);
-						setWindowEdit(null);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Window update failed: " + explainError(err), true);
-					})
-					.finally(function () {
-						setWindowBusy(false);
-					});
-			}
-
-			function activateWorkspace(id) {
-				SDK.fetchJSON(API + "/workspaces/" + id + "/activate", {
-					method: "POST",
-				})
-					.then(function () {
-						flash("Workspace #" + id + " is now live.", false);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Activate failed: " + explainError(err), true);
-					});
-			}
-
-			function deleteWorkspace(id) {
-				SDK.fetchJSON(API + "/workspaces/" + id, { method: "DELETE" })
-					.then(function () {
-						setConfirmAction("");
-						flash("Workspace #" + id + " deleted.", false);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Delete failed: " + explainError(err), true);
-					});
-			}
-
-			function submitDraft() {
-				var config = {
-					instrument: draft.instrument,
-					broker_symbol: draft.broker_symbol.trim(),
-					timeframe: draft.timeframe,
-					session_start_utc: draft.start.trim(),
-					session_end_utc: draft.end.trim(),
-					target_wr: Number(draft.wr),
-					target_rr: Number(draft.rr),
-					daily_dd_pct: Number(draft.dd),
-					strategy_family: draft.family,
-				};
-				var wsName =
-					draft.name.trim() ||
-					draft.family + " " + config.broker_symbol + " " + config.timeframe;
-				SDK.fetchJSON(API + "/workspaces", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						name: wsName,
-						created_by: "dashboard",
-						config: config,
-					}),
-				})
-					.then(function (created) {
-						flash(
-							"Draft workspace #" +
-								created.id +
-								" created. Activate it when flat.",
-							false,
-						);
-						setShowCreate(false);
-						setDraft(initialDraft);
-						reload();
-					})
-					.catch(function (err) {
-						flash("Could not create draft: " + explainError(err), true);
-					});
-			}
-
-			if (state.error) {
-				return h(
-					"div",
-					{ className: "q-root" },
-					h(
-						"div",
-						{ className: "q-banner q-banner-danger" },
-						"Control plane unreachable: " + state.error,
-					),
-				);
-			}
-			if (!state.data) {
-				return h(
-					"div",
-					{ className: "q-root" },
-					h(
-						"div",
-						{ className: "text-text-secondary" },
-						"Connecting to Quant control plane...",
-					),
-				);
-			}
-
-			var data = state.data;
-			var ws = liveWs.data || {};
-			var allowLive = Boolean(settings.data && settings.data.allow_live);
-			var wsList = (workspaces.data && workspaces.data.workspaces) || [];
-			var posList = (positions.data && positions.data.positions) || [];
-			var tradeList = (trades.data && trades.data.trades) || [];
-			var cycleList = (cycles.data && cycles.data.cycles) || [];
-			var pmList = (postmortems.data && postmortems.data.postmortems) || [];
-			var gateData = gate.data || {};
-			var gateTarget = Number(gateData.target || data.gate_target || 200);
-			var gateTotal = Number(gateData.progress || 0);
-			var gateProgress = gateTarget
-				? Math.min(100, Math.round((gateTotal / gateTarget) * 100))
-				: 0;
-			var gateSources = gateData.sources || {};
-			var gateBreakdown =
-				"Hist " +
-				Number(gateSources.historical_paper || 0) +
-				" + Paper " +
-				Number(gateSources.paper || 0) +
-				" + Live " +
-				Number(gateSources.live || 0);
-
-			// Live break-even check for the Create Workspace form
-			var rrNum = Number(draft.rr);
-			var wrNum = Number(draft.wr);
-			var breakevenWR = rrNum > 0 ? 100 / (1 + rrNum) : 100;
-			var impliedE = rrNum > 0 ? (wrNum / 100) * rrNum - (1 - wrNum / 100) : -1;
-			var draftValid =
-				rrNum >= 0.7 &&
-				wrNum >= breakevenWR &&
-				wrNum <= 100 &&
-				Number(draft.dd) > 0 &&
-				Number(draft.dd) <= 20;
-
-			// Command bar
-			var commandBar = h("div", { key: "cmdbar", className: "q-cmdbar" }, [
-				h("div", { key: "id", className: "q-identity" }, [
-					h("div", { key: "tr", className: "q-title-row" }, [
-						h("span", {
-							key: "dot",
-							"aria-hidden": "true",
-							className:
-								"q-dot" +
-								(data.halted || !data.live_workspace_id ? " q-dot-danger" : ""),
-						}),
+		function Kv(props) {
+			return h(
+				"dl",
+				{ className: "q-kv" },
+				(props.items || []).map(function (item) {
+					return h(
+						React.Fragment,
+						{ key: item[0] },
+						h("dt", null, item[0]),
 						h(
-							"h2",
-							{ key: "t", className: "q-title text-text-primary" },
-							data.live_workspace_id > 0
-								? (ws.symbol || "Workspace #" + data.live_workspace_id) +
-										(ws.timeframe ? " " + ws.timeframe : "")
-								: "No active workspace",
+							"dd",
+							null,
+							item[1] === null || item[1] === undefined ? "-" : String(item[1]),
 						),
+					);
+				}),
+			);
+		}
+
+		function Progress(props) {
+			var target = Number(props.target) || 1;
+			var value = Math.max(
+				0,
+				Math.min(100, (Number(props.value) / target) * 100),
+			);
+			return h(
+				"div",
+				{ className: "q-progress", title: props.title || "" },
+				h("div", {
+					className: cls("q-progress-fill", props.pass ? "is-pass" : ""),
+					style: { width: value + "%" },
+				}),
+			);
+		}
+
+		function GateSummary(props) {
+			var gate = props.gate || {};
+			var metrics = gate.metrics || {};
+			var reasons = gate.reasons || [];
+			var sources = gate.sources || {};
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(
+					"div",
+					{ className: "q-row" },
+					h(
+						"div",
+						{ className: "q-row-tight" },
 						h(
 							"span",
 							{
-								key: "p-live",
-								className:
-									"q-pill " +
-									(allowLive ? "q-pill-primary" : "text-text-secondary"),
-							},
-							allowLive ? "Orders armed" : "Orders paused",
-						),
-						data.halted
-							? h(
-									"span",
-									{ key: "p-halt", className: "q-pill q-pill-danger" },
-									"Halted",
-								)
-							: null,
-					]),
-					h(
-						"div",
-						{
-							key: "sub",
-							className: "text-text-secondary",
-							style: { fontSize: "12px" },
-						},
-						data.live_workspace_id > 0
-							? "Workspace #" +
-									data.live_workspace_id +
-									(ws.strategy_family ? " | " + ws.strategy_family : "") +
-									(ws.session_start_utc
-										? " | UTC " +
-											ws.session_start_utc +
-											"-" +
-											ws.session_end_utc
-										: "") +
-									(ws.daily_dd_pct
-										? " | Daily DD cap " + ws.daily_dd_pct + "%"
-										: "")
-							: "Create or activate a draft workspace to begin collecting bars and signals.",
-					),
-				]),
-				h("div", { key: "act", className: "q-actions" }, [
-					(function () {
-						var currentMode =
-							(settings.data && settings.data.execution_mode) || "auto";
-						var waOk = Boolean(
-							(whatsapp.data && whatsapp.data.verified) ||
-								(settings.data && settings.data.whatsapp_verified),
-						);
-						return h(
-							"div",
-							{
-								key: "mode-seg",
-								className: "q-segmented",
-								role: "group",
-								"aria-label": "Execution mode",
-							},
-							["auto", "assist", "full"].map(function (mode) {
-								var locked = mode !== "auto" && (!settings.data || !waOk);
-								return h(
-									"button",
-									{
-										key: mode,
-										type: "button",
-										className:
-											"q-seg-btn" +
-											(currentMode === mode ? " q-seg-active" : ""),
-										disabled: locked,
-										title: locked
-											? "Verify the Hermes WhatsApp connection first"
-											: mode === "auto"
-												? "Auto: autonomous execution, no WhatsApp alerts"
-												: mode === "assist"
-													? "Assist: WhatsApp signals only, zero auto orders"
-													: "Full: auto execution plus WhatsApp signal/executed/closed alerts",
-										onClick: function () {
-											setExecutionMode(mode);
-										},
-									},
-									mode.toUpperCase(),
-								);
-							}),
-						);
-					})(),
-					h(
-						"button",
-						{
-							key: "live-btn",
-							type: "button",
-							className: allowLive ? "q-btn" : "q-btn q-btn-primary",
-							disabled: !settings.data,
-							onClick: toggleLive,
-						},
-						!settings.data
-							? "Settings unavailable"
-							: allowLive
-								? "Pause live orders"
-								: "Enable live orders",
-					),
-					data.halted
-						? h(
-								"button",
-								{
-									key: "resume-btn",
-									type: "button",
-									className: "q-btn q-btn-primary",
-									onClick: function () {
-										toggleHalt(true);
-									},
-								},
-								"Resume system",
-							)
-						: confirmAction === "halt"
-							? h("span", { key: "halt-c", className: "q-actions" }, [
-									h(
-										"button",
-										{
-											key: "hc-yes",
-											type: "button",
-											className: "q-btn q-btn-danger",
-											onClick: function () {
-												toggleHalt(false);
-											},
-										},
-										"Confirm emergency halt",
-									),
-									h(
-										"button",
-										{
-											key: "hc-no",
-											type: "button",
-											className: "q-btn q-btn-ghost",
-											onClick: function () {
-												setConfirmAction("");
-											},
-										},
-										"Cancel",
-									),
-								])
-							: h(
-									"button",
-									{
-										key: "halt-btn",
-										type: "button",
-										className: "q-btn q-btn-danger",
-										onClick: function () {
-											setConfirmAction("halt");
-										},
-									},
-									"Emergency halt",
+								className: cls(
+									"q-badge",
+									gate.pass ? "q-badge-pos" : "q-badge-neg",
 								),
-					confirmAction === "flatten"
-						? h("span", { key: "flat-c", className: "q-actions" }, [
-								h(
-									"button",
-									{
-										key: "fc-yes",
-										type: "button",
-										className: "q-btn q-btn-danger",
-										onClick: flattenAll,
-									},
-									"Confirm close all",
-								),
-								h(
-									"button",
-									{
-										key: "fc-no",
-										type: "button",
-										className: "q-btn q-btn-ghost",
-										onClick: function () {
-											setConfirmAction("");
-										},
-									},
-									"Cancel",
-								),
-							])
-						: h(
-								"button",
-								{
-									key: "flat-btn",
-									type: "button",
-									className: "q-btn",
-									disabled: data.open_positions === 0 && posList.length === 0,
-									onClick: function () {
-										setConfirmAction("flatten");
-									},
-								},
-								"Close all positions",
-							),
-				]),
-			]);
-
-			// KPI strip
-			var kpiStrip = h("div", { key: "kpis", className: "q-kpis" }, [
-				h(KpiCard, {
-					key: "eq",
-					label: "Account equity",
-					value: fmtNum(data.equity, 2),
-					sub: settings.data
-						? "Max risk " + settings.data.max_risk_pct + "% / trade"
-						: "",
-				}),
-				h(KpiCard, {
-					key: "dp",
-					label: "Today's realised PnL",
-					value: fmtSigned(data.day_pnl, 2),
-					sub:
-						data.equity > 0
-							? fmtSigned((data.day_pnl / data.equity) * 100, 2, "% of equity")
-							: "",
-				}),
-				h(KpiCard, {
-					key: "op",
-					label: "Open positions",
-					value: positions.error
-						? "?"
-						: String(Math.max(data.open_positions, posList.length)),
-					sub: positions.error
-						? "Broker positions unavailable"
-						: posList.length
-							? "Floating " +
-								fmtSigned(
-									posList.reduce(function (acc, p) {
-										return acc + Number(p.profit || 0);
-									}, 0),
-									2,
-								)
-							: "Account flat",
-				}),
-				h(KpiCard, {
-					key: "gp",
-					label: "R-gate sample",
-					value: gateTotal + " / " + gateTarget,
-					sub: gate.data
-						? (gate.data.pass ? "Gate passed" : "Collecting") +
-							" (" +
-							fmtSigned(gate.data.metrics.expectancy_r, 3, "R") +
-							") · " +
-							gateBreakdown
-						: gateProgress + "% collected",
-				}),
-			]);
-
-			// Navigation tabs
-			var sigListAll =
-				copilot.data && Array.isArray(copilot.data.signals)
-					? copilot.data.signals
-					: [];
-			var pendingSigCount = sigListAll.filter(function (item) {
-				return item.status === "pending";
-			}).length;
-			var tabs = [
-				{ id: "overview", label: "Overview" },
-				{
-					id: "copilot",
-					label:
-						"Modes & WhatsApp" +
-						(pendingSigCount > 0 ? " (" + pendingSigCount + ")" : ""),
-				},
-				{ id: "workspaces", label: "Workspaces (" + wsList.length + ")" },
-				{ id: "rsi", label: "RSI & Macro" },
-				{ id: "trades", label: "Trades (" + tradeList.length + ")" },
-			];
-			var tabBar = h(
-				"div",
-				{ key: "tabs", className: "q-tabs", role: "tablist" },
-				tabs.map(function (t) {
-					return h(
-						"button",
-						{
-							key: t.id,
-							type: "button",
-							role: "tab",
-							"aria-selected": activeTab === t.id,
-							className: "q-tab" + (activeTab === t.id ? " q-tab-active" : ""),
-							onClick: function () {
-								setActiveTab(t.id);
 							},
-						},
-						t.label,
-					);
-				}),
-			);
-
-			// Macro Panel helper (reused in Overview & RSI tabs)
-			function renderMacroPanel() {
-				var m = macro.data;
-				var fomc = (m && m.fomc_implied) || {};
-				var deriv = (m && m.derivatives) || {};
-				return h("div", { key: "macro-panel", className: "q-panel" }, [
-					h("div", { key: "mh", className: "q-panel-head" }, [
-						h(
-							"h3",
-							{ key: "mt", className: "q-panel-title text-text-primary" },
-							"Macro bias & regime",
+							gate.pass ? "GATE PASS" : "GATE FAIL",
 						),
 						h(
-							"div",
-							{ key: "ms", className: "q-segmented" },
-							INSTRUMENTS.map(function (inst) {
-								return h(
-									"button",
-									{
-										key: inst.tag,
-										type: "button",
-										className:
-											"q-seg-btn" +
-											(macroInst === inst.tag ? " q-seg-active" : ""),
-										onClick: function () {
-											setMacroInst(inst.tag);
-										},
-									},
-									inst.tag,
-								);
-							}),
+							"span",
+							{ className: "q-muted q-small" },
+							num(gate.progress || metrics.n || 0, 0) +
+								" / " +
+								num(gate.target || 200, 0) +
+								" samples",
 						),
-					]),
-					m
-						? h("div", { key: "mkv", className: "q-kv-list" }, [
-								KvRow({
-									k: "bias",
-									label: "Directional bias",
-									value:
-										fmtSigned(m.directional_bias, 3) +
-										(m.stale ? " (stale)" : ""),
-								}),
-								KvRow({
-									k: "reg",
-									label: "Macro regime",
-									value: m.regime || "unknown",
-								}),
-								KvRow({
-									k: "vsi",
-									label: "Volatility regime (VSI)",
-									value: m.vsi_regime || "normal",
-								}),
-								KvRow({
-									k: "conf",
-									label: "Feed confidence",
-									value: Math.round(Number(m.confidence || 0) * 100) + "%",
-								}),
-								fomc.available
-									? KvRow({
-											k: "fomc",
-											label: fomc.event_title || "Polymarket FOMC",
-											value:
-												"Hold " +
-												Math.round(Number(fomc.hold_prob || 0) * 100) +
-												"% / Cut " +
-												Math.round(Number(fomc.dovish_prob || 0) * 100) +
-												"% / Hike " +
-												Math.round(Number(fomc.hawkish_prob || 0) * 100) +
-												"%",
-										})
-									: null,
-								deriv.available
-									? KvRow({
-											k: "deriv",
-											label: "BTC derivatives",
-											value:
-												deriv.crowding_regime +
-												" (L/S " +
-												fmtNum(deriv.ls_ratio, 2) +
-												", funding " +
-												fmtSigned(
-													Number(deriv.funding_rate || 0) * 100,
-													4,
-													"%",
-												) +
-												")",
-										})
-									: null,
-							])
-						: h(
-								"div",
-								{ key: "ml", className: "q-empty text-text-secondary" },
-								"Loading macro feed...",
-							),
-					m && m.rationale
-						? h(
-								"div",
-								{
-									key: "mr",
-									className: "text-text-secondary",
-									style: { fontSize: "12px" },
-								},
-								m.rationale,
-							)
-						: null,
-				]);
-			}
-
-			function renderEquityChart() {
-				var curve = equityCurve.data || {};
-				var points =
-					Array.isArray(curve.points) && curve.points.length
-						? curve.points
-						: [];
-				var hasLine = points.length >= 2;
-				var minEq = Infinity;
-				var maxEq = -Infinity;
-				points.forEach(function (p) {
-					var eq = Number(p.equity || 0);
-					if (eq < minEq) minEq = eq;
-					if (eq > maxEq) maxEq = eq;
-				});
-				if (!isFinite(minEq)) {
-					minEq = 0;
-					maxEq = 0;
-				}
-				if (maxEq === minEq) {
-					maxEq = minEq + 1;
-				}
-				var pad = (maxEq - minEq) * 0.08;
-				minEq -= pad;
-				maxEq += pad;
-				var x0 = 44;
-				var x1 = 592;
-				var y0 = 20;
-				var y1 = 152;
-				var coords = points.map(function (p, i) {
-					var ratioX = points.length > 1 ? i / (points.length - 1) : 0;
-					var x = x0 + ratioX * (x1 - x0);
-					var ratioY = (Number(p.equity || 0) - minEq) / (maxEq - minEq);
-					var y = y1 - Math.max(0, Math.min(1, ratioY)) * (y1 - y0);
-					return [x, y];
-				});
-				var linePoints = coords
-					.map(function (c) {
-						return c[0].toFixed(1) + "," + c[1].toFixed(1);
-					})
-					.join(" ");
-				var areaPoints = hasLine
-					? x0.toFixed(1) +
-						"," +
-						y1.toFixed(1) +
-						" " +
-						linePoints +
-						" " +
-						x1.toFixed(1) +
-						"," +
-						y1.toFixed(1)
-					: "";
-				var lastPoint = hasLine ? coords[coords.length - 1] : null;
-				var chart = hasLine
+					),
+					h(
+						"span",
+						{ className: "q-muted q-small" },
+						"sources: hist " +
+							(sources.historical_paper || 0) +
+							" | paper " +
+							(sources.paper || 0) +
+							" | live " +
+							(sources.live || 0),
+					),
+				),
+				h(Progress, {
+					value: gate.progress || metrics.n || 0,
+					target: gate.target || 200,
+					pass: gate.pass,
+				}),
+				h(
+					"div",
+					{ className: "q-kpi-grid" },
+					h(Kpi, {
+						label: "Expectancy",
+						value: signed(metrics.expectancy_r, 4) + "R",
+						tone: metrics.expectancy_r > 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Profit factor",
+						value: num(metrics.profit_factor, 2),
+						tone: metrics.profit_factor >= 1.15 ? "q-pos" : "q-warn",
+					}),
+					h(Kpi, {
+						label: "Max DD",
+						value: num(metrics.max_drawdown_r, 2) + "R",
+						tone: metrics.max_drawdown_r <= 18 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Last 50",
+						value: signed(metrics.last50_expectancy_r, 4) + "R",
+						tone: metrics.last50_expectancy_r >= 0 ? "q-pos" : "q-neg",
+					}),
+				),
+				reasons.length
 					? h(
-							"svg",
-							{
-								key: "eq-svg",
-								className: "q-chart-svg",
-								viewBox: "0 0 600 175",
-								role: "img",
-								"aria-label": "Live workspace equity curve",
-								preserveAspectRatio: "none",
-							},
-							[
-								h("line", {
-									key: "g1",
-									x1: x0,
-									y1: y0,
-									x2: x1,
-									y2: y0,
-									className: "q-chart-grid",
-								}),
-								h("line", {
-									key: "g2",
-									x1: x0,
-									y1: (y0 + y1) / 2,
-									x2: x1,
-									y2: (y0 + y1) / 2,
-									className: "q-chart-grid",
-								}),
-								h("line", {
-									key: "g3",
-									x1: x0,
-									y1: y1,
-									x2: x1,
-									y2: y1,
-									className: "q-chart-grid",
-								}),
-								h("polygon", {
-									key: "area",
-									points: areaPoints,
-									className: "q-chart-area",
-								}),
-								h("polyline", {
-									key: "line",
-									points: linePoints,
-									className: "q-chart-line",
-								}),
-								lastPoint
-									? h("circle", {
-											key: "dot",
-											cx: lastPoint[0],
-											cy: lastPoint[1],
-											r: 4,
-											className: "q-chart-dot",
-										})
-									: null,
-								h(
-									"text",
-									{
-										key: "hi",
-										x: 4,
-										y: y0 + 4,
-										className: "q-chart-label",
-									},
-									fmtNum(maxEq - pad, 2),
-								),
-								h(
-									"text",
-									{
-										key: "lo",
-										x: 4,
-										y: y1,
-										className: "q-chart-label",
-									},
-									fmtNum(minEq + pad, 2),
-								),
-							],
+							"div",
+							{ className: "q-row-tight" },
+							reasons.map(function (reason, idx) {
+								return h(
+									"span",
+									{ key: idx, className: "q-badge q-badge-warn" },
+									reason,
+								);
+							}),
 						)
 					: h(
 							"div",
-							{ key: "eq-empty", className: "q-empty text-text-secondary" },
-							"No closed live trades yet. The equity curve appears after the first close.",
-						);
-				return h("div", { key: "equity-chart", className: "q-panel" }, [
-					h("div", { key: "ech", className: "q-panel-head" }, [
-						h(
-							"h3",
-							{ key: "ect", className: "q-panel-title" },
-							"Live equity curve",
+							{ className: "q-muted q-small" },
+							"All deterministic gate checks passed.",
 						),
-						h(
-							"span",
-							{ key: "ecs", className: "text-text-secondary" },
-							(curve.symbol || "-") +
-								(curve.timeframe ? " " + curve.timeframe : "") +
-								" | " +
-								(curve.trades || 0) +
-								" trades",
-						),
-					]),
-					chart,
-					h("div", { key: "eckv", className: "q-kv-list" }, [
-						KvRow({
-							k: "ecpnl",
-							label: "Cumulative live PnL",
-							value: fmtSigned(curve.total_pnl, 2),
-						}),
-						KvRow({
-							k: "ecr",
-							label: "Cumulative live R",
-							value: fmtSigned(curve.total_r, 2, "R"),
-						}),
-						KvRow({
-							k: "eceq",
-							label: "Current equity",
-							value: fmtNum(curve.current_equity, 2),
-						}),
-					]),
-				]);
-			}
+			);
+		}
 
-			function renderSamplingLadder() {
-				var rp = rsiPending.data;
-				var ladder = rp && rp.sampling_ladder ? rp.sampling_ladder : null;
-				var milestones =
-					ladder && Array.isArray(ladder.milestones)
-						? ladder.milestones
-						: [15, 35, 75, 120, 160, 200];
-				var curN = ladder
-					? Number(ladder.current_n || 0)
-					: Number(data.trades || 0);
-				var nextM = ladder ? Number(ladder.next_milestone || 15) : 15;
-				var phaseRaw = ladder
-					? String(ladder.phase || "collecting_bootstrap")
-					: "collecting_bootstrap";
-				var phaseLabels = {
-					collecting_bootstrap: "Bootstrap (<15)",
-					fast_falsification: "Fast falsification (15-34)",
-					active_sampling: "Active RSI sampling (35-199)",
-					gate_ready: "R-gate ready (200+)",
-				};
-				var isPending = Boolean(rp && rp.pending);
-				var reasons =
-					rp && Array.isArray(rp.trigger_reasons) ? rp.trigger_reasons : [];
-				var warningReasons =
-					rp && Array.isArray(rp.warning_reasons) ? rp.warning_reasons : [];
-				var statusBadge = isPending
-					? "RSI trigger active"
-					: rp && rp.warning
-						? "RSI early warning"
-						: rp && rp.reason === "cooldown_active"
-							? "RSI cooldown"
-							: ladder && ladder.meets_expectations
-								? "Meeting WR/RR"
-								: "Collecting";
+		function linePoints(values, width, height) {
+			if (!values.length) return { line: "", area: "", min: 0, max: 0 };
+			var min = Math.min.apply(null, values);
+			var max = Math.max.apply(null, values);
+			if (min === max) max = min + 1;
+			var pad = 4;
+			var points = values.map(function (v, idx) {
+				var x =
+					values.length === 1
+						? width / 2
+						: pad + (idx / (values.length - 1)) * (width - pad * 2);
+				var y = height - pad - ((v - min) / (max - min)) * (height - pad * 2);
+				return [Number(x.toFixed(2)), Number(y.toFixed(2))];
+			});
+			var line = points
+				.map(function (p, idx) {
+					return (idx ? "L" : "M") + p[0] + " " + p[1];
+				})
+				.join(" ");
+			var area =
+				line +
+				" L " +
+				points[points.length - 1][0] +
+				" " +
+				(height - pad) +
+				" L " +
+				points[0][0] +
+				" " +
+				(height - pad) +
+				" Z";
+			return { line: line, area: area, min: min, max: max };
+		}
 
-				return h("div", { key: "ladder-panel", className: "q-panel" }, [
-					h("div", { key: "lh", className: "q-panel-head" }, [
+		function LineChart(props) {
+			var values = (props.values || []).map(Number).filter(function (v) {
+				return isFinite(v);
+			});
+			if (!values.length)
+				return h(Empty, null, props.empty || "No chart series yet.");
+			var width = 720;
+			var height = props.height || 190;
+			var chart = linePoints(values, width, height);
+			return h(
+				"div",
+				{ className: "q-stack", style: { gap: "6px" } },
+				h(
+					"svg",
+					{
+						className: "q-chart",
+						viewBox: "0 0 " + width + " " + height,
+						role: "img",
+						"aria-label": props.label || "line chart",
+					},
+					h("line", {
+						className: "q-chart-axis",
+						x1: 0,
+						y1: height - 4,
+						x2: width,
+						y2: height - 4,
+					}),
+					h("line", {
+						className: "q-chart-axis",
+						x1: 0,
+						y1: 4,
+						x2: width,
+						y2: 4,
+					}),
+					h("path", { className: "q-chart-area", d: chart.area }),
+					h("path", { className: "q-chart-line", d: chart.line }),
+				),
+				h(
+					"div",
+					{ className: "q-row q-small q-muted" },
+					h("span", null, "min " + num(chart.min, 2)),
+					h("span", null, "last " + signed(values[values.length - 1], 2)),
+					h("span", null, "max " + num(chart.max, 2)),
+				),
+			);
+		}
+
+		function Histogram(props) {
+			var values = props.values || [];
+			if (!values.length) return h(Empty, null, "No R samples yet.");
+			var buckets = [
+				{ label: "<-1R", lo: -Infinity, hi: -1 },
+				{ label: "-1..0", lo: -1, hi: 0 },
+				{ label: "0..1", lo: 0, hi: 1 },
+				{ label: "1..2", lo: 1, hi: 2 },
+				{ label: ">2R", lo: 2, hi: Infinity },
+			];
+			var counts = buckets.map(function (bucket) {
+				return values.filter(function (v) {
+					return v > bucket.lo && v <= bucket.hi;
+				}).length;
+			});
+			var maxCount = Math.max.apply(null, counts.concat([1]));
+			var width = 720;
+			var height = 150;
+			var barWidth = (width - 20) / buckets.length;
+			return h(
+				"svg",
+				{
+					className: "q-chart",
+					viewBox: "0 0 " + width + " " + height,
+					role: "img",
+					"aria-label": "R distribution",
+				},
+				buckets.map(function (bucket, idx) {
+					var barHeight = (counts[idx] / maxCount) * (height - 36);
+					var x = 10 + idx * barWidth + 8;
+					var y = height - 24 - barHeight;
+					var tone = bucket.hi <= 0 ? "q-chart-bar-neg" : "q-chart-bar-pos";
+					return h(
+						"g",
+						{ key: bucket.label },
+						h("rect", {
+							className: tone,
+							x: x,
+							y: y,
+							width: Math.max(8, barWidth - 16),
+							height: Math.max(2, barHeight),
+							rx: 2,
+						}),
 						h(
-							"h3",
-							{ key: "lt", className: "q-panel-title" },
-							"Phased RSI sampling ladder",
-						),
-						h(
-							"span",
+							"text",
 							{
-								key: "ls",
-								className:
-									"q-pill " +
-									(isPending
-										? "q-pill-danger"
-										: ladder && ladder.meets_expectations
-											? "q-pill-primary"
-											: "q-pill-muted"),
+								className: "q-chart-text",
+								x: x + (barWidth - 16) / 2,
+								y: height - 8,
+								textAnchor: "middle",
 							},
-							statusBadge,
+							bucket.label,
 						),
-					]),
+						h(
+							"text",
+							{
+								className: "q-chart-text",
+								x: x + (barWidth - 16) / 2,
+								y: Math.max(10, y - 4),
+								textAnchor: "middle",
+							},
+							String(counts[idx]),
+						),
+					);
+				}),
+			);
+		}
+
+		function OverviewView(props) {
+			var state = useJson("/state", props.rev);
+			var settings = useJson("/settings", props.rev);
+			var summary = useJson("/summary", props.rev);
+			var gate = useJson("/gate", props.rev);
+			var slots = useJson("/slots", props.rev);
+			var cycles = useJson("/cycles", props.rev);
+			var pending = useJson("/rsi-pending?min_sample=15", props.rev);
+			var equity = useJson("/equity-curve", props.rev);
+			var st = state.data || {};
+			var sm = summary.data || {};
+			var s = settings.data || {};
+			var slotList = (slots.data && slots.data.slots) || [];
+			var cyc = (cycles.data && cycles.data.cycles) || [];
+			var eqPoints = (equity.data && equity.data.points) || [];
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: state.error || settings.error }),
+				h(
+					"div",
+					{ className: "q-kpi-grid" },
+					h(Kpi, {
+						label: "Account equity",
+						value: num(st.equity, 2),
+						sub: "Day PnL " + signed(st.day_pnl, 2),
+						tone: Number(st.day_pnl) >= 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Open positions",
+						value: num(st.open_positions || 0, 0),
+						sub: "Live workspace " + (st.live_workspace_id || "none"),
+					}),
+					h(Kpi, {
+						label: "Closed trades",
+						value: num(sm.trades || 0, 0),
+						sub: "Win rate " + pct(sm.win_rate, 1),
+					}),
+					h(Kpi, {
+						label: "Expectancy",
+						value: signed(sm.expectancy_r, 4) + "R",
+						sub: "Net PnL " + signed(sm.net_pnl, 2),
+						tone: Number(sm.expectancy_r) >= 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Execution mode",
+						value: String(s.execution_mode || "auto"),
+						sub: s.allow_live ? "Live orders enabled" : "Live orders locked",
+					}),
+					h(Kpi, {
+						label: "Bar freshness",
+						value: age(st.last_bar_at),
+						sub: "UTC " + shortTime(st.last_bar_at),
+					}),
+				),
+				h(
+					"div",
+					{ className: "q-grid-sidebar" },
 					h(
 						"div",
-						{ key: "lm", className: "q-ladder" },
-						milestones.map(function (m) {
-							var reached = curN >= m;
-							var isNext = !reached && m === nextM;
-							var cls =
-								"q-ladder-step" +
-								(reached ? " is-reached" : isNext ? " is-next" : "");
-							return h("div", { key: String(m), className: cls }, [
-								h("span", { key: "n", className: "q-ladder-num" }, "N=" + m),
-								h(
-									"span",
-									{ key: "t", className: "q-ladder-tag" },
-									reached
-										? "Done"
-										: isNext
-											? "Next"
-											: m === 200
-												? "Gate"
-												: "Step",
+						{ className: "q-stack" },
+						h(
+							Card,
+							{
+								title: "R-Gate live verdict",
+								sub: "Unified ledger: historical paper + pre-live paper + live execution.",
+								actions: h(
+									"button",
+									{
+										className: "q-button q-button-sm",
+										onClick: function () {
+											props.onNavigate("workspaces");
+										},
+									},
+									"Strategy lab",
 								),
-							]);
+							},
+							h(GateSummary, { gate: gate.data || {} }),
+						),
+						h(
+							Card,
+							{
+								title: "Active instrument slots",
+								sub: "One live workspace and persistent paper shadows per canonical instrument.",
+								actions: h(
+									"button",
+									{
+										className: "q-button q-button-sm",
+										onClick: function () {
+											props.onNavigate("replay");
+										},
+									},
+									"Replay queue",
+								),
+							},
+							slotList.length
+								? h(
+										"div",
+										{ className: "q-scroll" },
+										h(
+											"table",
+											{ className: "q-table" },
+											h(
+												"thead",
+												null,
+												h(
+													"tr",
+													null,
+													h("th", null, "Slot"),
+													h("th", null, "Instrument"),
+													h("th", null, "Status"),
+													h("th", null, "Family"),
+													h("th", null, "Trades"),
+													h("th", { className: "q-num" }, "Win rate"),
+												),
+											),
+											h(
+												"tbody",
+												null,
+												slotList.map(function (slot) {
+													var ws = slot.workspace || slot;
+													var trades = slot.trades || [];
+													var wins = trades.filter(function (t) {
+														return Number(t.r_multiple) > 0;
+													}).length;
+													return h(
+														"tr",
+														{ key: slot.id },
+														h(
+															"td",
+															null,
+															"#" + slot.id + " " + (ws.name || ""),
+														),
+														h(
+															"td",
+															null,
+															String(ws.instrument || ws.symbol || "-"),
+														),
+														h(
+															"td",
+															null,
+															statusBadge(ws.status || slot.status),
+														),
+														h(
+															"td",
+															{ className: "q-wrap" },
+															String(ws.strategy_family || "-"),
+														),
+														h(
+															"td",
+															{ className: "q-num" },
+															String(trades.length),
+														),
+														h(
+															"td",
+															{ className: "q-num" },
+															trades.length
+																? pct((wins / trades.length) * 100, 1)
+																: "-",
+														),
+													);
+												}),
+											),
+										),
+									)
+								: h(
+										Empty,
+										null,
+										"No paper or live slots yet. The optimizer seeds canonical drafts automatically.",
+									),
+						),
+						h(
+							Card,
+							{
+								title: "Equity curve",
+								sub: "Live workspace cumulative equity from closed trades.",
+							},
+							h(LineChart, {
+								values: eqPoints.map(function (p) {
+									return p.equity;
+								}),
+								label: "equity curve",
+								empty: "No live equity points yet.",
+							}),
+						),
+					),
+					h(
+						"div",
+						{ className: "q-stack" },
+						h(
+							Card,
+							{
+								title: "Self-improvement (RSI)",
+								sub: "Dedicated Hermes cron model: deepseek-v4.1-flash, effort max. Not the global chat model.",
+							},
+							h(Kv, {
+								items: [
+									[
+										"Status",
+										pending.data && pending.data.pending
+											? "PENDING"
+											: (pending.data && pending.data.reason) || "collecting",
+									],
+									["RSI cycles", String(cyc.length)],
+									[
+										"Latest outcome",
+										cyc.length ? String(cyc[0].outcome || "-") : "-",
+									],
+									[
+										"Latest instrument",
+										cyc.length ? String(cyc[0].instrument || "-") : "-",
+									],
+								],
+							}),
+							h(
+								"button",
+								{
+									className: "q-button q-button-sm",
+									onClick: function () {
+										props.onNavigate("ai");
+									},
+								},
+								"Open AI lab",
+							),
+						),
+						h(
+							Card,
+							{ title: "Risk profile", sub: String(s.profile || "custom") },
+							h(Kv, {
+								items: [
+									["Max risk / trade", pct(s.max_risk_pct, 2)],
+									["Daily DD ceiling", pct(s.daily_dd_pct, 2)],
+									["Weekly DD ceiling", pct(s.weekly_dd_pct, 2)],
+									["Kill switch DD", pct(s.kill_dd_pct, 2)],
+									["Max positions", String(s.max_positions || 1)],
+									[
+										"Gate target",
+										String(s.gate_target_trades || 200) + " trades",
+									],
+									[
+										"Gate thresholds",
+										"E >= " +
+											(s.gate_min_expectancy_r || 0) +
+											"R, PF >= " +
+											(s.gate_min_profit_factor || 0) +
+											", DD <= " +
+											(s.gate_max_drawdown_r || 0) +
+											"R",
+									],
+								],
+							}),
+							h(
+								"button",
+								{
+									className: "q-button q-button-sm",
+									onClick: function () {
+										props.onNavigate("controls");
+									},
+								},
+								"Edit guardrails",
+							),
+						),
+						h(
+							Card,
+							{ title: "System state" },
+							h(Kv, {
+								items: [
+									["Halted", st.halted ? "YES" : "NO"],
+									["Live workspace", st.live_workspace_id || "none"],
+									["Paused", st.paused ? "YES" : "NO"],
+									["Gate target", String(st.gate_target || 200)],
+								],
+							}),
+						),
+					),
+				),
+			);
+		}
+
+		function AnalyticsView(props) {
+			var slots = useJson("/slots", props.rev);
+			var trades = useJson("/trades", props.rev);
+			var equity = useJson("/equity-curve", props.rev);
+			var summary = useJson("/summary", props.rev);
+			var paper = useJson("/paper-tracks", props.rev);
+			var replay = useJson("/replay-tests", props.rev);
+			var slotList = (slots.data && slots.data.slots) || [];
+			var allRs = [];
+			var perSlot = slotList.map(function (slot) {
+				var ws = slot.workspace || slot;
+				var rs = (slot.trades || [])
+					.map(function (t) {
+						return Number(t.r_multiple);
+					})
+					.filter(isFinite);
+				allRs = allRs.concat(rs);
+				var wins = rs.filter(function (r) {
+					return r > 0;
+				});
+				var losses = rs.filter(function (r) {
+					return r < 0;
+				});
+				var grossWin = wins.reduce(function (a, b) {
+					return a + b;
+				}, 0);
+				var grossLoss = Math.abs(
+					losses.reduce(function (a, b) {
+						return a + b;
+					}, 0),
+				);
+				var mean = rs.length
+					? rs.reduce(function (a, b) {
+							return a + b;
+						}, 0) / rs.length
+					: 0;
+				var peak = 0;
+				var eq = 0;
+				var dd = 0;
+				rs.forEach(function (r) {
+					eq += r;
+					peak = Math.max(peak, eq);
+					dd = Math.max(dd, peak - eq);
+				});
+				return {
+					id: slot.id,
+					instrument: ws.instrument || ws.symbol || "-",
+					status: ws.status || slot.status,
+					n: rs.length,
+					wr: rs.length ? (wins.length / rs.length) * 100 : 0,
+					mean: mean,
+					pf: grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0,
+					dd: dd,
+					rs: rs,
+				};
+			});
+			var liveTrades = (trades.data && trades.data.trades) || [];
+			var liveRs = liveTrades
+				.map(function (t) {
+					return Number(t.r_multiple);
+				})
+				.filter(isFinite);
+			var chartRs = allRs.length ? allRs : liveRs;
+			var cumulative = [];
+			chartRs.reduce(function (acc, r) {
+				var next = acc + r;
+				cumulative.push(next);
+				return next;
+			}, 0);
+			var eqPoints = (equity.data && equity.data.points) || [];
+			var summaryData = summary.data || {};
+			var tracks = (paper.data && paper.data.paper_tracks) || [];
+			var tests =
+				replay.data && replay.data.replay_tests ? replay.data.replay_tests : [];
+			var liveTests = tests.filter(function (t) {
+				return t.status === "passed" || t.status === "failed";
+			});
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: slots.error || trades.error }),
+				h(
+					"div",
+					{ className: "q-kpi-grid" },
+					h(Kpi, {
+						label: "Closed trades (live ledger)",
+						value: num(summaryData.trades || 0, 0),
+					}),
+					h(Kpi, { label: "Win rate", value: pct(summaryData.win_rate, 1) }),
+					h(Kpi, {
+						label: "Expectancy",
+						value: signed(summaryData.expectancy_r, 4) + "R",
+						tone: Number(summaryData.expectancy_r) >= 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Net PnL",
+						value: signed(summaryData.net_pnl, 2),
+						tone: Number(summaryData.net_pnl) >= 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Paper tracks",
+						value: num(tracks.length, 0),
+						sub: "Shadow execution",
+					}),
+					h(Kpi, {
+						label: "Replay tests settled",
+						value: num(liveTests.length, 0),
+						sub: "Historical gate runs",
+					}),
+				),
+				h(
+					"div",
+					{ className: "q-grid-2" },
+					h(
+						Card,
+						{
+							title: "Equity curve",
+							sub: "Live workspace mark-to-market from closed trades.",
+						},
+						h(LineChart, {
+							values: eqPoints.map(function (p) {
+								return p.equity;
+							}),
+							label: "live equity",
 						}),
 					),
-					h("div", { key: "lkv", className: "q-kv-list" }, [
-						KvRow({
-							k: "lp",
-							label: "Current phase",
-							value:
-								(phaseLabels[phaseRaw] || phaseRaw) + " (" + curN + " / 200)",
-						}),
-						KvRow({
-							k: "lwr",
-							label: "Win rate (realized vs target / BE)",
-							value: ladder
-								? fmtNum(ladder.realized_wr, 1) +
-									"% vs " +
-									fmtNum(ladder.target_wr, 1) +
-									"% (BE " +
-									fmtNum(ladder.breakeven_wr, 1) +
-									"%)"
-								: "-",
-						}),
-						KvRow({
-							k: "lrr",
-							label: "Reward:Risk (realized vs target)",
-							value: ladder
-								? fmtNum(ladder.realized_rr, 2) +
-									"R vs " +
-									fmtNum(ladder.target_rr, 2) +
-									"R"
-								: "-",
-						}),
-					]),
-					reasons.length
-						? h(
-								"div",
-								{ key: "lr", className: "q-banner q-banner-danger" },
-								"Active RSI trigger: " + reasons.join(" | "),
-							)
-						: warningReasons.length
+					h(
+						Card,
+						{
+							title: "Cumulative R curve",
+							sub: "R samples from active slots (or live trades when slots are empty).",
+						},
+						h(LineChart, { values: cumulative, label: "cumulative R" }),
+					),
+				),
+				h(
+					"div",
+					{ className: "q-grid-2" },
+					h(
+						Card,
+						{
+							title: "R distribution",
+							sub: "Histogram of closed-trade R multiples.",
+						},
+						h(Histogram, { values: chartRs }),
+					),
+					h(
+						Card,
+						{
+							title: "Per-slot performance",
+							sub: "Historical paper is excluded here; review replay tests below.",
+						},
+						perSlot.length
 							? h(
 									"div",
-									{ key: "lr", className: "q-banner q-banner-warning" },
-									"RSI early warning (no pause/draft until N>=35 + confidence): " +
-										warningReasons.join(" | "),
+									{ className: "q-scroll" },
+									h(
+										"table",
+										{ className: "q-table" },
+										h(
+											"thead",
+											null,
+											h(
+												"tr",
+												null,
+												h("th", null, "Slot"),
+												h("th", null, "Instrument"),
+												h("th", null, "Status"),
+												h("th", { className: "q-num" }, "N"),
+												h("th", { className: "q-num" }, "WR"),
+												h("th", { className: "q-num" }, "E(R)"),
+												h("th", { className: "q-num" }, "PF"),
+												h("th", { className: "q-num" }, "DD(R)"),
+											),
+										),
+										h(
+											"tbody",
+											null,
+											perSlot.map(function (row) {
+												return h(
+													"tr",
+													{ key: row.id },
+													h("td", null, "#" + row.id),
+													h("td", null, row.instrument),
+													h("td", null, statusBadge(row.status)),
+													h("td", { className: "q-num" }, String(row.n)),
+													h("td", { className: "q-num" }, pct(row.wr, 1)),
+													h(
+														"td",
+														{
+															className: cls(
+																"q-num",
+																row.mean >= 0 ? "q-pos" : "q-neg",
+															),
+														},
+														signed(row.mean, 4),
+													),
+													h("td", { className: "q-num" }, num(row.pf, 2)),
+													h("td", { className: "q-num" }, num(row.dd, 2)),
+												);
+											}),
+										),
+									),
 								)
-							: null,
-				]);
+							: h(Empty),
+					),
+				),
+				h(
+					Card,
+					{
+						title: "Replay gate history",
+						sub: "Most recent historical falsification runs and their durable metrics.",
+					},
+					liveTests.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Test"),
+											h("th", null, "Workspace"),
+											h("th", null, "Instrument"),
+											h("th", null, "Status"),
+											h("th", { className: "q-num" }, "N"),
+											h("th", { className: "q-num" }, "E(R)"),
+											h("th", { className: "q-num" }, "PF"),
+											h("th", { className: "q-num" }, "DD(R)"),
+											h("th", null, "Reasons"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										liveTests.slice(0, 12).map(function (t) {
+											var ws = t.workspace || {};
+											var m = t.metrics || {};
+											var reasons = Array.isArray(t.reasons)
+												? t.reasons.join("; ")
+												: textOf(t.reasons);
+											return h(
+												"tr",
+												{ key: t.id },
+												h("td", null, "#" + t.id),
+												h(
+													"td",
+													{ className: "q-wrap" },
+													"#" + t.workspace_id + " " + (ws.name || ""),
+												),
+												h(
+													"td",
+													null,
+													String(ws.instrument || ws.symbol || "-"),
+												),
+												h("td", null, statusBadge(t.status)),
+												h("td", { className: "q-num" }, String(m.n || 0)),
+												h(
+													"td",
+													{ className: "q-num" },
+													signed(m.expectancy_r, 4),
+												),
+												h(
+													"td",
+													{ className: "q-num" },
+													num(m.profit_factor, 2),
+												),
+												h(
+													"td",
+													{ className: "q-num" },
+													num(m.max_drawdown_r, 2),
+												),
+												h(
+													"td",
+													{ className: "q-wrap q-small" },
+													reasons || t.error || "-",
+												),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty, null, "No settled historical replay runs yet."),
+				),
+			);
+		}
+
+		function WorkspacesView(props) {
+			var workspaces = useJson("/workspace-list", props.rev);
+			var replay = useJson("/replay-tests", props.rev);
+			var symbols = useJson("/canonical-symbols", props.rev);
+			var settings = useJson("/settings", props.rev);
+			var [selectedId, setSelectedId] = React.useState(0);
+			var gatePath = selectedId ? "/gate?workspace_id=" + selectedId : "/gate";
+			var gate = useJson(gatePath, props.rev);
+			var [showCreate, setShowCreate] = React.useState(false);
+			var [windowEdit, setWindowEdit] = React.useState(null);
+			var list = (workspaces.data && workspaces.data.workspaces) || [];
+			var tests = (replay.data && replay.data.replay_tests) || [];
+			var byWorkspace = {};
+			tests.forEach(function (t) {
+				if (!byWorkspace[t.workspace_id]) byWorkspace[t.workspace_id] = t;
+			});
+			var symbolMap = {};
+			((symbols.data && symbols.data.symbols) || []).forEach(function (s) {
+				symbolMap[s.canonical] = s;
+			});
+			var defaultDraft = {
+				name: "",
+				instrument: "XAUUSD",
+				timeframe: "M15",
+				start: "00:00",
+				end: "23:59",
+				wr: "60",
+				rr: "2",
+				dd: String((settings.data && settings.data.daily_dd_pct) || 3),
+				family: "mean-reversion",
+				params: "{}",
+			};
+			var [draft, setDraft] = React.useState(defaultDraft);
+			React.useEffect(
+				function () {
+					if (settings.data && !draft.dd) {
+						setDraft(function (prev) {
+							return Object.assign({}, prev, {
+								dd: String(settings.data.daily_dd_pct || 3),
+							});
+						});
+					}
+				},
+				[settings.data],
+			);
+
+			function updateDraft(key, value) {
+				setDraft(function (prev) {
+					return Object.assign({}, prev, { [key]: value });
+				});
 			}
 
-			function renderCoPilotTab() {
-				var currentMode =
-					(settings.data && settings.data.execution_mode) || "auto";
-				var wa = whatsapp.data || {};
-				var waVerified = Boolean(wa.verified);
-				var modeLabel =
-					currentMode === "assist"
-						? "ASSIST (WhatsApp signals, zero auto orders)"
-						: currentMode === "full"
-							? "FULL (auto execution + WhatsApp alerts)"
-							: "AUTO (autonomous execution, no WhatsApp alerts)";
-				var sigList =
-					copilot.data && Array.isArray(copilot.data.signals)
-						? copilot.data.signals
-						: [];
+			function createDraft() {
+				var params;
+				try {
+					params = draft.params.trim() ? JSON.parse(draft.params) : {};
+				} catch (err) {
+					props.notify("Params must be valid JSON: " + String(err), "error");
+					return;
+				}
+				var symbolInfo = symbolMap[draft.instrument] || {};
+				var body = {
+					name:
+						draft.name.trim() ||
+						"dashboard-" +
+							draft.instrument.toLowerCase() +
+							"-" +
+							Date.now().toString(36),
+					created_by: "dashboard",
+					config: {
+						instrument: draft.instrument,
+						broker_symbol: symbolInfo.broker_symbol || draft.instrument,
+						timeframe: draft.timeframe,
+						session_start_utc: draft.start,
+						session_end_utc: draft.end,
+						target_wr: Number(draft.wr),
+						target_rr: Number(draft.rr),
+						daily_dd_pct: Number(draft.dd),
+						strategy_family: draft.family,
+						params: params,
+					},
+				};
+				post("/workspaces", body)
+					.then(function (res) {
+						props.notify(
+							"Draft #" + res.id + " created; historical replay is running.",
+							"ok",
+						);
+						setShowCreate(false);
+						setDraft(defaultDraft);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Create failed: " + String(err), "error");
+					});
+			}
 
-				var setupPanel = h("div", { key: "cp-wa", className: "q-panel" }, [
-					h("div", { key: "cph", className: "q-panel-head" }, [
-						h(
-							"h3",
-							{ key: "cpt", className: "q-panel-title" },
-							"Hermes WhatsApp connection",
-						),
+			function act(label, fn) {
+				fn()
+					.then(function () {
+						props.notify(label + " complete.", "ok");
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify(label + " failed: " + String(err), "error");
+					});
+			}
+
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: workspaces.error || replay.error }),
+				h(
+					"div",
+					{ className: "q-row" },
+					h(
+						"div",
+						{ className: "q-row-tight" },
+						h("span", { className: "q-badge" }, list.length + " workspaces"),
 						h(
 							"span",
-							{
-								key: "cpst",
-								className:
-									"q-pill " + (waVerified ? "q-pill-primary" : "q-pill-danger"),
-							},
-							waVerified ? "Verified" : "Test required",
+							{ className: "q-muted q-small" },
+							"Instantly backtested via historical replay. Live activation requires a passing gate.",
 						),
-					]),
-					h("div", { key: "wakv", className: "q-kv-list" }, [
-						KvRow({
-							k: "wa-mode",
-							label: "Execution mode",
-							value: modeLabel,
-						}),
-						KvRow({
-							k: "wa-driver",
-							label: "Delivery driver",
-							value: "Hermes built-in WhatsApp connection (hermes send)",
-						}),
-						KvRow({
-							k: "wa-target",
-							label: "Chat target",
-							value: wa.chat_id || "Hermes WhatsApp home channel",
-						}),
-						KvRow({
-							k: "wa-ver",
-							label: "Last verified",
-							value:
-								waVerified && wa.verified_at
-									? shortUtc(wa.verified_at)
-									: "Never",
-						}),
-					]),
-					h("ol", { key: "steps", className: "q-steps" }, [
-						h("li", { key: "s1", className: "q-step" }, [
-							h("span", { key: "n", className: "q-step-num" }, "1"),
-							h("div", { key: "b", className: "q-step-body" }, [
-								h(
-									"span",
-									{ key: "t", className: "q-step-title" },
-									"Connect WhatsApp in Hermes",
-								),
-								h(
-									"span",
-									{ key: "d", className: "q-step-desc" },
-									"Use Hermes Channels → WhatsApp (QR pairing). Quant reuses that connection; no separate bot token is stored here.",
-								),
-							]),
-						]),
-						h("li", { key: "s2", className: "q-step" }, [
-							h("span", { key: "n", className: "q-step-num" }, "2"),
-							h("div", { key: "b", className: "q-step-body" }, [
-								h(
-									"span",
-									{ key: "t", className: "q-step-title" },
-									"Optionally set a chat target",
-								),
-								h(
-									"span",
-									{ key: "d", className: "q-step-desc" },
-									"Leave blank to use the Hermes WhatsApp home channel, or enter a chat/group JID for a specific destination.",
-								),
-							]),
-						]),
-						h("li", { key: "s3", className: "q-step" }, [
-							h("span", { key: "n", className: "q-step-num" }, "3"),
-							h("div", { key: "b", className: "q-step-body" }, [
-								h(
-									"span",
-									{ key: "t", className: "q-step-title" },
-									"Send a live Hermes WhatsApp test",
-								),
-								h(
-									"span",
-									{ key: "d", className: "q-step-desc" },
-									"The test runs `hermes send --to whatsapp` and unlocks ASSIST/FULL only after a real delivery succeeds.",
-								),
-							]),
-						]),
-					]),
+					),
 					h(
-						"form",
+						"button",
 						{
-							key: "waform",
-							onSubmit: saveWhatsAppConfig,
-							style: { display: "flex", flexDirection: "column", gap: "10px" },
+							className: "q-button q-button-primary",
+							onClick: function () {
+								setShowCreate(!showCreate);
+							},
 						},
-						[
-							h("div", { key: "waf", className: "q-form-grid" }, [
-								h("label", { key: "cid", className: "q-field" }, [
-									"Chat target override (optional)",
+						showCreate ? "Close form" : "New draft",
+					),
+				),
+				showCreate
+					? h(
+							Card,
+							{
+								title: "Create draft workspace",
+								sub: "Canonical instrument resolves to the broker symbol at runtime. Drafts run historical paper only.",
+							},
+							h(
+								"div",
+								{ className: "q-form-grid" },
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Name"),
 									h("input", {
 										className: "q-input",
-										type: "text",
-										placeholder: "Blank = Hermes WhatsApp home channel",
-										value: waDraft.chat_id,
+										value: draft.name,
+										placeholder: "optional",
 										onChange: function (e) {
-											setWaDraft(
-												Object.assign({}, waDraft, { chat_id: e.target.value }),
-											);
+											updateDraft("name", e.target.value);
 										},
 									}),
-								]),
-								h("label", { key: "lead", className: "q-field" }, [
-									"Pre-close lead warning (M5+)",
+								),
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Canonical instrument"),
 									h(
 										"select",
 										{
 											className: "q-select",
-											value: waDraft.lead_seconds,
+											value: draft.instrument,
 											onChange: function (e) {
-												setWaDraft(
-													Object.assign({}, waDraft, {
-														lead_seconds: e.target.value,
-													}),
-												);
+												updateDraft("instrument", e.target.value);
 											},
 										},
-										[
-											h(
+										CANONICAL.map(function (c) {
+											return h(
 												"option",
-												{ key: "l0", value: "0" },
-												"Off (confirmed close only)",
-											),
-											h(
-												"option",
-												{ key: "l60", value: "60" },
-												"60s before candle close",
-											),
-											h(
-												"option",
-												{ key: "l180", value: "180" },
-												"3 min before close (recommended)",
-											),
-											h(
-												"option",
-												{ key: "l300", value: "300" },
-												"5 min before close",
-											),
-										],
-									),
-								]),
-							]),
-							h("div", { key: "waact", className: "q-actions" }, [
-								h(
-									"button",
-									{
-										key: "save",
-										type: "submit",
-										className: "q-btn q-btn-primary",
-										disabled: waBusy !== "",
-									},
-									waBusy === "save" ? "Saving..." : "Save settings",
-								),
-								h(
-									"button",
-									{
-										key: "test",
-										type: "button",
-										className: "q-btn",
-										disabled: waBusy !== "",
-										onClick: testWhatsAppConfig,
-										title:
-											"Send a live test via the Hermes WhatsApp connection",
-									},
-									waBusy === "test" ? "Sending test..." : "Send test message",
-								),
-							]),
-						],
-					),
-				]);
-
-				var signalsPanel = h("div", { key: "cp-card", className: "q-panel" }, [
-					h("div", { key: "cph", className: "q-panel-head" }, [
-						h(
-							"h3",
-							{ key: "cpt", className: "q-panel-title" },
-							"Assist / Full trade signals",
-						),
-						h(
-							"span",
-							{
-								key: "cps",
-								className:
-									"q-pill " +
-									(currentMode !== "auto" ? "q-pill-primary" : "q-pill-muted"),
-							},
-							(currentMode || "auto").toUpperCase() + " mode",
-						),
-					]),
-					h(
-						"div",
-						{ key: "cpnote", className: "q-callout" },
-						"ASSIST sends [ASSIST SIGNAL] setups through Hermes WhatsApp with zero auto orders. FULL auto-executes and also sends [SIGNAL], [TRADE EXECUTED], and [TRADE CLOSED] through the same Hermes WhatsApp connection. Manual fills are still recorded for RSI.",
-					),
-					sigList.length
-						? h(
-								"div",
-								{ key: "cpw", className: "q-table-wrap" },
-								h("table", { className: "q-table" }, [
-									h(
-										"thead",
-										{ key: "th" },
-										h("tr", null, [
-											h("th", { key: "s" }, "Signal"),
-											h("th", { key: "l", className: "q-num" }, "Lot / Risk"),
-											h(
-												"th",
-												{ key: "p", className: "q-num" },
-												"Entry / SL / TP",
-											),
-											h("th", { key: "st", className: "q-num" }, "Action"),
-										]),
-									),
-									h(
-										"tbody",
-										{ key: "tb" },
-										sigList.slice(0, 20).map(function (sig) {
-											var pending = sig.status === "pending";
-											return h("tr", { key: sig.id }, [
-												h("td", { key: "s" }, [
-													h(
-														"span",
-														{
-															key: "b",
-															className:
-																"q-pill " +
-																(sig.side === "buy"
-																	? "q-pill-primary"
-																	: "q-pill-danger"),
-														},
-														String(sig.side || "").toUpperCase(),
-													),
-													" " + sig.symbol + " " + sig.timeframe,
-												]),
-												h(
-													"td",
-													{ key: "l", className: "q-num" },
-													fmtNum(sig.volume, 2) +
-														" (" +
-														fmtNum(sig.risk_pct, 2) +
-														"%)",
-												),
-												h(
-													"td",
-													{ key: "p", className: "q-num" },
-													fmtNum(sig.entry_price, 2) +
-														" / " +
-														fmtNum(sig.sl, 2) +
-														" / " +
-														fmtNum(sig.tp, 2),
-												),
-												h(
-													"td",
-													{ key: "st", className: "q-num" },
-													pending
-														? h(
-																"span",
-																{
-																	className: "q-actions",
-																	style: { justifyContent: "flex-end" },
-																},
-																[
-																	h(
-																		"button",
-																		{
-																			key: "ack",
-																			type: "button",
-																			className: "q-btn q-btn-primary",
-																			onClick: function () {
-																				decideCopilotSignal(sig.id, "ack");
-																			},
-																		},
-																		"Ack",
-																	),
-																	h(
-																		"button",
-																		{
-																			key: "dis",
-																			type: "button",
-																			className: "q-btn q-btn-ghost",
-																			onClick: function () {
-																				decideCopilotSignal(sig.id, "dismiss");
-																			},
-																		},
-																		"Dismiss",
-																	),
-																],
-															)
-														: h(
-																"span",
-																{ className: "text-text-secondary" },
-																sig.status,
-															),
-												),
-											]);
+												{ key: c, value: c },
+												c +
+													" -> " +
+													((symbolMap[c] && symbolMap[c].broker_symbol) ||
+														"unresolved"),
+											);
 										}),
 									),
-								]),
-							)
-						: h(
-								"div",
-								{ key: "cpe", className: "q-empty text-text-secondary" },
-								currentMode !== "auto"
-									? "Assist/Full is listening on closed bars. Setups and execution updates will arrive on WhatsApp and appear here."
-									: "Verify Hermes WhatsApp and enable ASSIST or FULL to receive setups and execution updates.",
-							),
-				]);
-
-				return h("div", { key: "cp-grid", className: "q-grid-2" }, [
-					setupPanel,
-					signalsPanel,
-				]);
-			}
-
-			function renderAccountProfilePanel() {
-				var s = settings.data;
-				var v = viability.data;
-				var presets = s && Array.isArray(s.presets) ? s.presets : [];
-				var curProfile = (s && s.profile) || "standard";
-				var curCurrency = (v && v.currency) || (s && s.currency) || "USD";
-				var initEq = s && Number(s.initial_equity || 0);
-				var targetPct = s && Number(s.profit_target_pct || 0);
-				var curProfitPct =
-					initEq > 0 ? ((Number(data.equity || 0) - initEq) / initEq) * 100 : 0;
-
-				return h("div", { key: "prof-card", className: "q-panel" }, [
-					h("div", { key: "ph", className: "q-panel-head" }, [
-						h(
-							"h3",
-							{ key: "pt", className: "q-panel-title" },
-							"Capital viability & account profile",
-						),
-						h(
-							"span",
-							{
-								key: "ps",
-								className:
-									"q-pill " +
-									(v && v.viable
-										? "q-pill-primary"
-										: v && !v.viable
-											? "q-pill-danger"
-											: "q-pill-muted"),
-							},
-							v
-								? v.viable
-									? "Viable"
-									: String(v.status || "Check").replace(/_/g, " ")
-								: curProfile,
-						),
-					]),
-					v && !v.viable && v.recommendation
-						? h(
-								"div",
-								{ key: "vw", className: "q-banner q-banner-danger" },
-								v.recommendation,
-							)
-						: null,
-					h("div", { key: "pkv", className: "q-kv-list" }, [
-						KvRow({
-							k: "prof",
-							label: "Active profile / DD mode",
-							value:
-								curProfile +
-								" / " +
-								((s && s.dd_mode) || "trailing").toUpperCase(),
-						}),
-						KvRow({
-							k: "lims",
-							label: "Risk / Daily / Weekly / Kill",
-							value: s
-								? fmtNum(s.max_risk_pct, 2) +
-									"% / " +
-									fmtNum(s.daily_dd_pct, 1) +
-									"% / " +
-									fmtNum(s.weekly_dd_pct, 1) +
-									"% / " +
-									fmtNum(s.kill_dd_pct, 1) +
-									"%"
-								: "-",
-						}),
-						KvRow({
-							k: "closs",
-							label: "Max positions / Max consec losses",
-							value: s
-								? String(s.max_positions || 1) +
-									" / " +
-									(Number(s.max_consec_losses) > 0
-										? String(s.max_consec_losses) + " (auto-halt)"
-										: "Off")
-								: "-",
-						}),
-						KvRow({
-							k: "wknd",
-							label: "Weekend holding",
-							value: s
-								? s.no_weekend_holding
-									? s.weekend_should_flatten
-										? "Blocked (flatten window active)"
-										: s.weekend_block_entry
-											? "Blocked (weekend cutoff active)"
-											: "Blocked (Fri 16:00 ET cutoff / 16:45 flatten)"
-									: "Allowed"
-								: "-",
-						}),
-						KvRow({
-							k: "ovnt",
-							label: "Daily pre-close flatten",
-							value: s
-								? s.no_overnight_holding
-									? s.daily_should_flatten
-										? "Flatten window active (16:45-18:00 ET)"
-										: s.daily_block_entry
-											? "Pre-close cutoff active (16:00-18:00 ET)"
-											: "On (16:45 ET / 15m before 17:00 ET close)"
-									: "Off (overnight allowed)"
-								: "-",
-						}),
-						targetPct > 0
-							? KvRow({
-									k: "tgt",
-									label: "Prop profit target (auto-lock)",
-									value:
-										fmtSigned(curProfitPct, 2, "%") +
-										" / +" +
-										fmtNum(targetPct, 1) +
-										"% (anchor " +
-										fmtNum(initEq, 2) +
-										" " +
-										curCurrency +
-										")",
-								})
-							: null,
-						v
-							? KvRow({
-									k: "mincap",
-									label: "Min viable equity (" + (v.symbol || "-") + ")",
-									value:
-										fmtNum(v.min_viable_equity, 2) +
-										" " +
-										curCurrency +
-										" (min lot " +
-										fmtNum(v.min_lot_risk_pct, 2) +
-										"% risk)",
-								})
-							: null,
-						v && v.leverage
-							? KvRow({
-									k: "lev",
-									label: "Leverage / Min-lot margin",
-									value:
-										"1:" +
-										v.leverage +
-										" / " +
-										fmtNum(v.min_lot_margin, 2) +
-										" " +
-										curCurrency,
-								})
-							: null,
-					]),
-					presets.length
-						? h("div", { key: "pbtns", className: "q-actions" }, [
-								presets.map(function (p) {
-									var active = curProfile === p.profile;
-									return h(
-										"button",
-										{
-											key: p.profile,
-											type: "button",
-											className: active ? "q-btn q-btn-primary" : "q-btn",
-											title: p.description,
-											onClick: function () {
-												applyProfilePreset(p.profile, p.profit_target_pct > 0);
-											},
-										},
-										p.label,
-									);
-								}),
-								h(
-									"button",
-									{
-										key: "custom-toggle",
-										type: "button",
-										className: "q-btn q-btn-ghost",
-										onClick: function () {
-											if (!showGuardForm && s) {
-												setGuardDraft({
-													profile: "custom",
-													max_risk_pct: String(s.max_risk_pct || 0.5),
-													daily_dd_pct: String(s.daily_dd_pct || 3.0),
-													weekly_dd_pct: String(s.weekly_dd_pct || 8.0),
-													kill_dd_pct: String(s.kill_dd_pct || 20.0),
-													max_positions: String(
-														s.max_positions != null ? s.max_positions : 1,
-													),
-													max_consec_losses: String(
-														s.max_consec_losses != null
-															? s.max_consec_losses
-															: 3,
-													),
-													dd_mode: String(s.dd_mode || "trailing"),
-													profit_target_pct: String(s.profit_target_pct || 0),
-													no_weekend_holding: Boolean(s.no_weekend_holding),
-													no_overnight_holding: Boolean(s.no_overnight_holding),
-													gate_target_trades: String(
-														s.gate_target_trades || 200,
-													),
-													gate_min_expectancy_r: String(
-														s.gate_min_expectancy_r != null
-															? s.gate_min_expectancy_r
-															: 0.15,
-													),
-													gate_min_profit_factor: String(
-														s.gate_min_profit_factor != null
-															? s.gate_min_profit_factor
-															: 1.3,
-													),
-													gate_max_drawdown_r: String(
-														s.gate_max_drawdown_r != null
-															? s.gate_max_drawdown_r
-															: 12,
-													),
-													gate_min_last50_r: String(
-														s.gate_min_last50_r != null
-															? s.gate_min_last50_r
-															: 0,
-													),
-													reset_initial_equity: false,
-												});
-											}
-											setShowGuardForm(!showGuardForm);
-										},
-									},
-									showGuardForm ? "Close custom" : "Custom limits",
 								),
-							])
-						: null,
-					showGuardForm
-						? h(
-								"form",
-								{
-									key: "gform",
-									onSubmit: saveCustomGuardrails,
-									style: {
-										paddingTop: "10px",
-										borderTop: "1px solid var(--color-border)",
-										display: "flex",
-										flexDirection: "column",
-										gap: "10px",
-									},
-								},
-								[
-									h("div", { key: "gg", className: "q-form-grid" }, [
-										h("label", { key: "mr", className: "q-field" }, [
-											"Max risk %",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												step: "0.05",
-												value: guardDraft.max_risk_pct,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															max_risk_pct: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("label", { key: "dd", className: "q-field" }, [
-											"Daily DD %",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												step: "0.1",
-												value: guardDraft.daily_dd_pct,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															daily_dd_pct: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("label", { key: "wd", className: "q-field" }, [
-											"Weekly DD %",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												step: "0.1",
-												value: guardDraft.weekly_dd_pct,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															weekly_dd_pct: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("label", { key: "kd", className: "q-field" }, [
-											"Kill DD %",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												step: "0.1",
-												value: guardDraft.kill_dd_pct,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															kill_dd_pct: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("label", { key: "dm", className: "q-field" }, [
-											"DD mode",
-											h(
-												"select",
-												{
-													className: "q-select",
-													value: guardDraft.dd_mode,
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																dd_mode: e.target.value,
-															}),
-														);
-													},
-												},
-												[
-													h(
-														"option",
-														{ key: "t", value: "trailing" },
-														"Trailing (peak)",
-													),
-													h(
-														"option",
-														{ key: "s", value: "static" },
-														"Static (initial)",
-													),
-												],
-											),
-										]),
-										h("label", { key: "ptg", className: "q-field" }, [
-											"Profit target %",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												step: "0.5",
-												value: guardDraft.profit_target_pct,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															profit_target_pct: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("label", { key: "mcl", className: "q-field" }, [
-											"Max consec losses (0=off)",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												min: "0",
-												max: "20",
-												step: "1",
-												value: guardDraft.max_consec_losses,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															max_consec_losses: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("label", { key: "mpos", className: "q-field" }, [
-											"Max open positions",
-											h("input", {
-												className: "q-input",
-												type: "number",
-												min: "1",
-												max: "10",
-												step: "1",
-												value: guardDraft.max_positions,
-												onChange: function (e) {
-													setGuardDraft(
-														Object.assign({}, guardDraft, {
-															max_positions: e.target.value,
-														}),
-													);
-												},
-											}),
-										]),
-										h("div", { key: "gate", className: "q-form-grid" }, [
-											h("label", { key: "gt", className: "q-field" }, [
-												"Replay gate target trades",
-												h("input", {
-													className: "q-input",
-													type: "number",
-													min: "1",
-													max: "5000",
-													step: "1",
-													value: guardDraft.gate_target_trades,
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																gate_target_trades: e.target.value,
-															}),
-														);
-													},
-												}),
-											]),
-											h("label", { key: "ge", className: "q-field" }, [
-												"Gate min expectancy (R)",
-												h("input", {
-													className: "q-input",
-													type: "number",
-													step: "0.01",
-													value: guardDraft.gate_min_expectancy_r,
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																gate_min_expectancy_r: e.target.value,
-															}),
-														);
-													},
-												}),
-											]),
-											h("label", { key: "gpf", className: "q-field" }, [
-												"Gate min profit factor",
-												h("input", {
-													className: "q-input",
-													type: "number",
-													step: "0.01",
-													value: guardDraft.gate_min_profit_factor,
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																gate_min_profit_factor: e.target.value,
-															}),
-														);
-													},
-												}),
-											]),
-											h("label", { key: "gdd", className: "q-field" }, [
-												"Gate max drawdown (R)",
-												h("input", {
-													className: "q-input",
-													type: "number",
-													step: "0.5",
-													value: guardDraft.gate_max_drawdown_r,
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																gate_max_drawdown_r: e.target.value,
-															}),
-														);
-													},
-												}),
-											]),
-											h("label", { key: "gl50", className: "q-field" }, [
-												"Gate min last-50 expectancy (R)",
-												h("input", {
-													className: "q-input",
-													type: "number",
-													step: "0.01",
-													value: guardDraft.gate_min_last50_r,
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																gate_min_last50_r: e.target.value,
-															}),
-														);
-													},
-												}),
-											]),
-										]),
-										h("label", { key: "nwh", className: "q-field" }, [
-											"Weekend holding",
-											h(
-												"select",
-												{
-													className: "q-select",
-													value: guardDraft.no_weekend_holding
-														? "block"
-														: "allow",
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																no_weekend_holding: e.target.value === "block",
-															}),
-														);
-													},
-												},
-												[
-													h(
-														"option",
-														{ key: "allow", value: "allow" },
-														"Allow weekend holding",
-													),
-													h(
-														"option",
-														{ key: "block", value: "block" },
-														"Block & auto-flatten Fri (prop rule)",
-													),
-												],
-											),
-										]),
-										h("label", { key: "noh", className: "q-field" }, [
-											"Daily pre-close flatten",
-											h(
-												"select",
-												{
-													className: "q-select",
-													value: guardDraft.no_overnight_holding
-														? "flatten"
-														: "allow",
-													onChange: function (e) {
-														setGuardDraft(
-															Object.assign({}, guardDraft, {
-																no_overnight_holding:
-																	e.target.value === "flatten",
-															}),
-														);
-													},
-												},
-												[
-													h(
-														"option",
-														{ key: "allow", value: "allow" },
-														"Off (allow overnight)",
-													),
-													h(
-														"option",
-														{ key: "flatten", value: "flatten" },
-														"Flatten 16:45 ET daily (15m pre-close)",
-													),
-												],
-											),
-										]),
-									]),
-									h("div", { key: "ga", className: "q-actions" }, [
-										h(
-											"button",
-											{
-												key: "sv",
-												type: "submit",
-												className: "q-btn q-btn-primary",
-											},
-											"Save guardrails",
-										),
-										h(
-											"button",
-											{
-												key: "rs",
-												type: "button",
-												className: "q-btn",
-												onClick: function () {
-													applyProfilePreset(curProfile, true);
-												},
-											},
-											"Reset equity anchor",
-										),
-									]),
-								],
-							)
-						: null,
-				]);
-			}
-
-			// Tab views
-			var tabContent = null;
-
-			if (activeTab === "overview") {
-				tabContent = h("div", { key: "ov", className: "q-grid-2" }, [
-					h(
-						"div",
-						{
-							key: "ov-left",
-							style: { display: "flex", flexDirection: "column", gap: "16px" },
-						},
-						[
-							renderEquityChart(),
-							renderSamplingLadder(),
-							h("div", { key: "gate-card", className: "q-panel" }, [
-								h("div", { key: "gh", className: "q-panel-head" }, [
-									h(
-										"h3",
-										{ key: "gt", className: "q-panel-title" },
-										"Evaluation gate (R-multiples)",
-									),
-									h(
-										"span",
-										{
-											key: "gp",
-											className:
-												"q-pill " +
-												(gate.data && gate.data.pass
-													? "q-pill-primary"
-													: "text-text-secondary"),
-										},
-										gate.data && gate.data.pass
-											? "Passing (" + gateTotal + "/" + gateTarget + ")"
-											: gateTotal +
-													"/" +
-													gateTarget +
-													" (" +
-													gateProgress +
-													"%)",
-									),
-								]),
 								h(
-									"div",
-									{ key: "bar", className: "q-progress-track" },
-									h("div", {
-										className: "q-progress-fill",
-										style: { width: gateProgress + "%" },
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Timeframe"),
+									h(
+										"select",
+										{
+											className: "q-select",
+											value: draft.timeframe,
+											onChange: function (e) {
+												updateDraft("timeframe", e.target.value);
+											},
+										},
+										TIMEFRAMES.map(function (tf) {
+											return h("option", { key: tf, value: tf }, tf);
+										}),
+									),
+								),
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Strategy family"),
+									h(
+										"select",
+										{
+											className: "q-select",
+											value: draft.family,
+											onChange: function (e) {
+												updateDraft("family", e.target.value);
+											},
+										},
+										FAMILIES.map(function (f) {
+											return h("option", { key: f, value: f }, f);
+										}),
+									),
+								),
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Session start UTC"),
+									h("input", {
+										className: "q-input",
+										value: draft.start,
+										onChange: function (e) {
+											updateDraft("start", e.target.value);
+										},
 									}),
 								),
-								gate.data
-									? h("div", { key: "gkv", className: "q-kv-list" }, [
-											KvRow({
-												k: "gsrc",
-												label: "Unified sample sources",
-												value: gateBreakdown,
-											}),
-											KvRow({
-												k: "ge",
-												label: "Expectancy (target >= 0.15R)",
-												value: fmtSigned(
-													gate.data.metrics.expectancy_r,
-													3,
-													"R",
-												),
-											}),
-											KvRow({
-												k: "gpf",
-												label: "Profit factor (target >= 1.30)",
-												value: isFinite(gate.data.metrics.profit_factor)
-													? fmtNum(gate.data.metrics.profit_factor, 2)
-													: "inf",
-											}),
-											KvRow({
-												k: "gdd",
-												label: "Max drawdown (limit <= 12R)",
-												value:
-													fmtNum(gate.data.metrics.max_drawdown_r, 2) + "R",
-											}),
-											KvRow({
-												k: "gl50",
-												label: "Recent 50 trades expectancy",
-												value: fmtSigned(
-													gate.data.metrics.last50_expectancy_r,
-													3,
-													"R",
-												),
-											}),
-										])
-									: null,
-							]),
-							h("div", { key: "pos-card", className: "q-panel" }, [
-								h("div", { key: "ph", className: "q-panel-head" }, [
-									h(
-										"h3",
-										{ key: "pt", className: "q-panel-title" },
-										"Open broker positions",
-									),
-									h(
-										"span",
-										{
-											key: "pc",
-											className: "text-text-secondary",
-											style: { fontSize: "12px" },
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Session end UTC"),
+									h("input", {
+										className: "q-input",
+										value: draft.end,
+										onChange: function (e) {
+											updateDraft("end", e.target.value);
 										},
-										posList.length + " active",
-									),
-								]),
-								posList.length
-									? h(
-											"div",
-											{ key: "ptw", className: "q-table-wrap" },
-											h("table", { className: "q-table" }, [
-												h(
-													"thead",
-													{ key: "th" },
-													h("tr", null, [
-														h(
-															"th",
-															{ key: "t", className: "text-text-secondary" },
-															"Ticket",
-														),
-														h(
-															"th",
-															{ key: "s", className: "text-text-secondary" },
-															"Symbol",
-														),
-														h(
-															"th",
-															{
-																key: "v",
-																className: "q-num text-text-secondary",
-															},
-															"Lots",
-														),
-														h(
-															"th",
-															{
-																key: "sl",
-																className: "q-num text-text-secondary",
-															},
-															"SL / TP",
-														),
-														h(
-															"th",
-															{
-																key: "p",
-																className: "q-num text-text-secondary",
-															},
-															"Floating",
-														),
-													]),
-												),
-												h(
-													"tbody",
-													{ key: "tb" },
-													posList.map(function (p) {
-														return h("tr", { key: p.ticket }, [
-															h("td", { key: "t" }, "#" + p.ticket),
-															h("td", { key: "s" }, p.symbol),
-															h(
-																"td",
-																{ key: "v", className: "q-num" },
-																fmtNum(p.volume, 2),
-															),
-															h(
-																"td",
-																{
-																	key: "sl",
-																	className: "q-num text-text-secondary",
-																},
-																(p.sl || "-") + " / " + (p.tp || "-"),
-															),
-															h(
-																"td",
-																{ key: "p", className: "q-num" },
-																fmtSigned(p.profit, 2),
-															),
-														]);
-													}),
-												),
-											]),
-										)
-									: positions.error
-										? h(
-												"div",
-												{ key: "perr", className: "q-empty text-destructive" },
-												"Unable to load broker positions: " +
-													explainError(positions.error),
-											)
-										: h(
-												"div",
-												{ key: "pe", className: "q-empty text-text-secondary" },
-												"No open positions. Safe to switch workspaces.",
-											),
-							]),
-						],
-					),
-					h(
-						"div",
-						{
-							key: "ov-right",
-							style: { display: "flex", flexDirection: "column", gap: "16px" },
-						},
-						[
-							renderAccountProfilePanel(),
-							renderMacroPanel(),
-							metrics.data
-								? h("div", { key: "sys-card", className: "q-panel" }, [
-										h(
-											"h3",
-											{ key: "st", className: "q-panel-title" },
-											"Control plane telemetry",
-										),
-										h("div", { key: "skv", className: "q-kv-list" }, [
-											KvRow({
-												k: "lb",
-												label: "Latest closed bar",
-												value: barAge(metrics.data.last_bar_at),
-											}),
-											KvRow({
-												k: "t24",
-												label: "Trades (last 24h)",
-												value: metrics.data.trades_24h,
-											}),
-											KvRow({
-												k: "pm",
-												label: "Classified postmortems",
-												value: metrics.data.postmortems,
-											}),
-											KvRow({
-												k: "mg",
-												label: "Database schema migrations",
-												value: metrics.data.migrations_applied,
-											}),
-											KvRow({
-												k: "db",
-												label: "Active Postgres connections",
-												value: metrics.data.db_connections,
-											}),
-										]),
-									])
-								: null,
-						],
-					),
-				]);
-			} else if (activeTab === "copilot") {
-				tabContent = renderCoPilotTab();
-			} else if (activeTab === "workspaces") {
-				tabContent = h(
-					"div",
-					{
-						key: "ws-view",
-						style: { display: "flex", flexDirection: "column", gap: "16px" },
-					},
-					[
-						h("div", { key: "ws-panel", className: "q-panel" }, [
-							h("div", { key: "wsh", className: "q-panel-head" }, [
-								h("div", { key: "wst" }, [
-									h(
-										"h3",
-										{ key: "h", className: "q-panel-title" },
-										"Workspaces",
-									),
-									h(
-										"div",
-										{
-											key: "sub",
-											className: "text-text-secondary",
-											style: { fontSize: "12px" },
+									}),
+								),
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Target WR %"),
+									h("input", {
+										className: "q-input",
+										type: "number",
+										value: draft.wr,
+										onChange: function (e) {
+											updateDraft("wr", e.target.value);
 										},
-										"Configs are immutable except the UTC trading session window. Only one workspace may be live at a time, and activation requires a flat account.",
-									),
-								]),
+									}),
+								),
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Target RR"),
+									h("input", {
+										className: "q-input",
+										type: "number",
+										step: "0.1",
+										value: draft.rr,
+										onChange: function (e) {
+											updateDraft("rr", e.target.value);
+										},
+									}),
+								),
+								h(
+									"label",
+									{ className: "q-field" },
+									h("span", null, "Daily DD %"),
+									h("input", {
+										className: "q-input",
+										type: "number",
+										step: "0.1",
+										value: draft.dd,
+										onChange: function (e) {
+											updateDraft("dd", e.target.value);
+										},
+									}),
+								),
+								h(
+									"label",
+									{ className: "q-field q-field-wide" },
+									h("span", null, "StrategySpec params (JSON)"),
+									h("textarea", {
+										className: "q-textarea",
+										value: draft.params,
+										onChange: function (e) {
+											updateDraft("params", e.target.value);
+										},
+									}),
+								),
+							),
+							h(
+								"div",
+								{ className: "q-row" },
+								h(
+									"span",
+									{ className: "q-muted q-small" },
+									"Drafts do not create a realtime paper track until promotion.",
+								),
 								h(
 									"button",
 									{
-										key: "new-ws",
-										type: "button",
-										className: showCreate ? "q-btn" : "q-btn q-btn-primary",
-										onClick: function () {
-											setShowCreate(!showCreate);
-										},
+										className: "q-button q-button-primary",
+										onClick: createDraft,
 									},
-									showCreate ? "Hide form" : "New draft workspace",
+									"Create draft",
 								),
-							]),
-							showCreate
-								? h(
-										"div",
-										{
-											key: "create-box",
-											style: {
-												paddingTop: "10px",
-												borderTop: "1px solid var(--color-border)",
-												display: "flex",
-												flexDirection: "column",
-												gap: "12px",
-											},
-										},
-										[
-											h("div", { key: "fg", className: "q-form-grid" }, [
-												h(
-													"label",
-													{
-														key: "f-name",
-														className: "q-field text-text-secondary",
-													},
-													"Workspace name",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															placeholder: "e.g. BTCUSD M15 DV-ZScore v1",
-															value: draft.name,
-															onChange: function (e) {
-																editDraft("name", e.target.value);
-															},
-														}),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-inst",
-														className: "q-field text-text-secondary",
-													},
-													"USD instrument",
-													[
-														h(
-															"select",
-															{
-																key: "sel",
-																className: "q-input",
-																value: draft.instrument,
-																onChange: function (e) {
-																	editDraft("instrument", e.target.value);
-																},
-															},
-															INSTRUMENTS.map(function (inst) {
-																return h(
-																	"option",
-																	{ key: inst.tag, value: inst.tag },
-																	inst.tag,
-																);
-															}),
-														),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-sym",
-														className: "q-field text-text-secondary",
-													},
-													"MT5 broker symbol",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															value: draft.broker_symbol,
-															onChange: function (e) {
-																editDraft("broker_symbol", e.target.value);
-															},
-														}),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-tf",
-														className: "q-field text-text-secondary",
-													},
-													"Timeframe",
-													[
-														h(
-															"select",
-															{
-																key: "sel",
-																className: "q-input",
-																value: draft.timeframe,
-																onChange: function (e) {
-																	editDraft("timeframe", e.target.value);
-																},
-															},
-															TIMEFRAMES.map(function (tf) {
-																return h("option", { key: tf, value: tf }, tf);
-															}),
-														),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-fam",
-														className: "q-field text-text-secondary",
-													},
-													"Strategy family",
-													[
-														h(
-															"select",
-															{
-																key: "sel",
-																className: "q-input",
-																value: draft.family,
-																onChange: function (e) {
-																	editDraft("family", e.target.value);
-																},
-															},
-															FAMILIES.map(function (f) {
-																return h(
-																	"option",
-																	{ key: f.id, value: f.id },
-																	f.label,
-																);
-															}),
-														),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-start",
-														className: "q-field text-text-secondary",
-													},
-													"Session start (UTC)",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															value: draft.start,
-															onChange: function (e) {
-																editDraft("start", e.target.value);
-															},
-														}),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-end",
-														className: "q-field text-text-secondary",
-													},
-													"Session end (UTC)",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															value: draft.end,
-															onChange: function (e) {
-																editDraft("end", e.target.value);
-															},
-														}),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-rr",
-														className: "q-field text-text-secondary",
-													},
-													"Target R:R (>= 0.7)",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															type: "number",
-															step: "0.1",
-															value: draft.rr,
-															onChange: function (e) {
-																editDraft("rr", e.target.value);
-															},
-														}),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-wr",
-														className: "q-field text-text-secondary",
-													},
-													"Target win rate %",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															type: "number",
-															step: "1",
-															value: draft.wr,
-															onChange: function (e) {
-																editDraft("wr", e.target.value);
-															},
-														}),
-													],
-												),
-												h(
-													"label",
-													{
-														key: "f-dd",
-														className: "q-field text-text-secondary",
-													},
-													"Daily DD limit % (<= 20)",
-													[
-														h("input", {
-															key: "in",
-															className: "q-input",
-															type: "number",
-															step: "0.5",
-															value: draft.dd,
-															onChange: function (e) {
-																editDraft("dd", e.target.value);
-															},
-														}),
-													],
-												),
-											]),
-											h("div", { key: "calc", className: "q-panel-head" }, [
-												h(
-													"span",
-													{
-														key: "cm",
-														className: "text-text-secondary",
-														style: { fontSize: "12px" },
-													},
-													"Break-even WR at " +
-														fmtNum(rrNum, 2) +
-														"R is " +
-														fmtNum(breakevenWR, 1) +
-														"% | Implied expectancy: " +
-														fmtSigned(impliedE, 3, "R / trade") +
-														(draftValid
-															? ""
-															: " — check WR, R:R >= 0.7, and DD <= 20%"),
-												),
-												h(
-													"button",
-													{
-														key: "save",
-														type: "button",
-														className: "q-btn q-btn-primary",
-														disabled: !draftValid,
-														onClick: submitDraft,
-													},
-													"Create draft",
-												),
-											]),
-										],
-									)
-								: null,
-							windowEdit
-								? h(
-										"form",
-										{
-											key: "window-edit",
-											onSubmit: saveTradeWindow,
-											className: "q-callout",
-											style: {
-												display: "flex",
-												flexDirection: "column",
-												gap: "10px",
-											},
-										},
-										[
-											h(
-												"div",
-												{ key: "wt", className: "q-step-title" },
-												"Edit trading window — workspace #" +
-													windowEdit.id +
-													(windowEdit.name ? " " + windowEdit.name : ""),
-											),
-											h("div", { key: "wg", className: "q-form-grid" }, [
-												h(
-													"label",
-													{ key: "ws", className: "q-field" },
-													"Session start (UTC)",
-													h("input", {
-														className: "q-input",
-														placeholder: "14:00",
-														value: windowEdit.start,
-														onChange: function (e) {
-															setWindowEdit(
-																Object.assign({}, windowEdit, {
-																	start: e.target.value,
-																}),
-															);
-														},
-													}),
-												),
-												h(
-													"label",
-													{ key: "we", className: "q-field" },
-													"Session end (UTC)",
-													h("input", {
-														className: "q-input",
-														placeholder: "20:00",
-														value: windowEdit.end,
-														onChange: function (e) {
-															setWindowEdit(
-																Object.assign({}, windowEdit, {
-																	end: e.target.value,
-																}),
-															);
-														},
-													}),
-												),
-											]),
-											h("div", { key: "wa", className: "q-actions" }, [
-												h(
-													"button",
-													{
-														key: "save",
-														type: "submit",
-														className: "q-btn q-btn-primary",
-														disabled: windowBusy,
-													},
-													windowBusy ? "Saving..." : "Save window",
-												),
-												h(
-													"button",
-													{
-														key: "cancel",
-														type: "button",
-														className: "q-btn q-btn-ghost",
-														onClick: function () {
-															setWindowEdit(null);
-														},
-													},
-													"Cancel",
-												),
-											]),
-										],
-									)
-								: null,
-							wsList.length
-								? h(
-										"div",
-										{ key: "wtw", className: "q-table-wrap" },
-										h("table", { className: "q-table" }, [
-											h(
-												"thead",
-												{ key: "th" },
-												h("tr", null, [
-													h(
-														"th",
-														{ key: "id", className: "text-text-secondary" },
-														"Workspace",
-													),
-													h(
-														"th",
-														{ key: "sym", className: "text-text-secondary" },
-														"Symbol / TF",
-													),
-													h(
-														"th",
-														{ key: "win", className: "text-text-secondary" },
-														"Window UTC",
-													),
-													h(
-														"th",
-														{ key: "fam", className: "text-text-secondary" },
-														"Strategy family",
-													),
-													h(
-														"th",
-														{
-															key: "dd",
-															className: "q-num text-text-secondary",
-														},
-														"Daily DD",
-													),
-													h(
-														"th",
-														{ key: "by", className: "text-text-secondary" },
-														"Source",
-													),
-													h(
-														"th",
-														{ key: "st", className: "text-text-secondary" },
-														"Status",
-													),
-													h(
-														"th",
-														{
-															key: "ac",
-															className: "q-num text-text-secondary",
-														},
-														"Actions",
-													),
-												]),
-											),
-											h(
-												"tbody",
-												{ key: "tb" },
-												wsList.map(function (w) {
-													var delKey = "del-" + w.id;
-													return h("tr", { key: w.id }, [
-														h("td", { key: "id" }, "#" + w.id + " " + w.name),
-														h(
-															"td",
-															{ key: "sym" },
-															w.symbol + " " + w.timeframe,
-														),
-														h(
-															"td",
-															{ key: "win" },
-															(w.session_start_utc || "-") +
-																"–" +
-																(w.session_end_utc || "-") +
-																" UTC",
-														),
-														h(
-															"td",
-															{ key: "fam", className: "text-text-secondary" },
-															w.strategy_family || "-",
-														),
-														h(
-															"td",
-															{ key: "dd", className: "q-num" },
-															fmtNum(w.daily_dd_pct, 1) + "%",
-														),
-														h(
-															"td",
-															{ key: "by", className: "text-text-secondary" },
-															w.created_by || "-",
-														),
-														h(
-															"td",
-															{ key: "st" },
-															h(
-																"span",
-																{
-																	className:
-																		"q-pill " +
-																		(w.status === "live"
-																			? "q-pill-primary"
-																			: "text-text-secondary"),
-																},
-																w.status +
-																	(w.status === "live" && data.paused
-																		? " (paused)"
-																		: ""),
-															),
-														),
-														h(
-															"td",
-															{ key: "ac", className: "q-num" },
-															w.status === "live"
-																? h(
-																		"span",
-																		{ className: "text-text-secondary" },
-																		"Active",
-																	)
-																: h(
-																		"span",
-																		{
-																			className: "q-actions",
-																			style: { justifyContent: "flex-end" },
-																		},
-																		[
-																			h(
-																				"button",
-																				{
-																					key: "act",
-																					type: "button",
-																					className: "q-btn",
-																					disabled:
-																						w.status !== "draft" &&
-																						w.status !== "paper",
-																					title:
-																						w.status !== "draft" &&
-																						w.status !== "paper"
-																							? "Archived workspaces cannot be re-activated; clone as a new draft"
-																							: "Flatten current live positions (if any) and switch live",
-																					onClick: function () {
-																						activateWorkspace(w.id);
-																					},
-																				},
-																				"Activate",
-																			),
-																			h(
-																				"button",
-																				{
-																					key: "window",
-																					type: "button",
-																					className: "q-btn q-btn-ghost",
-																					disabled: w.status === "archived",
-																					title:
-																						w.status === "archived"
-																							? "Archived workspaces keep their historical trading window"
-																							: "Edit UTC trading session window in place",
-																					onClick: function () {
-																						openTradeWindowEditor(w);
-																					},
-																				},
-																				"Edit window",
-																			),
-																			h(
-																				"button",
-																				{
-																					key: "clone",
-																					type: "button",
-																					className: "q-btn q-btn-ghost",
-																					title:
-																						"Clone this config into a new draft with lineage (gets its own forward test)",
-																					onClick: function () {
-																						cloneWorkspace(w.id);
-																					},
-																				},
-																				"Clone",
-																			),
-																			confirmAction === delKey
-																				? h(
-																						"button",
-																						{
-																							key: "del-yes",
-																							type: "button",
-																							className: "q-btn q-btn-danger",
-																							onClick: function () {
-																								deleteWorkspace(w.id);
-																							},
-																						},
-																						"Confirm delete",
-																					)
-																				: h(
-																						"button",
-																						{
-																							key: "del",
-																							type: "button",
-																							className: "q-btn q-btn-ghost",
-																							onClick: function () {
-																								setConfirmAction(delKey);
-																							},
-																						},
-																						"Delete",
-																					),
-																		],
-																	),
-														),
-													]);
-												}),
-											),
-										]),
-									)
-								: h(
-										"div",
-										{ key: "wse", className: "q-empty text-text-secondary" },
-										"No workspaces yet. Create your first draft above.",
-									),
-						]),
-						h("div", { key: "paper-panel", className: "q-panel" }, [
-							h("div", { key: "pph", className: "q-panel-head" }, [
-								h(
-									"h3",
-									{ key: "ppt", className: "q-panel-title" },
-									"Paper tracks (continuous shadow)",
-								),
-							]),
-							(paperTracks.data && paperTracks.data.paper_tracks
-								? paperTracks.data.paper_tracks
-								: []
-							).length
-								? h(
-										"div",
-										{ key: "ppw", className: "q-table-wrap" },
-										h("table", { className: "q-table" }, [
-											h(
-												"thead",
-												{ key: "ppth" },
-												h("tr", null, [
-													h(
-														"th",
-														{ key: "s", className: "text-text-secondary" },
-														"Symbol",
-													),
-													h(
-														"th",
-														{ key: "st", className: "text-text-secondary" },
-														"Mode",
-													),
-													h(
-														"th",
-														{
-															key: "n",
-															className: "q-num text-text-secondary",
-														},
-														"Closed",
-													),
-													h(
-														"th",
-														{ key: "op", className: "text-text-secondary" },
-														"Open paper position",
-													),
-													h(
-														"th",
-														{
-															key: "eq",
-															className: "q-num text-text-secondary",
-														},
-														"Equity",
-													),
-													h(
-														"th",
-														{ key: "lb", className: "text-text-secondary" },
-														"Last bar UTC",
-													),
-												]),
-											),
-											h(
-												"tbody",
-												{ key: "pptb" },
-												(paperTracks.data.paper_tracks || []).map(
-													function (pt) {
-														var ws = pt.workspace || {};
-														var metrics = pt.metrics || {};
-														var op = pt.open_position || {};
-														var hasOpen = op && op.side;
-														return h("tr", { key: "pt-" + pt.id }, [
-															h(
-																"td",
-																{ key: "s" },
-																(ws.instrument || "-") +
-																	" " +
-																	(ws.timeframe || ""),
-															),
-															h("td", { key: "st" }, ws.status || "-"),
-															h(
-																"td",
-																{ key: "n", className: "q-num" },
-																String(metrics.n || 0),
-															),
-															h(
-																"td",
-																{ key: "op", className: "text-text-secondary" },
-																hasOpen
-																	? op.side +
-																			" @ " +
-																			fmtNum(op.entry, 5) +
-																			" (" +
-																			fmtSigned(op.unrealized_r, 2, "R") +
-																			")"
-																	: "flat",
-															),
-															h(
-																"td",
-																{ key: "eq", className: "q-num" },
-																fmtNum(pt.equity, 2),
-															),
-															h("td", { key: "lb" }, shortUtc(pt.last_bar_ts)),
-														]);
-													},
-												),
-											),
-										]),
-									)
-								: h(
-										"div",
-										{ key: "ppe", className: "q-empty text-text-secondary" },
-										"No running paper tracks.",
-									),
-						]),
-					],
-				);
-			} else if (activeTab === "rsi") {
-				tabContent = h("div", { key: "rsi-view", className: "q-grid-2" }, [
-					renderMacroPanel(),
-					h(
-						"div",
-						{
-							key: "rsi-right",
-							style: { display: "flex", flexDirection: "column", gap: "16px" },
-						},
-						[
-							renderSamplingLadder(),
-							h("div", { key: "cyc-panel", className: "q-panel" }, [
-								h(
-									"h3",
-									{ key: "ct", className: "q-panel-title" },
-									"RSI improvement cycles",
-								),
-								cycleList.length
-									? h(
-											"div",
-											{ key: "ctw", className: "q-table-wrap" },
-											h("table", { className: "q-table" }, [
-												h(
-													"thead",
-													{ key: "th" },
-													h("tr", null, [
-														h(
-															"th",
-															{ key: "id", className: "text-text-secondary" },
-															"Cycle",
-														),
-														h(
-															"th",
-															{
-																key: "n",
-																className: "q-num text-text-secondary",
-															},
-															"Sample",
-														),
-														h(
-															"th",
-															{
-																key: "wr",
-																className: "q-num text-text-secondary",
-															},
-															"WR",
-														),
-														h(
-															"th",
-															{
-																key: "ws",
-																className: "q-num text-text-secondary",
-															},
-															"Draft created",
-														),
-													]),
-												),
-												h(
-													"tbody",
-													{ key: "tb" },
-													cycleList.slice(0, 8).map(function (c) {
-														return h("tr", { key: c.id }, [
-															h("td", { key: "id" }, "#" + c.id),
-															h(
-																"td",
-																{ key: "n", className: "q-num" },
-																c.sample_size,
-															),
-															h(
-																"td",
-																{ key: "wr", className: "q-num" },
-																fmtNum(c.win_rate, 1) + "%",
-															),
-															h(
-																"td",
-																{ key: "ws", className: "q-num" },
-																c.created_workspace_id
-																	? "Draft #" + c.created_workspace_id
-																	: "None (rejected)",
-															),
-														]);
-													}),
-												),
-											]),
-										)
-									: h(
-											"div",
-											{ key: "ce", className: "q-empty text-text-secondary" },
-											"No RSI cycles recorded yet. Hermes checks every 30m once sample size or regime alarms fire.",
-										),
-							]),
-							h("div", { key: "pm-panel", className: "q-panel" }, [
-								h(
-									"h3",
-									{ key: "pt", className: "q-panel-title" },
-									"Recent SIL postmortems",
-								),
-								pmList.length
-									? h(
-											"div",
-											{ key: "pmw", className: "q-table-wrap" },
-											h("table", { className: "q-table" }, [
-												h(
-													"thead",
-													{ key: "th" },
-													h("tr", null, [
-														h(
-															"th",
-															{ key: "tk", className: "text-text-secondary" },
-															"Ticket",
-														),
-														h(
-															"th",
-															{ key: "cat", className: "text-text-secondary" },
-															"Category",
-														),
-														h(
-															"th",
-															{
-																key: "r",
-																className: "q-num text-text-secondary",
-															},
-															"Net R",
-														),
-														h(
-															"th",
-															{ key: "rw", className: "text-text-secondary" },
-															"Rewrite?",
-														),
-													]),
-												),
-												h(
-													"tbody",
-													{ key: "tb" },
-													pmList.slice(0, 10).map(function (p) {
-														return h("tr", { key: p.ticket }, [
-															h("td", { key: "tk" }, "#" + p.ticket),
-															h("td", { key: "cat" }, p.category),
-															h(
-																"td",
-																{ key: "r", className: "q-num" },
-																fmtSigned(p.pnl_r, 2, "R"),
-															),
-															h(
-																"td",
-																{ key: "rw", className: "text-text-secondary" },
-																p.rewrite_allowed ? "Yes" : "No",
-															),
-														]);
-													}),
-												),
-											]),
-										)
-									: h(
-											"div",
-											{ key: "pme", className: "q-empty text-text-secondary" },
-											"No classified postmortems yet.",
-										),
-							]),
-						],
-					),
-				]);
-			} else {
-				tabContent = h("div", { key: "tr-panel", className: "q-panel" }, [
-					h("div", { key: "trh", className: "q-panel-head" }, [
-						h(
-							"h3",
-							{ key: "trt", className: "q-panel-title" },
-							"Live workspace trade ledger",
-						),
-						h(
-							"span",
-							{
-								key: "trc",
-								className: "text-text-secondary",
-								style: { fontSize: "12px" },
-							},
-							"Scoped to live workspace only",
-						),
-					]),
-					tradeList.length
+							),
+						)
+					: null,
+				h(
+					Card,
+					{
+						title: "Workspace ledger",
+						sub: "Click a workspace to inspect its unified R-gate.",
+					},
+					list.length
 						? h(
 								"div",
-								{ key: "ttw", className: "q-table-wrap" },
-								h("table", { className: "q-table" }, [
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
 									h(
 										"thead",
-										{ key: "th" },
-										h("tr", null, [
-											h(
-												"th",
-												{ key: "tm", className: "text-text-secondary" },
-												"Closed (UTC)",
-											),
-											h(
-												"th",
-												{ key: "sd", className: "text-text-secondary" },
-												"Side",
-											),
-											h(
-												"th",
-												{ key: "sy", className: "text-text-secondary" },
-												"Symbol",
-											),
-											h(
-												"th",
-												{ key: "pr", className: "q-num text-text-secondary" },
-												"Open -> Close",
-											),
-											h(
-												"th",
-												{ key: "r", className: "q-num text-text-secondary" },
-												"Net R",
-											),
-											h(
-												"th",
-												{ key: "p", className: "q-num text-text-secondary" },
-												"Net PnL",
-											),
-											h(
-												"th",
-												{ key: "rs", className: "text-text-secondary" },
-												"Exit",
-											),
-										]),
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Workspace"),
+											h("th", null, "Canonical / broker"),
+											h("th", null, "TF"),
+											h("th", null, "Family"),
+											h("th", null, "Status"),
+											h("th", null, "Replay"),
+											h("th", null, "Params"),
+											h("th", null, "Actions"),
+										),
 									),
 									h(
 										"tbody",
-										{ key: "tb" },
-										tradeList.map(function (t) {
-											return h("tr", { key: t.ticket }, [
+										null,
+										list.map(function (ws) {
+											var test = byWorkspace[ws.id];
+											var params = ws.params || {};
+											return h(
+												"tr",
+												{ key: ws.id },
 												h(
 													"td",
-													{ key: "tm", className: "text-text-secondary" },
-													shortUtc(t.closed_at),
-												),
-												h("td", { key: "sd" }, t.side),
-												h("td", { key: "sy" }, t.symbol),
-												h(
-													"td",
-													{ key: "pr", className: "q-num text-text-secondary" },
-													fmtNum(t.open_price, 2) +
-														" -> " +
-														fmtNum(t.close_price, 2),
-												),
-												h(
-													"td",
-													{ key: "r", className: "q-num" },
-													fmtSigned(t.r_multiple, 2, "R"),
-												),
-												h(
-													"td",
-													{ key: "p", className: "q-num" },
-													fmtSigned(t.pnl, 2),
+													null,
+													h(
+														"div",
+														{ className: "q-strong" },
+														"#" + ws.id + " " + (ws.name || ""),
+													),
+													h(
+														"div",
+														{ className: "q-small q-muted" },
+														String(ws.created_by || "") +
+															(ws.auto_generated ? " / auto" : ""),
+													),
 												),
 												h(
 													"td",
-													{ key: "rs", className: "text-text-secondary" },
-													t.exit_reason || "-",
+													null,
+													h(
+														"div",
+														{ className: "q-strong" },
+														String(ws.instrument || "-"),
+													),
+													h(
+														"div",
+														{ className: "q-mono q-muted" },
+														String(ws.symbol || "-"),
+													),
 												),
-											]);
+												h("td", null, String(ws.timeframe || "-")),
+												h(
+													"td",
+													{ className: "q-wrap" },
+													String(ws.strategy_family || "-"),
+												),
+												h("td", null, statusBadge(ws.status)),
+												h(
+													"td",
+													null,
+													test
+														? h(
+																"div",
+																{ className: "q-stack", style: { gap: "3px" } },
+																statusBadge(test.status),
+																h(
+																	"span",
+																	{ className: "q-small q-muted" },
+																	"n=" +
+																		num(test.metrics && test.metrics.n, 0) +
+																		" E=" +
+																		signed(
+																			test.metrics && test.metrics.expectancy_r,
+																			3,
+																		) +
+																		"R",
+																),
+															)
+														: h("span", { className: "q-muted q-small" }, "-"),
+												),
+												h(
+													"td",
+													null,
+													h(
+														"pre",
+														{
+															className: "q-pre",
+															style: { maxHeight: "86px", margin: 0 },
+														},
+														textOf(params),
+													),
+												),
+												h(
+													"td",
+													null,
+													h(
+														"div",
+														{ className: "q-row-tight" },
+														h(
+															"button",
+															{
+																className: "q-button q-button-sm",
+																onClick: function () {
+																	setSelectedId(ws.id);
+																},
+															},
+															"Gate",
+														),
+														ws.status !== "live"
+															? h(
+																	"button",
+																	{
+																		className:
+																			"q-button q-button-sm q-button-primary",
+																		onClick: function () {
+																			act("Activate", function () {
+																				return post(
+																					"/workspaces/" + ws.id + "/activate",
+																					{},
+																				);
+																			});
+																		},
+																	},
+																	"Activate",
+																)
+															: null,
+														h(
+															"button",
+															{
+																className: "q-button q-button-sm",
+																onClick: function () {
+																	setWindowEdit({
+																		id: ws.id,
+																		start: ws.session_start_utc || "00:00",
+																		end: ws.session_end_utc || "23:59",
+																	});
+																},
+															},
+															"Window",
+														),
+														h(
+															"button",
+															{
+																className: "q-button q-button-sm",
+																onClick: function () {
+																	act("Clone", function () {
+																		return post(
+																			"/workspaces/" + ws.id + "/clone",
+																			{},
+																		);
+																	});
+																},
+															},
+															"Clone",
+														),
+														ws.status !== "live"
+															? h(
+																	"button",
+																	{
+																		className:
+																			"q-button q-button-sm q-button-danger",
+																		onClick: function () {
+																			act("Delete", function () {
+																				return del("/workspaces/" + ws.id);
+																			});
+																		},
+																	},
+																	"Delete",
+																)
+															: null,
+													),
+												),
+											);
 										}),
 									),
-								]),
+								),
 							)
 						: h(
-								"div",
-								{ key: "te", className: "q-empty text-text-secondary" },
-								"No closed trades recorded for the live workspace yet.",
+								Empty,
+								null,
+								"No workspaces yet. The optimizer creates canonical drafts after bars finish backfilling.",
 							),
-				]);
-			}
-
-			return h("div", { className: "q-root text-text-primary" }, [
-				commandBar,
-				notice.text
+				),
+				selectedId
+					? h(
+							Card,
+							{
+								title: "Gate detail: workspace #" + selectedId,
+								actions: h(
+									"button",
+									{
+										className: "q-button q-button-sm",
+										onClick: function () {
+											setSelectedId(0);
+										},
+									},
+									"Clear selection",
+								),
+							},
+							h(GateSummary, { gate: gate.data || {} }),
+						)
+					: h(
+							Card,
+							{
+								title: "Live gate",
+								sub: "Select a workspace above to inspect another slot.",
+							},
+							h(GateSummary, { gate: gate.data || {} }),
+						),
+				windowEdit
 					? h(
 							"div",
 							{
-								key: "notice",
-								className:
-									"q-banner" + (notice.danger ? " q-banner-danger" : ""),
+								className: "q-modal-backdrop",
+								role: "dialog",
+								"aria-modal": "true",
 							},
-							[
-								h("span", { key: "nt" }, notice.text),
+							h(
+								"div",
+								{ className: "q-modal q-stack" },
 								h(
-									"button",
-									{
-										key: "nd",
-										type: "button",
-										className: "q-btn q-btn-ghost",
-										onClick: function () {
-											setNotice({ text: "", danger: false });
-										},
-									},
-									"Dismiss",
+									"h3",
+									{ className: "q-card-title" },
+									"Edit UTC session window",
 								),
-							],
+								h(
+									"p",
+									{ className: "q-card-sub" },
+									"Only the UTC trading session window is mutable; every other config change requires a clone.",
+								),
+								h(
+									"div",
+									{ className: "q-form-grid" },
+									h(
+										"label",
+										{ className: "q-field" },
+										h("span", null, "Start UTC"),
+										h("input", {
+											className: "q-input",
+											value: windowEdit.start,
+											onChange: function (e) {
+												setWindowEdit(
+													Object.assign({}, windowEdit, {
+														start: e.target.value,
+													}),
+												);
+											},
+										}),
+									),
+									h(
+										"label",
+										{ className: "q-field" },
+										h("span", null, "End UTC"),
+										h("input", {
+											className: "q-input",
+											value: windowEdit.end,
+											onChange: function (e) {
+												setWindowEdit(
+													Object.assign({}, windowEdit, {
+														end: e.target.value,
+													}),
+												);
+											},
+										}),
+									),
+								),
+								h(
+									"div",
+									{ className: "q-row" },
+									h(
+										"button",
+										{
+											className: "q-button",
+											onClick: function () {
+												setWindowEdit(null);
+											},
+										},
+										"Cancel",
+									),
+									h(
+										"button",
+										{
+											className: "q-button q-button-primary",
+											onClick: function () {
+												act("Trade window update", function () {
+													return post(
+														"/workspaces/" + windowEdit.id + "/trade-window",
+														{
+															session_start_utc: windowEdit.start,
+															session_end_utc: windowEdit.end,
+														},
+													);
+												});
+												setWindowEdit(null);
+											},
+										},
+										"Save window",
+									),
+								),
+							),
 						)
 					: null,
-				kpiStrip,
-				tabBar,
-				tabContent,
-			]);
-		}
-
-		function HeaderPeek() {
-			var state = useJson(API + "/state", 0);
-			if (!state.data) return null;
-			var d = state.data;
-			return h(
-				"span",
-				{
-					className: "text-text-secondary",
-					style: { fontSize: "12px", fontVariantNumeric: "tabular-nums" },
-					title: "Quant account equity and today's PnL",
-				},
-				"Quant " + fmtNum(d.equity, 2) + " (" + fmtSigned(d.day_pnl, 2) + ")",
 			);
 		}
 
-		return {
-			QuantPage: QuantPage,
-			HeaderPeek: HeaderPeek,
-		};
+		function SymbolsView(props) {
+			var symbols = useJson("/canonical-symbols", props.rev);
+			var cursors = useJson("/cursors", props.rev);
+			var list = (symbols.data && symbols.data.symbols) || [];
+			var cursorList = (cursors.data && cursors.data.cursors) || [];
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: symbols.error || cursors.error }),
+				h(
+					"div",
+					{ className: "q-row" },
+					h(
+						"div",
+						{ className: "q-stack", style: { gap: "2px" } },
+						h("h3", { className: "q-card-title" }, "Canonical symbol registry"),
+						h(
+							"div",
+							{ className: "q-card-sub" },
+							"Canonical XAUUSD, USTEC and BTCUSD map to broker-native symbols using live symbol_info facts. Never hardcoded contract specs.",
+						),
+					),
+					h(
+						"button",
+						{
+							className: "q-button q-button-primary",
+							onClick: function () {
+								props.notify("Refreshing canonical symbol map...", "");
+								post("/canonical-symbols/refresh", {})
+									.then(function () {
+										props.notify("Canonical map refreshed.", "ok");
+										props.reload();
+									})
+									.catch(function (err) {
+										props.notify("Refresh failed: " + String(err), "error");
+									});
+							},
+						},
+						"Refresh from MT5",
+					),
+				),
+				h(
+					"div",
+					{ className: "q-grid-3" },
+					CANONICAL.map(function (canonicalName) {
+						var info = list.find(function (item) {
+							return item.canonical === canonicalName;
+						}) || { canonical: canonicalName };
+						return h(
+							"div",
+							{ key: canonicalName, className: "q-symbol-card" },
+							h(
+								"div",
+								{ className: "q-row" },
+								h("div", { className: "q-symbol-name" }, info.canonical),
+								h(
+									"span",
+									{
+										className: cls(
+											"q-badge",
+											info.resolved ? "q-badge-pos" : "q-badge-neg",
+										),
+									},
+									info.resolved ? "resolved" : "unresolved",
+								),
+							),
+							h(
+								"div",
+								{ className: "q-mono q-wrap" },
+								info.broker_symbol || "no broker mapping",
+							),
+							h(
+								"div",
+								{ className: "q-small q-muted q-wrap" },
+								info.description || "Awaiting broker symbol refresh.",
+							),
+							h(Kv, {
+								items: [
+									["Tick size", num(info.tick_size, 5)],
+									["Tick value", num(info.tick_value, 5)],
+									["Contract size", num(info.contract_size, 2)],
+									["Digits", String(info.digits || 0)],
+									["Volume min", num(info.volume_min, 3)],
+									["Volume step", num(info.volume_step, 3)],
+									["Updated", shortTime(info.updated_at)],
+								],
+							}),
+						);
+					}),
+				),
+				h(
+					Card,
+					{
+						title: "Replay cursors",
+						sub: "Per broker-symbol/timeframe monotonic cursor; consumed bars are never replayed.",
+					},
+					cursorList.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Symbol"),
+											h("th", null, "TF"),
+											h("th", null, "Replay cursor UTC"),
+											h("th", null, "Realtime cursor UTC"),
+											h("th", null, "Active test"),
+											h("th", null, "Updated"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										cursorList.map(function (c, idx) {
+											return h(
+												"tr",
+												{ key: idx },
+												h("td", null, c.symbol),
+												h("td", null, c.timeframe),
+												h("td", null, shortTime(c.replay_cursor_ts)),
+												h("td", null, shortTime(c.realtime_cursor_ts)),
+												h(
+													"td",
+													null,
+													c.active_replay_test_id
+														? "#" + c.active_replay_test_id
+														: "-",
+												),
+												h("td", null, shortTime(c.updated_at)),
+											);
+										}),
+									),
+								),
+							)
+						: h(
+								Empty,
+								null,
+								"Cursors appear after the core backfills history.",
+							),
+				),
+			);
+		}
+
+		function ExecutionView(props) {
+			var positions = useJson("/positions", props.rev);
+			var trades = useJson("/trades", props.rev);
+			var summary = useJson("/summary", props.rev);
+			var equity = useJson("/equity-curve", props.rev);
+			var pos = (positions.data && positions.data.positions) || [];
+			var tradeList = (trades.data && trades.data.trades) || [];
+			var sm = summary.data || {};
+			var eqPoints = (equity.data && equity.data.points) || [];
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: positions.error || trades.error }),
+				h(
+					"div",
+					{ className: "q-kpi-grid" },
+					h(Kpi, { label: "Open positions", value: num(pos.length, 0) }),
+					h(Kpi, {
+						label: "Closed live trades",
+						value: num(sm.trades || 0, 0),
+					}),
+					h(Kpi, {
+						label: "Net PnL",
+						value: signed(sm.net_pnl, 2),
+						tone: Number(sm.net_pnl) >= 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, {
+						label: "Expectancy",
+						value: signed(sm.expectancy_r, 4) + "R",
+						tone: Number(sm.expectancy_r) >= 0 ? "q-pos" : "q-neg",
+					}),
+					h(Kpi, { label: "Win rate", value: pct(sm.win_rate, 1) }),
+				),
+				h(
+					Card,
+					{
+						title: "Equity curve",
+						sub: "Live workspace closed-trade cumulative equity.",
+					},
+					h(LineChart, {
+						values: eqPoints.map(function (p) {
+							return p.equity;
+						}),
+						label: "equity curve",
+					}),
+				),
+				h(
+					Card,
+					{
+						title: "Broker positions",
+						sub: "Synchronized from MT5; manual close uses the control plane only.",
+					},
+					pos.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Ticket"),
+											h("th", null, "Symbol"),
+											h("th", null, "Side"),
+											h("th", { className: "q-num" }, "Volume"),
+											h("th", { className: "q-num" }, "Open"),
+											h("th", { className: "q-num" }, "SL"),
+											h("th", { className: "q-num" }, "TP"),
+											h("th", { className: "q-num" }, "PnL"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										pos.map(function (p) {
+											return h(
+												"tr",
+												{ key: p.ticket },
+												h("td", null, String(p.ticket)),
+												h("td", null, String(p.symbol || "-")),
+												h("td", null, String(p.side || p.type || "-")),
+												h("td", { className: "q-num" }, num(p.volume, 3)),
+												h("td", { className: "q-num" }, num(p.price_open, 5)),
+												h("td", { className: "q-num" }, num(p.sl, 5)),
+												h("td", { className: "q-num" }, num(p.tp, 5)),
+												h("td", { className: "q-num" }, signed(p.pnl, 2)),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty, null, "No open positions."),
+				),
+				h(
+					Card,
+					{
+						title: "Closed trades",
+						sub: "Most recent 200 executions with R multiple attribution.",
+					},
+					tradeList.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Closed UTC"),
+											h("th", null, "Symbol"),
+											h("th", null, "Side"),
+											h("th", { className: "q-num" }, "Open -> close"),
+											h("th", { className: "q-num" }, "R"),
+											h("th", { className: "q-num" }, "PnL"),
+											h("th", null, "Reason"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										tradeList.map(function (t) {
+											return h(
+												"tr",
+												{ key: String(t.ticket) + "-" + String(t.closed_at) },
+												h("td", null, shortTime(t.closed_at)),
+												h("td", null, String(t.symbol || "-")),
+												h("td", null, String(t.side || "-")),
+												h(
+													"td",
+													{ className: "q-num" },
+													num(t.open_price, 5) + " -> " + num(t.close_price, 5),
+												),
+												h(
+													"td",
+													{
+														className: cls(
+															"q-num",
+															Number(t.r_multiple) >= 0 ? "q-pos" : "q-neg",
+														),
+													},
+													signed(t.r_multiple, 3),
+												),
+												h("td", { className: "q-num" }, signed(t.pnl, 2)),
+												h(
+													"td",
+													{ className: "q-wrap" },
+													String(t.exit_reason || "-"),
+												),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty, null, "No closed live trades yet."),
+				),
+			);
+		}
+
+		function ReplayView(props) {
+			var replay = useJson("/replay-tests", props.rev);
+			var paper = useJson("/paper-tracks", props.rev);
+			var cursors = useJson("/cursors", props.rev);
+			var tests = (replay.data && replay.data.replay_tests) || [];
+			var tracks = (paper.data && paper.data.paper_tracks) || [];
+			var cursorList = (cursors.data && cursors.data.cursors) || [];
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: replay.error || paper.error }),
+				h(
+					Card,
+					{
+						title: "Historical replay tests",
+						sub: "Each draft consumes the next 180-day window; 200 samples or timeout decides the gate.",
+					},
+					tests.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Test"),
+											h("th", null, "Workspace"),
+											h("th", null, "Instrument"),
+											h("th", null, "Status"),
+											h("th", null, "Window start"),
+											h("th", null, "Last bar"),
+											h("th", null, "Metrics"),
+											h("th", null, "Reasons"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										tests.map(function (t) {
+											var ws = t.workspace || {};
+											var m = t.metrics || {};
+											var reasons = Array.isArray(t.reasons)
+												? t.reasons.join("; ")
+												: textOf(t.reasons);
+											return h(
+												"tr",
+												{ key: t.id },
+												h("td", null, "#" + t.id),
+												h(
+													"td",
+													null,
+													"#" + t.workspace_id + " " + (ws.name || ""),
+												),
+												h(
+													"td",
+													null,
+													String(ws.instrument || ws.symbol || "-"),
+												),
+												h("td", null, statusBadge(t.status)),
+												h("td", null, shortTime(t.start_bar_ts)),
+												h("td", null, shortTime(t.last_bar_ts)),
+												h(
+													"td",
+													null,
+													h(
+														"div",
+														{ className: "q-small q-mono" },
+														"n=" +
+															num(m.n, 0) +
+															" E=" +
+															signed(m.expectancy_r, 3) +
+															" PF=" +
+															num(m.profit_factor, 2) +
+															" DD=" +
+															num(m.max_drawdown_r, 1),
+													),
+												),
+												h(
+													"td",
+													{ className: "q-wrap q-small" },
+													reasons || t.error || "-",
+												),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty, null, "No replay tests yet."),
+				),
+				h(
+					Card,
+					{
+						title: "Paper shadow tracks",
+						sub: "Forward-only shadow audit; historical paper is the primary gate.",
+					},
+					tracks.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Track"),
+											h("th", null, "Workspace"),
+											h("th", null, "Instrument"),
+											h("th", null, "Status"),
+											h("th", null, "Last bar"),
+											h("th", { className: "q-num" }, "Equity"),
+											h("th", null, "Metrics"),
+											h("th", null, "Open position"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										tracks.map(function (t) {
+											var ws = t.workspace || {};
+											var m = t.metrics || {};
+											return h(
+												"tr",
+												{ key: t.id },
+												h("td", null, "#" + t.id),
+												h(
+													"td",
+													null,
+													"#" + t.workspace_id + " " + (ws.name || ""),
+												),
+												h(
+													"td",
+													null,
+													String(ws.instrument || ws.symbol || "-"),
+												),
+												h("td", null, statusBadge(t.status)),
+												h("td", null, shortTime(t.last_bar_ts)),
+												h("td", { className: "q-num" }, num(t.equity, 2)),
+												h(
+													"td",
+													{ className: "q-small q-mono" },
+													"n=" +
+														num(m.n, 0) +
+														" E=" +
+														signed(m.expectancy_r, 3) +
+														" PF=" +
+														num(m.profit_factor, 2),
+												),
+												h(
+													"td",
+													null,
+													t.open_position && Object.keys(t.open_position).length
+														? h(
+																"pre",
+																{
+																	className: "q-pre",
+																	style: { maxHeight: "70px", margin: 0 },
+																},
+																textOf(t.open_position),
+															)
+														: "-",
+												),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty, null, "No value-adding paper tracks yet."),
+				),
+				h(
+					Card,
+					{ title: "Cursor runway" },
+					cursorList.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Symbol"),
+											h("th", null, "TF"),
+											h("th", null, "Replay cursor"),
+											h("th", null, "Realtime cursor"),
+											h("th", null, "Active test"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										cursorList.map(function (c, idx) {
+											return h(
+												"tr",
+												{ key: idx },
+												h("td", null, c.symbol),
+												h("td", null, c.timeframe),
+												h("td", null, shortTime(c.replay_cursor_ts)),
+												h("td", null, shortTime(c.realtime_cursor_ts)),
+												h(
+													"td",
+													null,
+													c.active_replay_test_id
+														? "#" + c.active_replay_test_id
+														: "-",
+												),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty),
+				),
+			);
+		}
+
+		function AILabView(props) {
+			var pending = useJson("/rsi-pending?min_sample=15", props.rev);
+			var cycles = useJson("/cycles", props.rev);
+			var knowledge = useJson("/knowledge", props.rev);
+			var p = pending.data || {};
+			var cyc = (cycles.data && cycles.data.cycles) || [];
+			var cards = (knowledge.data && knowledge.data.cards) || [];
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: pending.error || cycles.error }),
+				h(
+					"div",
+					{ className: "q-grid-sidebar" },
+					h(
+						Card,
+						{
+							title: "Recursive Self Improvement status",
+							sub: "Pull-based RSI orchestrator. Dedicated job model deepseek-v4.1-flash / reasoning effort max; global chat model untouched.",
+						},
+						h(Kv, {
+							items: [
+								["Pending", p.pending ? "YES" : "NO"],
+								[
+									"Reason",
+									p.reason ||
+										(p.trigger_reasons && p.trigger_reasons.join("; ")) ||
+										"-",
+								],
+								["Workspace", p.workspace_id || p.live_workspace_id || "-"],
+								["Slot status", p.slot_status || "-"],
+								[
+									"Instrument",
+									p.instrument ||
+										(p.workspace && p.workspace.instrument) ||
+										"-",
+								],
+								[
+									"Timeframe",
+									p.timeframe || (p.workspace && p.workspace.timeframe) || "-",
+								],
+								["Trials so far", String(p.trials_so_far || 0)],
+								[
+									"Last failed replay",
+									p.failed_replay_test_id ? "#" + p.failed_replay_test_id : "-",
+								],
+							],
+						}),
+						p.metrics
+							? h("pre", { className: "q-pre" }, textOf(p.metrics))
+							: null,
+					),
+					h(
+						Card,
+						{
+							title: "Lessons & falsification cards",
+							sub: "Execution-focused diagnostics survive workspace pruning.",
+						},
+						cards.length
+							? h(
+									"div",
+									{ className: "q-list" },
+									cards.slice(0, 8).map(function (card) {
+										return h(
+											"div",
+											{ key: card.card_id, className: "q-lesson" },
+											h(
+												"div",
+												{ className: "q-row" },
+												h(
+													"div",
+													{ className: "q-lesson-title" },
+													card.title || card.card_id,
+												),
+												h(
+													"span",
+													{ className: "q-badge" },
+													card.card_type || "card",
+												),
+											),
+											h(
+												"div",
+												{ className: "q-lesson-body" },
+												card.summary || "",
+											),
+											card.verdict
+												? h(
+														"div",
+														{ className: "q-small q-muted" },
+														"verdict: " + card.verdict,
+													)
+												: null,
+										);
+									}),
+								)
+							: h(Empty, null, "No knowledge cards yet."),
+					),
+				),
+				h(
+					Card,
+					{
+						title: "RSI cycles",
+						sub: "Every proposal and rejection is kept as a permanent trial record.",
+					},
+					cyc.length
+						? h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "#"),
+											h("th", null, "Created"),
+											h("th", null, "Instrument"),
+											h("th", null, "Outcome"),
+											h("th", null, "Workspace"),
+											h("th", { className: "q-num" }, "N"),
+											h("th", null, "Config hash"),
+											h("th", null, "Evidence"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										cyc.slice(0, 30).map(function (c) {
+											return h(
+												"tr",
+												{ key: c.id },
+												h("td", null, "#" + c.id),
+												h("td", null, shortTime(c.created_at)),
+												h(
+													"td",
+													null,
+													String(c.instrument || "-") +
+														" " +
+														String(c.timeframe || ""),
+												),
+												h(
+													"td",
+													null,
+													h(
+														"span",
+														{
+															className: cls(
+																"q-badge",
+																c.outcome === "promoted"
+																	? "q-badge-pos"
+																	: c.outcome === "rejected"
+																		? "q-badge-neg"
+																		: "q-badge-warn",
+															),
+														},
+														String(c.outcome || "recorded"),
+													),
+												),
+												h(
+													"td",
+													null,
+													c.created_workspace_id
+														? "#" + c.created_workspace_id
+														: "-",
+												),
+												h(
+													"td",
+													{ className: "q-num" },
+													String(c.sample_size || 0),
+												),
+												h(
+													"td",
+													{ className: "q-mono" },
+													String(c.config_hash || "-"),
+												),
+												h(
+													"td",
+													null,
+													h(
+														"pre",
+														{
+															className: "q-pre",
+															style: { maxHeight: "100px", margin: 0 },
+														},
+														textOf(c.evidence),
+													),
+												),
+											);
+										}),
+									),
+								),
+							)
+						: h(Empty, null, "No RSI cycles recorded yet."),
+				),
+			);
+		}
+
+		function ControlsView(props) {
+			var settings = useJson("/settings", props.rev);
+			var state = useJson("/state", props.rev);
+			var s = settings.data || {};
+			var presets = s.presets || [];
+			var [form, setForm] = React.useState(null);
+			React.useEffect(
+				function () {
+					if (s && s.profile && !form) {
+						setForm({
+							profile: s.profile || "custom",
+							max_risk_pct: s.max_risk_pct,
+							daily_dd_pct: s.daily_dd_pct,
+							weekly_dd_pct: s.weekly_dd_pct,
+							kill_dd_pct: s.kill_dd_pct,
+							max_positions: s.max_positions,
+							max_consec_losses: s.max_consec_losses,
+							dd_mode: s.dd_mode || "trailing",
+							profit_target_pct: s.profit_target_pct,
+							execution_mode: s.execution_mode || "auto",
+							no_weekend_holding: !!s.no_weekend_holding,
+							no_overnight_holding: !!s.no_overnight_holding,
+							gate_target_trades: s.gate_target_trades,
+							gate_min_expectancy_r: s.gate_min_expectancy_r,
+							gate_min_profit_factor: s.gate_min_profit_factor,
+							gate_max_drawdown_r: s.gate_max_drawdown_r,
+							gate_min_last50_r: s.gate_min_last50_r,
+						});
+					}
+				},
+				[s, form],
+			);
+			if (settings.error) return h(ErrorLine, { error: settings.error });
+			if (!form) return h(Empty, null, "Loading guardrails...");
+
+			function setField(key, value) {
+				setForm(function (prev) {
+					return Object.assign({}, prev, { [key]: value });
+				});
+			}
+
+			function choosePreset(name) {
+				var preset = presets.find(function (p) {
+					return p.profile === name;
+				});
+				if (!preset) {
+					setForm(function (prev) {
+						return Object.assign({}, prev, { profile: name });
+					});
+					return;
+				}
+				setForm(function (prev) {
+					return Object.assign({}, prev, {
+						profile: preset.profile,
+						max_risk_pct: preset.max_risk_pct,
+						daily_dd_pct: preset.daily_dd_pct,
+						weekly_dd_pct: preset.weekly_dd_pct,
+						kill_dd_pct: preset.kill_dd_pct,
+						max_positions: preset.max_positions,
+						max_consec_losses: preset.max_consec_losses,
+						dd_mode: preset.dd_mode,
+						profit_target_pct: preset.profit_target_pct,
+						no_weekend_holding: !!preset.no_weekend_holding,
+						no_overnight_holding: !!preset.no_overnight_holding,
+					});
+				});
+			}
+
+			function saveGuardrails() {
+				var payload = {
+					profile: form.profile,
+					max_risk_pct: Number(form.max_risk_pct),
+					daily_dd_pct: Number(form.daily_dd_pct),
+					weekly_dd_pct: Number(form.weekly_dd_pct),
+					kill_dd_pct: Number(form.kill_dd_pct),
+					max_positions: Number(form.max_positions),
+					max_consec_losses: Number(form.max_consec_losses),
+					dd_mode: form.dd_mode,
+					profit_target_pct: Number(form.profit_target_pct),
+					no_weekend_holding: !!form.no_weekend_holding,
+					no_overnight_holding: !!form.no_overnight_holding,
+					gate_target_trades: Number(form.gate_target_trades),
+					gate_min_expectancy_r: Number(form.gate_min_expectancy_r),
+					gate_min_profit_factor: Number(form.gate_min_profit_factor),
+					gate_max_drawdown_r: Number(form.gate_max_drawdown_r),
+					gate_min_last50_r: Number(form.gate_min_last50_r),
+				};
+				if (form.execution_mode) payload.execution_mode = form.execution_mode;
+				post("/settings/guardrails", payload)
+					.then(function () {
+						props.notify("Guardrails saved.", "ok");
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Guardrail save failed: " + String(err), "error");
+					});
+			}
+
+			function toggleLive() {
+				var allow = !s.allow_live;
+				post("/settings/live", { allow: allow })
+					.then(function () {
+						props.notify(
+							allow ? "Live execution enabled." : "Live execution paused.",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Live switch failed: " + String(err), "error");
+					});
+			}
+
+			function haltOrResume() {
+				var halted = state.data && state.data.halted;
+				var req = halted
+					? post("/resume", {})
+					: post("/halt", { reason: "manual dashboard halt" });
+				req
+					.then(function () {
+						props.notify(
+							halted ? "System resumed." : "Emergency halt triggered.",
+							halted ? "ok" : "error",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Halt/resume failed: " + String(err), "error");
+					});
+			}
+
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(
+					"div",
+					{ className: "q-grid-2" },
+					h(
+						Card,
+						{
+							title: "Execution authority",
+							sub: "Human-owned controls. The agent can never enable live trading or alter guardrails.",
+						},
+						h(Kv, {
+							items: [
+								["Live execution", s.allow_live ? "ENABLED" : "LOCKED"],
+								["Execution mode", s.execution_mode || "auto"],
+								[
+									"Account halted",
+									state.data && state.data.halted ? "YES" : "NO",
+								],
+								["WhatsApp verified", s.whatsapp_verified ? "YES" : "NO"],
+								[
+									"Open positions",
+									String((state.data && state.data.open_positions) || 0),
+								],
+							],
+						}),
+						h(
+							"div",
+							{ className: "q-row-tight" },
+							h(
+								"button",
+								{
+									className: cls(
+										"q-button",
+										s.allow_live ? "q-button-danger" : "q-button-primary",
+									),
+									onClick: toggleLive,
+								},
+								s.allow_live ? "Disable live orders" : "Enable live orders",
+							),
+							h(
+								"button",
+								{ className: "q-button", onClick: haltOrResume },
+								state.data && state.data.halted
+									? "Resume system"
+									: "Emergency halt",
+							),
+							h(
+								"button",
+								{
+									className: "q-button q-button-danger",
+									onClick: function () {
+										post("/positions/close-all", {})
+											.then(function (res) {
+												props.notify(
+													"Closed " + (res.closed || 0) + " position(s).",
+													"ok",
+												);
+												props.reload();
+											})
+											.catch(function (err) {
+												props.notify(
+													"Close all failed: " + String(err),
+													"error",
+												);
+											});
+									},
+								},
+								"Close all positions",
+							),
+						),
+					),
+					h(
+						Card,
+						{
+							title: "Account profile presets",
+							sub: "Prop-firm or personal guardrail templates.",
+						},
+						h(
+							"div",
+							{ className: "q-list" },
+							presets.map(function (preset) {
+								return h(
+									"button",
+									{
+										key: preset.profile,
+										className: cls(
+											"q-button",
+											form.profile === preset.profile ? "q-button-primary" : "",
+										),
+										style: {
+											justifyContent: "space-between",
+											textAlign: "left",
+										},
+										onClick: function () {
+											choosePreset(preset.profile);
+										},
+									},
+									h("span", null, preset.label || preset.profile),
+									h(
+										"span",
+										{ className: "q-small q-muted" },
+										preset.profile === form.profile ? "selected" : "apply",
+									),
+								);
+							}),
+						),
+					),
+				),
+				h(
+					Card,
+					{
+						title: "Guardrails & gate thresholds",
+						sub: "Changes are persisted in the account plane. Replay drafts are requeued when the profile hash changes.",
+					},
+					h(
+						"div",
+						{ className: "q-form-grid" },
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Profile"),
+							h(
+								"select",
+								{
+									className: "q-select",
+									value: form.profile,
+									onChange: function (e) {
+										choosePreset(e.target.value);
+									},
+								},
+								h("option", { value: "custom" }, "custom"),
+								presets.map(function (p) {
+									return h(
+										"option",
+										{ key: p.profile, value: p.profile },
+										p.profile,
+									);
+								}),
+							),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Max risk / trade %"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.05",
+								value: form.max_risk_pct,
+								onChange: function (e) {
+									setField("max_risk_pct", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Daily DD %"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.1",
+								value: form.daily_dd_pct,
+								onChange: function (e) {
+									setField("daily_dd_pct", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Weekly DD %"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.1",
+								value: form.weekly_dd_pct,
+								onChange: function (e) {
+									setField("weekly_dd_pct", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Kill DD %"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.1",
+								value: form.kill_dd_pct,
+								onChange: function (e) {
+									setField("kill_dd_pct", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Max positions"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								value: form.max_positions,
+								onChange: function (e) {
+									setField("max_positions", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Max consecutive losses"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								value: form.max_consec_losses,
+								onChange: function (e) {
+									setField("max_consec_losses", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "DD mode"),
+							h(
+								"select",
+								{
+									className: "q-select",
+									value: form.dd_mode,
+									onChange: function (e) {
+										setField("dd_mode", e.target.value);
+									},
+								},
+								h("option", { value: "trailing" }, "trailing"),
+								h("option", { value: "static" }, "static"),
+							),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Profit target %"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.1",
+								value: form.profit_target_pct,
+								onChange: function (e) {
+									setField("profit_target_pct", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Gate target trades"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								value: form.gate_target_trades,
+								onChange: function (e) {
+									setField("gate_target_trades", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Gate min expectancy R"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.01",
+								value: form.gate_min_expectancy_r,
+								onChange: function (e) {
+									setField("gate_min_expectancy_r", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Gate min profit factor"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.01",
+								value: form.gate_min_profit_factor,
+								onChange: function (e) {
+									setField("gate_min_profit_factor", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Gate max drawdown R"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.5",
+								value: form.gate_max_drawdown_r,
+								onChange: function (e) {
+									setField("gate_max_drawdown_r", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Gate min last-50 R"),
+							h("input", {
+								className: "q-input",
+								type: "number",
+								step: "0.01",
+								value: form.gate_min_last50_r,
+								onChange: function (e) {
+									setField("gate_min_last50_r", e.target.value);
+								},
+							}),
+						),
+						h(
+							"label",
+							{ className: "q-field" },
+							h("span", null, "Execution mode"),
+							h(
+								"select",
+								{
+									className: "q-select",
+									value: form.execution_mode,
+									onChange: function (e) {
+										setField("execution_mode", e.target.value);
+									},
+								},
+								h("option", { value: "auto" }, "auto"),
+								h("option", { value: "assist" }, "assist"),
+								h("option", { value: "full" }, "full"),
+							),
+						),
+						h(
+							"label",
+							{ className: "q-check" },
+							h("input", {
+								type: "checkbox",
+								checked: !!form.no_weekend_holding,
+								onChange: function (e) {
+									setField("no_weekend_holding", e.target.checked);
+								},
+							}),
+							h("span", null, "No weekend holding"),
+						),
+						h(
+							"label",
+							{ className: "q-check" },
+							h("input", {
+								type: "checkbox",
+								checked: !!form.no_overnight_holding,
+								onChange: function (e) {
+									setField("no_overnight_holding", e.target.checked);
+								},
+							}),
+							h("span", null, "No overnight holding"),
+						),
+					),
+					h(
+						"div",
+						{ className: "q-row" },
+						h(
+							"span",
+							{ className: "q-muted q-small" },
+							"Gate thresholds are human-owned; strategy edge is measured net of costs.",
+						),
+						h(
+							"button",
+							{
+								className: "q-button q-button-primary",
+								onClick: saveGuardrails,
+							},
+							"Save guardrails",
+						),
+					),
+				),
+			);
+		}
+
+		function SystemView(props) {
+			var metrics = useJson("/metrics", props.rev);
+			var state = useJson("/state", props.rev);
+			var settings = useJson("/settings", props.rev);
+			var symbols = useJson("/canonical-symbols", props.rev);
+			var m = metrics.data || {};
+			var st = state.data || {};
+			var s = settings.data || {};
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: metrics.error || state.error }),
+				h(
+					"div",
+					{ className: "q-kpi-grid" },
+					h(Kpi, { label: "Equity", value: num(st.equity, 2) }),
+					h(Kpi, {
+						label: "Migrations applied",
+						value: num(m.migrations_applied || 0, 0),
+					}),
+					h(Kpi, {
+						label: "DB connections",
+						value: num(m.db_connections || 0, 0),
+					}),
+					h(Kpi, {
+						label: "Open positions",
+						value: num(m.open_positions || 0, 0),
+					}),
+					h(Kpi, { label: "Trades 24h", value: num(m.trades_24h || 0, 0) }),
+					h(Kpi, {
+						label: "Last bar",
+						value: age(m.last_bar_at),
+						sub: shortTime(m.last_bar_at),
+					}),
+				),
+				h(
+					"div",
+					{ className: "q-grid-2" },
+					h(
+						Card,
+						{ title: "Control plane state" },
+						h("pre", { className: "q-pre" }, textOf(st)),
+					),
+					h(
+						Card,
+						{ title: "Core metrics" },
+						h("pre", { className: "q-pre" }, textOf(m)),
+					),
+					h(
+						Card,
+						{ title: "Settings snapshot" },
+						h(
+							"pre",
+							{ className: "q-pre" },
+							textOf(Object.assign({}, s, { presets: undefined })),
+						),
+					),
+					h(
+						Card,
+						{ title: "Canonical registry" },
+						((symbols.data && symbols.data.symbols) || []).map(function (sym) {
+							return h(
+								"div",
+								{ key: sym.canonical, className: "q-lesson" },
+								h(
+									"div",
+									{ className: "q-lesson-title" },
+									sym.canonical + " -> " + (sym.broker_symbol || "unresolved"),
+								),
+								h(
+									"div",
+									{ className: "q-lesson-body" },
+									sym.description || "-",
+								),
+							);
+						}),
+					),
+				),
+			);
+		}
+
+		function QuantPage() {
+			var [rev, setRev] = React.useState(0);
+			var [tab, setTab] = React.useState("overview");
+			var [notice, setNotice] = React.useState({ text: "", kind: "" });
+			var state = useJson("/state", rev);
+			var settings = useJson("/settings", rev);
+			var summary = useJson("/summary", rev);
+			var st = state.data || {};
+			var s = settings.data || {};
+
+			function reload() {
+				setRev(function (v) {
+					return v + 1;
+				});
+			}
+
+			function notify(text, kind) {
+				setNotice({ text: text, kind: kind || "" });
+			}
+
+			function toggleLive() {
+				var allow = !s.allow_live;
+				post("/settings/live", { allow: allow })
+					.then(function () {
+						notify(
+							allow ? "Live execution enabled." : "Live execution paused.",
+							"ok",
+						);
+						reload();
+					})
+					.catch(function (err) {
+						notify("Live switch failed: " + String(err), "error");
+					});
+			}
+
+			function haltOrResume() {
+				var halted = !!st.halted;
+				var req = halted
+					? post("/resume", {})
+					: post("/halt", { reason: "manual dashboard halt" });
+				req
+					.then(function () {
+						notify(
+							halted ? "System resumed." : "Emergency halt triggered.",
+							halted ? "ok" : "error",
+						);
+						reload();
+					})
+					.catch(function (err) {
+						notify("Halt/resume failed: " + String(err), "error");
+					});
+			}
+
+			function closeAll() {
+				post("/positions/close-all", {})
+					.then(function (res) {
+						notify("Closed " + (res.closed || 0) + " open position(s).", "ok");
+						reload();
+					})
+					.catch(function (err) {
+						notify("Close all failed: " + String(err), "error");
+					});
+			}
+
+			var live = !!(st.live_workspace_id && st.live_workspace_id > 0);
+			var content = null;
+			if (tab === "overview")
+				content = h(OverviewView, {
+					rev: rev,
+					reload: reload,
+					notify: notify,
+					onNavigate: setTab,
+				});
+			else if (tab === "analytics")
+				content = h(AnalyticsView, {
+					rev: rev,
+					reload: reload,
+					notify: notify,
+				});
+			else if (tab === "workspaces")
+				content = h(WorkspacesView, {
+					rev: rev,
+					reload: reload,
+					notify: notify,
+				});
+			else if (tab === "symbols")
+				content = h(SymbolsView, { rev: rev, reload: reload, notify: notify });
+			else if (tab === "execution")
+				content = h(ExecutionView, {
+					rev: rev,
+					reload: reload,
+					notify: notify,
+				});
+			else if (tab === "replay")
+				content = h(ReplayView, { rev: rev, reload: reload, notify: notify });
+			else if (tab === "ai")
+				content = h(AILabView, { rev: rev, reload: reload, notify: notify });
+			else if (tab === "controls")
+				content = h(ControlsView, { rev: rev, reload: reload, notify: notify });
+			else
+				content = h(SystemView, { rev: rev, reload: reload, notify: notify });
+
+			return h(
+				"div",
+				{
+					className: "q-root",
+					style: { color: "var(--midground-base, var(--midground))" },
+				},
+				h(
+					"div",
+					{ className: "q-shell" },
+					h(
+						"header",
+						{ className: "q-topbar" },
+						h(
+							"div",
+							{ className: "q-brand" },
+							h(
+								"div",
+								{ className: "q-brand-kicker" },
+								"Hermes Quant Terminal",
+							),
+							h(
+								"h1",
+								{ className: "q-brand-title" },
+								"Autonomous multi-instrument control",
+							),
+							h(
+								"div",
+								{ className: "q-brand-sub" },
+								"Canonical XAUUSD, USTEC, BTCUSD -> MT5 execution with deterministic gates and recursive improvement.",
+							),
+						),
+						h(
+							"div",
+							{ className: "q-status-row" },
+							h(
+								"span",
+								{
+									className: cls(
+										"q-chip",
+										live ? "q-chip-pos" : "q-chip-muted",
+									),
+								},
+								h("span", { className: "q-dot" }),
+								live ? "LIVE" : "NO LIVE SLOT",
+							),
+							h(
+								"span",
+								{
+									className: cls(
+										"q-chip",
+										st.halted ? "q-chip-neg" : "q-chip-pos",
+									),
+								},
+								st.halted ? "HALTED" : "RUNNING",
+							),
+							h(
+								"span",
+								{
+									className: cls(
+										"q-chip",
+										s.allow_live ? "q-chip-pos" : "q-chip-warn",
+									),
+								},
+								s.allow_live ? "ORDERS ENABLED" : "ORDERS LOCKED",
+							),
+							h("span", { className: "q-chip" }, "Equity " + num(st.equity, 2)),
+							h(
+								"span",
+								{
+									className: cls(
+										"q-chip",
+										Number(st.day_pnl) >= 0 ? "q-chip-pos" : "q-chip-neg",
+									),
+								},
+								"Day " + signed(st.day_pnl, 2),
+							),
+							h(
+								"span",
+								{ className: "q-chip" },
+								"Trades " + num((summary.data && summary.data.trades) || 0, 0),
+							),
+						),
+						h(
+							"div",
+							{ className: "q-actions" },
+							h(
+								"button",
+								{
+									className: cls(
+										"q-button",
+										s.allow_live ? "q-button-danger" : "q-button-primary",
+									),
+									onClick: toggleLive,
+								},
+								s.allow_live ? "Lock live orders" : "Enable live orders",
+							),
+							h(
+								"button",
+								{
+									className: cls(
+										"q-button",
+										st.halted ? "q-button-primary" : "q-button-danger",
+									),
+									onClick: haltOrResume,
+								},
+								st.halted ? "Resume" : "Emergency halt",
+							),
+							h(
+								"button",
+								{ className: "q-button", onClick: closeAll },
+								"Close all",
+							),
+							h(
+								"button",
+								{ className: "q-button q-button-ghost", onClick: reload },
+								"Refresh",
+							),
+						),
+					),
+					h(Notice, {
+						notice: notice,
+						onClear: function () {
+							setNotice({ text: "", kind: "" });
+						},
+					}),
+					state.error
+						? h(ErrorLine, {
+								error: "Control plane unavailable: " + state.error,
+							})
+						: null,
+					h(
+						"nav",
+						{ className: "q-tabs", "aria-label": "Quant sections" },
+						TABS.map(function (item) {
+							return h(
+								"button",
+								{
+									key: item.id,
+									type: "button",
+									className: cls(
+										"q-tab",
+										tab === item.id ? "q-tab-active" : "",
+									),
+									"aria-current": tab === item.id ? "page" : undefined,
+									onClick: function () {
+										setTab(item.id);
+									},
+								},
+								item.label,
+							);
+						}),
+					),
+					content,
+				),
+			);
+		}
+
+		function HeaderPeek() {
+			var state = useJson("/state", 0, 10000);
+			var summary = useJson("/summary", 0, 15000);
+			var st = state.data || {};
+			var sm = summary.data || {};
+			return h(
+				"span",
+				{
+					className: "q-root q-header-peek",
+					title: "Quant account equity and today's PnL",
+				},
+				"Quant " + num(st.equity, 2) + " (" + signed(st.day_pnl, 2) + ")",
+				h(
+					"span",
+					{
+						className: cls(
+							"q-badge",
+							st.halted ? "q-badge-neg" : "q-badge-pos",
+						),
+					},
+					st.halted ? "halted" : "ok",
+				),
+				sm.trades !== undefined
+					? h("span", { className: "q-badge" }, String(sm.trades) + " trades")
+					: null,
+			);
+		}
+
+		return { QuantPage: QuantPage, HeaderPeek: HeaderPeek };
 	}
 
 	window.__QUANT_DASHBOARD_FACTORY__ = createQuantDashboard;
-
 	var legacySDK = window.__HERMES_PLUGIN_SDK__;
 	var components;
 	if (legacySDK && legacySDK.React && window.__HERMES_PLUGINS__) {

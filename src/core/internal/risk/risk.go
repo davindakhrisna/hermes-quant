@@ -129,7 +129,7 @@ func Check(state State, order Order) Decision {
 	if order.EffectiveRiskPct > 0 && order.EffectiveRiskPct > state.Limits.MaxRiskPct*MaxMinVolumeOvershoot {
 		return Deny(fmt.Sprintf("risk:min-volume-exceeds-budget %.3f%% > %.3f%%", order.EffectiveRiskPct, state.Limits.MaxRiskPct*MaxMinVolumeOvershoot))
 	}
-	if order.RequiredMargin > 0 && state.MarginFree > 0 && order.RequiredMargin > state.MarginFree*MaxMarginUtilization {
+	if order.RequiredMargin > 0 && (state.MarginFree <= 0 || order.RequiredMargin > state.MarginFree*MaxMarginUtilization) {
 		return Deny(fmt.Sprintf("risk:insufficient-free-margin %.2f > %.2f", order.RequiredMargin, state.MarginFree*MaxMarginUtilization))
 	}
 	return Allow()

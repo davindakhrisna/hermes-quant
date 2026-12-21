@@ -407,7 +407,12 @@ def main(
                         or packet_workspace.get("id")
                         or 0
                     )
-                    if pending.get("pending") and not packet_workspace.get("paused"):
+                    if (
+                        pending.get("pending")
+                        and not pending.get("failed_replay_test_id")
+                        and not packet_workspace.get("paused")
+                        and pending_id > 0
+                    ):
                         result = core_client.pause_live_workspace(
                             pending_id,
                             list(pending.get("trigger_reasons") or []),

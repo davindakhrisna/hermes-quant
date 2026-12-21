@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
-from indicators.common import atr_last, ema_last
+from indicators.common import atr_last, ema_last, ema_series
 from indicators.dv_zscore import (
     VSI_REGIME_EXTREME_PANIC,
     VSI_REGIME_OVERHEATED,
     compute_dv_zscore,
+    dvz_series,
 )
 from indicators.kdas import anchored_vwap, latest_swing_anchor_ts
+from indicators.technical import (
+    adx_last,
+    adx_series,
+    bollinger_last,
+    obv_series,
+    rsi_last,
+    rsi_series,
+)
 from strategies.spec import ExitSpec, RegimeFilterSpec
 
 ALL_FAMILIES = (
@@ -19,6 +29,7 @@ ALL_FAMILIES = (
     "scalp-momentum",
     "dv-zscore-regime",
     "htf-trend-pullback",
+    "technical-basic",
 )
 
 
@@ -122,6 +133,60 @@ class DVZScoreRegime:
 
         return side
 
+    def signals(self, bars: Sequence) -> list[int]:
+        n = len(bars)
+        out = [0] * n
+        state = dvz_series(
+            bars,
+            er_period=self.er_period,
+            min_window=self.min_window,
+            max_window=self.max_window,
+            z_base=self.z_base,
+            vsi_power=self.vsi_power,
+            atr_period=self.atr_period,
+            gap_breaker_atr=self.regime_filter.gap_breaker_atr,
+            gap_freeze_bars=self.regime_filter.gap_freeze_bars,
+        )
+        closes = [float(b.close) for b in bars]
+        trend = ema_series(closes, self.ema_period) if self.ema_period > 0 else []
+        for i in range(n):
+            if not state["valid"][i]:
+                continue
+            if (
+                self.regime_filter.vsi_enabled
+                and state["regime"][i] in self.regime_filter.block_regimes
+            ):
+                continue
+            if state["gap_breaker"][i]:
+                continue
+            z = state["z_score"][i]
+            threshold = state["threshold"][i]
+            side = 0
+            if z <= -threshold:
+                side = 1
+            elif z >= threshold:
+                side = -1
+            if side == 0:
+                continue
+            if self.regime_filter.panic_decel_required and state["regime"][i] in (
+                VSI_REGIME_OVERHEATED,
+                VSI_REGIME_EXTREME_PANIC,
+            ):
+                ok = state["decel_long"][i] if side == 1 else state["decel_short"][i]
+                if not ok:
+                    continue
+            if (
+                self.ema_period > 0
+                and trend[i] > 0
+                and (
+                    (side == 1 and closes[i] < trend[i] * 0.98)
+                    or (side == -1 and closes[i] > trend[i] * 1.02)
+                )
+            ):
+                continue
+            out[i] = side
+        return out
+
 
 class HTFTrendPullback:
     """Trend alignment via slow EMA + KDAS Anchored VWAP pullback-and-reclaim entry."""
@@ -196,3 +261,262 @@ class HTFTrendPullback:
                 return -1
 
         return 0
+
+    def signals(self, bars: Sequence) -> list[int]:
+        n = len(bars)
+        out = [0] * n
+        closes = [float(b.close) for b in bars]
+        volumes = [int(getattr(b, "volume", 0) or 0) for b in bars]
+        trend = ema_series(closes, self.trend_ema)
+        state = (
+            dvz_series(
+                bars,
+                atr_period=self.atr_period,
+                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
+                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
+            )
+            if self.regime_filter.vsi_enabled
+            else None
+        )
+        typical = [(float(b.high) + float(b.low) + float(b.close)) / 3.0 for b in bars]
+        pref_tpv = [0.0] * (n + 1)
+        pref_vol = [0.0] * (n + 1)
+        pref_typ = [0.0] * (n + 1)
+        for k in range(n):
+            pref_tpv[k + 1] = pref_tpv[k] + typical[k] * max(0, volumes[k])
+            pref_vol[k + 1] = pref_vol[k] + max(0, volumes[k])
+            pref_typ[k + 1] = pref_typ[k] + typical[k]
+        for i in range(max(self.trend_ema, self.swing_lookback) + 2, n):
+            if state is not None and (
+                state["gap_breaker"][i]
+                or state["regime"][i] in self.regime_filter.block_regimes
+            ):
+                continue
+            trend_now = trend[i]
+            trend_prev = trend[i - 1]
+            if trend_now <= 0 or trend_prev <= 0:
+                continue
+            curr_close = closes[i]
+            prev_close = closes[i - 1]
+            side = 0
+            if curr_close > trend_now > trend_prev:
+                window_start = max(0, i - self.swing_lookback + 1)
+                anchor_idx = min(
+                    range(window_start, i), key=lambda k: float(bars[k].low)
+                )
+                vol_sum = pref_vol[i + 1] - pref_vol[anchor_idx]
+                if vol_sum > 0:
+                    avwap = (pref_tpv[i + 1] - pref_tpv[anchor_idx]) / vol_sum
+                else:
+                    avwap = (pref_typ[i + 1] - pref_typ[anchor_idx]) / max(
+                        1, i + 1 - anchor_idx
+                    )
+                if prev_close <= avwap < curr_close:
+                    side = 1
+            elif curr_close < trend_now < trend_prev:
+                window_start = max(0, i - self.swing_lookback + 1)
+                anchor_idx = max(
+                    range(window_start, i), key=lambda k: float(bars[k].high)
+                )
+                vol_sum = pref_vol[i + 1] - pref_vol[anchor_idx]
+                if vol_sum > 0:
+                    avwap = (pref_tpv[i + 1] - pref_tpv[anchor_idx]) / vol_sum
+                else:
+                    avwap = (pref_typ[i + 1] - pref_typ[anchor_idx]) / max(
+                        1, i + 1 - anchor_idx
+                    )
+                if prev_close >= avwap > curr_close:
+                    side = -1
+            out[i] = side
+        return out
+
+
+class TechnicalBasic:
+    """Three-dimension vote: EMA/ADX trend, Bollinger/RSI reversion, OBV volume."""
+
+    def __init__(
+        self,
+        ema_fast: int = 12,
+        ema_slow: int = 26,
+        adx_period: int = 14,
+        adx_threshold: float = 25.0,
+        bb_window: int = 20,
+        bb_std: float = 2.0,
+        rsi_period: int = 14,
+        rsi_oversold: float = 30.0,
+        rsi_overbought: float = 70.0,
+        obv_ma_period: int = 20,
+        volume_filter: bool = True,
+        regime_filter: RegimeFilterSpec | None = None,
+        exit_spec: ExitSpec | None = None,
+    ) -> None:
+        if ema_fast < 2 or ema_slow <= ema_fast:
+            raise ValueError("strategy: technical-basic needs 2 <= ema_fast < ema_slow")
+        if adx_period < 2 or adx_threshold < 0:
+            raise ValueError(
+                "strategy: technical-basic needs adx_period>=2, adx_threshold>=0"
+            )
+        if bb_window < 2 or bb_std <= 0:
+            raise ValueError("strategy: technical-basic needs bb_window>=2, bb_std>0")
+        if rsi_period < 2 or not 0 < rsi_oversold < rsi_overbought < 100:
+            raise ValueError("strategy: technical-basic needs valid RSI bounds")
+        if obv_ma_period < 2:
+            raise ValueError("strategy: technical-basic needs obv_ma_period>=2")
+        self.ema_fast = ema_fast
+        self.ema_slow = ema_slow
+        self.adx_period = adx_period
+        self.adx_threshold = adx_threshold
+        self.bb_window = bb_window
+        self.bb_std = bb_std
+        self.rsi_period = rsi_period
+        self.rsi_oversold = rsi_oversold
+        self.rsi_overbought = rsi_overbought
+        self.obv_ma_period = obv_ma_period
+        self.volume_filter = volume_filter
+        self.regime_filter = regime_filter or RegimeFilterSpec()
+        self.exit_spec = exit_spec or ExitSpec(stop_atr=1.5, reward_ratio=2.0)
+        self.atr_period = self.exit_spec.atr_period
+        self.stop_atr = self.exit_spec.stop_atr
+        self.reward_ratio = self.exit_spec.reward_ratio
+        self.be_trigger_r = self.exit_spec.be_trigger_r
+        self.trail_atr = self.exit_spec.trail_atr
+        self.exit_on_reverse = self.exit_spec.exit_on_reverse
+        self.max_hold_bars = self.exit_spec.max_hold_bars
+        self._warmup = max(
+            3 * ema_slow,
+            2 * adx_period + 1,
+            bb_window + 1,
+            rsi_period + 2,
+            obv_ma_period + 2,
+        )
+
+    def stop_distance(self, bars: Sequence) -> float:
+        return atr_last(bars, self.atr_period) * self.stop_atr
+
+    def signal(self, bars: Sequence) -> int:
+        if len(bars) < self._warmup:
+            return 0
+        if self.regime_filter.vsi_enabled:
+            snap = compute_dv_zscore(
+                bars,
+                atr_period=self.atr_period,
+                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
+                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
+            )
+            if snap is not None and (
+                snap.gap_breaker_active
+                or snap.regime in self.regime_filter.block_regimes
+            ):
+                return 0
+        window = bars[-self._warmup :]
+        closes = [float(bar.close) for bar in window]
+        fast = ema_last(closes, self.ema_fast)
+        slow = ema_last(closes, self.ema_slow)
+        adx = adx_last(window, self.adx_period)
+        if fast <= 0 or slow <= 0 or not math.isfinite(adx):
+            return 0
+        trend_bull = fast > slow and adx > self.adx_threshold
+        trend_bear = fast < slow and adx > self.adx_threshold
+        bands = bollinger_last(closes, self.bb_window, self.bb_std)
+        rsi = rsi_last(closes, self.rsi_period)
+        if bands is None or not math.isfinite(rsi):
+            return 0
+        _, upper, lower = bands
+        close = closes[-1]
+        oversold = close < lower and rsi < self.rsi_oversold
+        overbought = close > upper and rsi > self.rsi_overbought
+        if self.volume_filter:
+            volumes = [int(getattr(bar, "volume", 0) or 0) for bar in window]
+            obv = obv_series(closes, volumes)
+            obv_now = obv[-1]
+            obv_mean = math.fsum(obv[-self.obv_ma_period :]) / self.obv_ma_period
+            vol_bull = obv_now > obv_mean
+            vol_bear = obv_now < obv_mean
+        else:
+            vol_bull = True
+            vol_bear = True
+        buy = (trend_bull or oversold) and vol_bull and not overbought
+        sell = (trend_bear or overbought) and vol_bear and not oversold
+        if buy and not sell:
+            return 1
+        if sell and not buy:
+            return -1
+        return 0
+
+    def signals(self, bars: Sequence) -> list[int]:
+        n = len(bars)
+        out = [0] * n
+        if n < self._warmup:
+            return out
+        closes = [float(b.close) for b in bars]
+        volumes = [int(getattr(b, "volume", 0) or 0) for b in bars]
+        fast_series = ema_series(closes, self.ema_fast)
+        slow_series = ema_series(closes, self.ema_slow)
+        adx_s = adx_series(bars, self.adx_period)
+        rsi_s = rsi_series(closes, self.rsi_period)
+        obv_s = obv_series(closes, volumes) if self.volume_filter else None
+        state = (
+            dvz_series(
+                bars,
+                atr_period=self.atr_period,
+                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
+                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
+            )
+            if self.regime_filter.vsi_enabled
+            else None
+        )
+        pref = [0.0] * (n + 1)
+        pref_sq = [0.0] * (n + 1)
+        for k in range(n):
+            pref[k + 1] = pref[k] + closes[k]
+            pref_sq[k + 1] = pref_sq[k] + closes[k] * closes[k]
+        obv_sum = 0.0
+        if obv_s is not None:
+            obv_sum = sum(obv_s[: min(self.obv_ma_period, n)])
+        for i in range(self._warmup - 1, n):
+            if state is not None and (
+                state["gap_breaker"][i]
+                or state["regime"][i] in self.regime_filter.block_regimes
+            ):
+                continue
+            fast = fast_series[i]
+            slow = slow_series[i]
+            adx = adx_s[i]
+            if fast <= 0 or slow <= 0 or not math.isfinite(adx):
+                continue
+            trend_bull = fast > slow and adx > self.adx_threshold
+            trend_bear = fast < slow and adx > self.adx_threshold
+            if i + 1 >= self.bb_window:
+                lo = i + 1 - self.bb_window
+                mid = (pref[i + 1] - pref[lo]) / self.bb_window
+                var = max(
+                    0.0, (pref_sq[i + 1] - pref_sq[lo]) / self.bb_window - mid * mid
+                )
+                dev = math.sqrt(var)
+                upper = mid + self.bb_std * dev
+                lower = mid - self.bb_std * dev
+            else:
+                upper = lower = 0.0
+            rsi = rsi_s[i]
+            if not math.isfinite(rsi):
+                continue
+            close = closes[i]
+            oversold = close < lower and rsi < self.rsi_oversold
+            overbought = close > upper and rsi > self.rsi_overbought
+            if obv_s is not None:
+                if i >= self.obv_ma_period:
+                    obv_sum += obv_s[i] - obv_s[i - self.obv_ma_period]
+                obv_now = obv_s[i]
+                obv_mean = obv_sum / self.obv_ma_period
+                vol_bull = obv_now > obv_mean
+                vol_bear = obv_now < obv_mean
+            else:
+                vol_bull = True
+                vol_bear = True
+            buy = (trend_bull or oversold) and vol_bull and not overbought
+            sell = (trend_bear or overbought) and vol_bear and not oversold
+            if buy and not sell:
+                out[i] = 1
+            elif sell and not buy:
+                out[i] = -1
+        return out

@@ -177,6 +177,21 @@ def tick_payload(client: MetaTrader5, name: str) -> dict:
     }
 
 
+def symbols_payload(client: MetaTrader5) -> list[dict]:
+    infos = client.symbols_get()
+    if infos is None:
+        raise RuntimeError("symbols_get returned None")
+    out = [
+        {
+            "name": str(info.name),
+            "description": str(getattr(info, "description", "") or ""),
+        }
+        for info in infos
+    ]
+    out.sort(key=lambda item: item["name"])
+    return out
+
+
 def symbol_payload(client: MetaTrader5, name: str) -> dict:
     if not client.symbol_select(name, True):
         raise ValueError(f"symbol {name!r} is not selectable")
@@ -415,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, tick_payload(client, query.get("name", "")))
                 elif parsed.path == "/symbol":
                     self._json(200, symbol_payload(client, query.get("name", "")))
+                elif parsed.path == "/symbols":
+                    self._json(200, {"symbols": symbols_payload(client)})
                 elif parsed.path == "/deals":
                     days = int(query.get("days", "7"))
                     self._json(200, {"deals": deals_payload(client, days)})

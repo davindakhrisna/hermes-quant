@@ -232,6 +232,19 @@ type SymbolInfo struct {
 	Digits       int     `json:"digits"`
 }
 
+type SymbolSummary struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+func (c *Client) Symbols(ctx context.Context) ([]SymbolSummary, error) {
+	var out struct {
+		Symbols []SymbolSummary `json:"symbols"`
+	}
+	err := c.get(ctx, "/symbols", &out)
+	return out.Symbols, err
+}
+
 func (c *Client) Symbol(ctx context.Context, name string) (SymbolInfo, error) {
 	var out SymbolInfo
 	err := c.get(ctx, "/symbol?name="+url.QueryEscape(name), &out)

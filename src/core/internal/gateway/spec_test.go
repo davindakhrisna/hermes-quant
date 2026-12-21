@@ -21,13 +21,14 @@ func TestStrategySpecV2ValidationAndHash(t *testing.T) {
 		}
 	}
 
-	// All 5 families including Phase 2 dv-zscore-regime & htf-trend-pullback
+	// All 6 families: core five plus the technical-basic indicator vote
 	for _, fam := range []string{
 		"donchian-breakout",
 		"mean-reversion",
 		"scalp-momentum",
 		"dv-zscore-regime",
 		"htf-trend-pullback",
+		"technical-basic",
 	} {
 		if err := base(fam, nil).Validate(); err != nil {
 			t.Fatalf("family %s should validate: %v", fam, err)

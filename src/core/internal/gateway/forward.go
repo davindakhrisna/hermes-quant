@@ -651,13 +651,36 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 				return false, err
 			}
 		}
-		// If there is a live workspace for another instrument it stays live.
-		// If the candidate's instrument has no live workspace it becomes the
-		// instrument's persistent paper slot.
-		if _, err := tx.Exec(ctx, `
-			UPDATE workspaces SET status = 'paper', paused_at = NULL, pause_reason = '', archived_at = NULL
-			WHERE id = $1`, candidateID); err != nil {
-			return false, err
+		autoLive := false
+		if !hasLive {
+			var allowLive, halted bool
+			var executionMode string
+			var open int
+			if err := tx.QueryRow(ctx, `SELECT allow_live, execution_mode FROM account_guardrails WHERE account_id = 1`).Scan(&allowLive, &executionMode); err != nil {
+				return false, err
+			}
+			if err := tx.QueryRow(ctx, `SELECT halted FROM accounts WHERE id = 1`).Scan(&halted); err != nil {
+				return false, err
+			}
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
+				return false, err
+			}
+			autoLive = allowLive && !halted && open == 0 && executionMode != "assist"
+		}
+		if autoLive {
+			if _, err := tx.Exec(ctx, `
+				UPDATE workspaces
+				SET status = 'live', paused_at = NULL, pause_reason = '', archived_at = NULL,
+				    live_activated_at = COALESCE(live_activated_at, $2)
+				WHERE id = $1`, candidateID, now); err != nil {
+				return false, err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
+				UPDATE workspaces SET status = 'paper', paused_at = NULL, pause_reason = '', archived_at = NULL
+				WHERE id = $1`, candidateID); err != nil {
+				return false, err
+			}
 		}
 	}
 	if err := startPaperTrackTx(ctx, tx, candidateID, symbol, timeframe, now); err != nil {

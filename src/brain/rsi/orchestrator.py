@@ -157,6 +157,160 @@ def _safe_metrics_dict(metrics) -> dict:
     return data
 
 
+def _parse_iso(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed
+    except ValueError:
+        return None
+
+
+def _historical_rsi_packet(client) -> dict | None:
+    if not callable(getattr(client, "workspaces", None)) or not callable(
+        getattr(client, "replay_tests_all", None)
+    ):
+        return None
+    try:
+        workspaces = list(client.workspaces() or [])
+        tests = list(client.replay_tests_all() or [])
+        cycles = list(client.rsi_cycles() or [])
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return None
+    if any(w.get("status") == "draft" for w in workspaces):
+        return None
+    live_instruments = {
+        str(w.get("instrument") or "").upper()
+        for w in workspaces
+        if w.get("status") == "live"
+    }
+    slots_by_instrument = {
+        str(w.get("instrument") or "").upper(): w
+        for w in workspaces
+        if w.get("status") in ("paper", "live")
+    }
+    failed = [
+        t
+        for t in tests
+        if t.get("status") == "failed"
+        and str((t.get("workspace") or {}).get("instrument") or "")
+    ]
+    failed.sort(
+        key=lambda t: (
+            _parse_iso(t.get("finished_at") or t.get("created_at"))
+            or datetime.min.replace(tzinfo=UTC),
+            int(t.get("id") or 0),
+        ),
+        reverse=True,
+    )
+    for test in failed:
+        ws = test.get("workspace") or {}
+        instrument = str(ws.get("instrument") or "").upper()
+        timeframe = str(ws.get("timeframe") or "M15")
+        if instrument in live_instruments:
+            continue
+        slot = slots_by_instrument.get(instrument)
+        if slot:
+            try:
+                if client.gate(int(slot["id"])).get("pass"):
+                    continue
+            except (OSError, ValueError, KeyError, RuntimeError):
+                pass
+        finished = _parse_iso(test.get("finished_at") or test.get("created_at"))
+        handled = False
+        for cycle in cycles:
+            if (
+                str(cycle.get("instrument") or "").upper() != instrument
+                or str(cycle.get("timeframe") or "") != timeframe
+            ):
+                continue
+            created = _parse_iso(cycle.get("created_at"))
+            if created and finished and created >= finished:
+                handled = True
+                break
+        if handled:
+            continue
+        if slot:
+            workspace = dict(slot)
+            workspace_id = int(slot.get("id") or 0)
+            slot_status = str(slot.get("status") or "paper")
+        else:
+            workspace_id = 0
+            slot_status = "none"
+            workspace = {
+                "id": 0,
+                "instrument": instrument,
+                "symbol": str(ws.get("symbol") or instrument),
+                "timeframe": timeframe,
+                "session_start_utc": "00:00",
+                "session_end_utc": "23:59",
+                "target_wr": 60.0,
+                "target_rr": 2.0,
+                "daily_dd_pct": 3.0,
+                "strategy_family": str(ws.get("strategy_family") or "mean-reversion"),
+                "params": {},
+            }
+        try:
+            snapshot = build_market_snapshot(
+                client, workspace["symbol"], timeframe, limit=200
+            )
+        except (OSError, ValueError, KeyError, RuntimeError):
+            snapshot = {}
+        try:
+            lessons = HybridKnowledgeStore(client).search(
+                query=f"{instrument} {ws.get('strategy_family', '')} failure falsified",
+                tickers=[instrument],
+                card_types=["falsification_lesson"],
+                limit=5,
+                detail="summary",
+            )["cards"]
+        except (OSError, ValueError, KeyError, RuntimeError):
+            lessons = []
+        reasons = list(test.get("reasons") or [])
+        metrics = test.get("metrics") or {}
+        trials = sum(
+            1
+            for c in cycles
+            if str(c.get("instrument") or "").upper() == instrument
+            and str(c.get("timeframe") or "") == timeframe
+        )
+        return {
+            "pending": True,
+            "warning": False,
+            "warning_reasons": [],
+            "live_workspace_id": workspace_id,
+            "workspace_id": workspace_id,
+            "slot_status": slot_status,
+            "instrument": instrument,
+            "timeframe": timeframe,
+            "symbol": workspace["symbol"],
+            "failed_replay_test_id": test.get("id"),
+            "trigger_reasons": ["historical_gate_failed", *reasons[:3]],
+            "trials_so_far": trials,
+            "workspace": workspace,
+            "metrics": metrics,
+            "sampling_ladder": {
+                "phase": "historical_falsification",
+                "current_n": int(metrics.get("n") or 0),
+                "target_n": int(test.get("target") or 200),
+                "meets_expectations": False,
+            },
+            "postmortem_counts": {},
+            "macro_bias": {
+                "instrument": instrument,
+                "stale": True,
+                "directional_bias": 0.0,
+            },
+            "market_snapshot": snapshot,
+            "falsification_lessons": lessons,
+            "historical_reasons": reasons,
+        }
+    return None
+
+
 def evaluate_rsi_trigger(
     client,
     min_sample: int = DEFAULT_MIN_SAMPLE,
@@ -164,27 +318,29 @@ def evaluate_rsi_trigger(
 ) -> dict:
     """Evaluate all active paper/live slots and return the first pending cycle."""
     if _slot is None:
+        slots = []
         getter = getattr(client, "slots", None)
         if callable(getter):
             try:
-                slots = getter()
+                slots = list(getter() or [])
             except (OSError, ValueError, KeyError, RuntimeError):
                 slots = []
-            if slots:
-                warning_packet = None
-                for slot in slots:
-                    packet = evaluate_rsi_trigger(
-                        client, min_sample=min_sample, _slot=slot
-                    )
-                    if packet.get("pending"):
-                        return packet
-                    if warning_packet is None and packet.get("warning"):
-                        warning_packet = packet
-                return warning_packet or {
-                    "pending": False,
-                    "reason": "healthy_or_collecting",
-                    "slots_checked": len(slots),
-                }
+        warning_packet = None
+        for slot in slots:
+            packet = evaluate_rsi_trigger(client, min_sample=min_sample, _slot=slot)
+            if packet.get("pending"):
+                return packet
+            if warning_packet is None and packet.get("warning"):
+                warning_packet = packet
+        historical = _historical_rsi_packet(client)
+        if historical and historical.get("pending"):
+            return historical
+        if slots:
+            return warning_packet or {
+                "pending": False,
+                "reason": "healthy_or_collecting",
+                "slots_checked": len(slots),
+            }
 
     if _slot is not None:
         live_id = int(_slot.get("id") or 0)
@@ -368,7 +524,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     audit_notes = str(payload.get("risk_audit_notes") or "").strip()
     folds = int(payload.get("folds") or 4)
     min_oos_trades = int(payload.get("min_oos_trades") or 10)
-    limit = min(int(payload.get("limit") or 1500), 3000)
+    limit = min(int(payload.get("limit") or 30000), 60000)
 
     if family not in ALL_FAMILIES:
         raise ValueError(f"rsi: unknown strategy family {family!r}")
@@ -412,6 +568,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     target_workspace_id = int(payload.get("workspace_id") or 0)
     workspace = None
     slot_trades = None
+    workspace_payload = payload.get("workspace")
     if target_workspace_id:
         for slot in slots:
             if int(slot.get("id") or 0) == target_workspace_id:
@@ -419,9 +576,29 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                 slot_trades = list(slot.get("trades") or [])
                 break
         if workspace is None:
-            raise ValueError(
-                f"rsi: workspace_id {target_workspace_id} is not an active slot"
-            )
+            if isinstance(workspace_payload, dict) and payload.get("instrument"):
+                workspace = dict(workspace_payload)
+            else:
+                raise ValueError(
+                    f"rsi: workspace_id {target_workspace_id} is not an active slot"
+                )
+    elif isinstance(workspace_payload, dict) and (
+        payload.get("instrument") or workspace_payload.get("instrument")
+    ):
+        workspace = dict(workspace_payload)
+    elif payload.get("instrument"):
+        workspace = {
+            "instrument": payload.get("instrument"),
+            "symbol": payload.get("symbol") or payload.get("instrument"),
+            "timeframe": payload.get("timeframe") or "M15",
+            "session_start_utc": payload.get("session_start_utc") or "00:00",
+            "session_end_utc": payload.get("session_end_utc") or "23:59",
+            "target_wr": payload.get("target_wr") or 60.0,
+            "target_rr": payload.get("target_rr") or 2.0,
+            "daily_dd_pct": payload.get("daily_dd_pct") or 3.0,
+            "strategy_family": payload.get("strategy_family") or "mean-reversion",
+            "params": payload.get("params") or {},
+        }
     else:
         workspace = client.workspace()
         live_slot_id = int(client.state().get("live_workspace_id") or 0)
@@ -429,15 +606,27 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             if int(slot.get("id") or 0) == live_slot_id:
                 slot_trades = list(slot.get("trades") or [])
                 break
-    symbol = str(payload.get("symbol") or workspace["symbol"])
-    timeframe = str(payload.get("timeframe") or workspace["timeframe"])
-    instrument = str(workspace.get("instrument") or "BTCUSD").upper()
-    live_id = int(
-        workspace.get("id")
-        or payload.get("workspace_id")
-        or client.state().get("live_workspace_id")
-        or 0
+    symbol = str(
+        payload.get("symbol")
+        or workspace.get("symbol")
+        or workspace.get("instrument")
+        or ""
     )
+    timeframe = str(payload.get("timeframe") or workspace.get("timeframe") or "M15")
+    instrument = str(
+        payload.get("instrument") or workspace.get("instrument") or "BTCUSD"
+    ).upper()
+    workspace.setdefault("instrument", instrument)
+    workspace.setdefault("symbol", symbol)
+    workspace.setdefault("timeframe", timeframe)
+    workspace.setdefault("session_start_utc", "00:00")
+    workspace.setdefault("session_end_utc", "23:59")
+    workspace.setdefault("target_wr", 60.0)
+    workspace.setdefault("target_rr", 2.0)
+    workspace.setdefault("daily_dd_pct", 3.0)
+    workspace.setdefault("strategy_family", "mean-reversion")
+    workspace.setdefault("params", {})
+    live_id = int(workspace.get("id") or payload.get("workspace_id") or 0)
 
     research_getter = getattr(client, "research_bars", None)
     if callable(research_getter):
@@ -561,6 +750,13 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
+    settings_getter = getattr(client, "settings", None)
+    try:
+        live_settings = settings_getter() if callable(settings_getter) else {}
+    except (OSError, ValueError, KeyError, RuntimeError):
+        live_settings = {}
+    daily_ceiling = float(live_settings.get("daily_dd_pct") or 3.0)
+    want_daily = float(workspace.get("daily_dd_pct") or daily_ceiling)
     draft_cfg = {
         "instrument": workspace["instrument"],
         "broker_symbol": symbol,
@@ -569,7 +765,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         "session_end_utc": workspace["session_end_utc"],
         "target_wr": float(payload.get("target_wr") or workspace["target_wr"]),
         "target_rr": float(payload.get("target_rr") or workspace["target_rr"]),
-        "daily_dd_pct": float(workspace.get("daily_dd_pct") or 20),
+        "daily_dd_pct": min(want_daily, daily_ceiling),
         "strategy_family": family,
         "params": params,
     }

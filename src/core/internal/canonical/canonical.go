@@ -1,0 +1,269 @@
+package canonical
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"hermes-quant/core/internal/market"
+)
+
+var Symbols = []string{"BTCUSD", "USTEC", "XAUUSD"}
+
+type Info struct {
+	Canonical    string     `json:"canonical"`
+	BrokerSymbol string     `json:"broker_symbol"`
+	Description  string     `json:"description"`
+	ContractSize float64    `json:"contract_size"`
+	TickSize     float64    `json:"tick_size"`
+	TickValue    float64    `json:"tick_value"`
+	VolumeMin    float64    `json:"volume_min"`
+	VolumeMax    float64    `json:"volume_max"`
+	VolumeStep   float64    `json:"volume_step"`
+	Digits       int        `json:"digits"`
+	Resolved     bool       `json:"resolved"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+}
+
+type Querier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+var aliases = map[string][]string{
+	"XAUUSD": {"XAUUSD", "GOLDUSD", "GOLD", "XAU"},
+	"USTEC":  {"USTEC", "USTECH", "USTEC100", "NAS100", "NASDAQ100", "US100", "USATEC"},
+	"BTCUSD": {"BTCUSD", "BTCUSDT", "XBTUSD", "BITCOIN"},
+}
+
+var descriptionKeywords = map[string][]string{
+	"XAUUSD": {"gold"},
+	"USTEC":  {"nasdaq", "us tech", "tech 100", "us100"},
+	"BTCUSD": {"bitcoin", "btc"},
+}
+
+var brokerSuffixes = map[string]bool{
+	"M": true, "C": true, "MC": true, "ECN": true, "RAW": true, "PRO": true,
+	"Z": true, "R": true, "STD": true, "STANDARD": true, "MINI": true,
+	"MICRO": true, "CASH": true, "1": true, "2": true, "3": true,
+}
+
+func normalize(value string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(value) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func CanonicalOf(value string) (string, bool) {
+	norm := normalize(value)
+	for _, canonical := range Symbols {
+		if norm == normalize(canonical) {
+			return canonical, true
+		}
+		for _, alias := range aliases[canonical] {
+			if norm == alias {
+				return canonical, true
+			}
+			if strings.HasPrefix(norm, alias) && brokerSuffixes[norm[len(alias):]] {
+				return canonical, true
+			}
+		}
+	}
+	return "", false
+}
+
+func score(canonical string, item market.SymbolSummary) int {
+	norm := normalize(item.Name)
+	best := 0
+	for _, alias := range aliases[canonical] {
+		if norm == alias {
+			if best < 100 {
+				best = 100
+			}
+			continue
+		}
+		if strings.HasPrefix(norm, alias) {
+			rem := norm[len(alias):]
+			if brokerSuffixes[rem] {
+				value := 85
+				if rem == "M" {
+					value = 92
+				}
+				if value > best {
+					best = value
+				}
+			}
+		}
+	}
+	desc := strings.ToLower(item.Description + " " + item.Name)
+	for _, keyword := range descriptionKeywords[canonical] {
+		if strings.Contains(desc, keyword) && best < 60 {
+			best = 60
+		}
+	}
+	return best
+}
+
+func resolve(canonical string, symbols []market.SymbolSummary) (market.SymbolSummary, bool) {
+	type scored struct {
+		item  market.SymbolSummary
+		score int
+	}
+	var matches []scored
+	for _, item := range symbols {
+		if s := score(canonical, item); s > 0 {
+			matches = append(matches, scored{item: item, score: s})
+		}
+	}
+	if len(matches) == 0 {
+		return market.SymbolSummary{}, false
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		if len(matches[i].item.Name) != len(matches[j].item.Name) {
+			return len(matches[i].item.Name) < len(matches[j].item.Name)
+		}
+		return matches[i].item.Name < matches[j].item.Name
+	})
+	return matches[0].item, true
+}
+
+func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) error {
+	if client == nil {
+		return errors.New("canonical: broker client is required")
+	}
+	symbols, err := client.Symbols(ctx)
+	if err != nil {
+		return fmt.Errorf("canonical: list broker symbols: %w", err)
+	}
+	byName := make(map[string]market.SymbolSummary, len(symbols))
+	for _, item := range symbols {
+		byName[item.Name] = item
+	}
+	var failures []string
+	for _, canonicalName := range Symbols {
+		var existing *string
+		if err := pool.QueryRow(ctx, `SELECT broker_symbol FROM canonical_symbols WHERE canonical = $1`, canonicalName).Scan(&existing); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		var chosen market.SymbolSummary
+		found := false
+		if existing != nil && *existing != "" {
+			if item, ok := byName[*existing]; ok {
+				chosen = item
+				found = true
+			}
+		}
+		if !found {
+			chosen, found = resolve(canonicalName, symbols)
+		}
+		if !found {
+			failures = append(failures, canonicalName)
+			continue
+		}
+		info, err := client.Symbol(ctx, chosen.Name)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s (%s: %v)", canonicalName, chosen.Name, err))
+			continue
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO canonical_symbols
+				(canonical, broker_symbol, description, contract_size, tick_size, tick_value,
+				 volume_min, volume_max, volume_step, digits, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+			ON CONFLICT (canonical) DO UPDATE SET
+				broker_symbol = EXCLUDED.broker_symbol,
+				description = EXCLUDED.description,
+				contract_size = EXCLUDED.contract_size,
+				tick_size = EXCLUDED.tick_size,
+				tick_value = EXCLUDED.tick_value,
+				volume_min = EXCLUDED.volume_min,
+				volume_max = EXCLUDED.volume_max,
+				volume_step = EXCLUDED.volume_step,
+				digits = EXCLUDED.digits,
+				updated_at = now()`,
+			canonicalName, info.Name, info.Description, info.ContractSize, info.TickSize,
+			info.TickValue, info.VolumeMin, info.VolumeMax, info.VolumeStep, info.Digits); err != nil {
+			return err
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("canonical: unresolved broker symbols: %s", strings.Join(failures, ", "))
+	}
+	return nil
+}
+
+func List(ctx context.Context, q Querier) ([]Info, error) {
+	rows, err := q.Query(ctx, `
+		SELECT canonical, broker_symbol, description, contract_size, tick_size, tick_value,
+		       volume_min, volume_max, volume_step, digits, updated_at
+		FROM canonical_symbols ORDER BY canonical`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Info, 0, len(Symbols))
+	for rows.Next() {
+		var item Info
+		var broker *string
+		var updated time.Time
+		if err := rows.Scan(&item.Canonical, &broker, &item.Description, &item.ContractSize,
+			&item.TickSize, &item.TickValue, &item.VolumeMin, &item.VolumeMax,
+			&item.VolumeStep, &item.Digits, &updated); err != nil {
+			return nil, err
+		}
+		if broker != nil {
+			item.BrokerSymbol = *broker
+		}
+		item.Resolved = item.BrokerSymbol != ""
+		item.UpdatedAt = &updated
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func BrokerSymbol(ctx context.Context, q Querier, input string) (string, error) {
+	if canonicalName, ok := CanonicalOf(input); ok {
+		var broker *string
+		err := q.QueryRow(ctx, `SELECT broker_symbol FROM canonical_symbols WHERE canonical = $1`, canonicalName).Scan(&broker)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", fmt.Errorf("canonical: symbol %s is not registered", canonicalName)
+			}
+			return "", err
+		}
+		if broker == nil || *broker == "" {
+			return "", fmt.Errorf("canonical: broker symbol for %s is not resolved", canonicalName)
+		}
+		return *broker, nil
+	}
+	return input, nil
+}
+
+func CanonicalInstrument(ctx context.Context, q Querier, input string) (string, string, error) {
+	canonicalName, ok := CanonicalOf(input)
+	if !ok {
+		return "", "", fmt.Errorf("canonical: unsupported instrument %q", input)
+	}
+	broker, err := BrokerSymbol(ctx, q, canonicalName)
+	if err != nil {
+		return "", "", err
+	}
+	return canonicalName, broker, nil
+}

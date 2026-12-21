@@ -37,7 +37,7 @@ Rule: Every script inside `scripts/<bucket>/` resolves the repo root via
 | `src/core/` | Go | Control plane (`cmd/core/main.go` + `internal/{account,api,breakers,broker,gate,gateway,market,monitor,recon,recorder,risk,sizing,store,trade}`). Single order writer; enforces all hard invariants. |
 | `src/brain/` | Python | Research, strategy, macro, RAG & runner plane. Thin top-level entrypoints (`app.py`, `runner.py`, `news_service.py`, `core_client.py`) backed by domain subpackages: |
 | ↳ `src/brain/indicators/` | Python | Pure causal indicator & regime kernels (`dv_zscore.py`, `kdas.py`, `common.py`). Zero lookahead, zero network. |
-| ↳ `src/brain/strategies/` | Python | `StrategySpec v2` parser, strategy family registry (`donchian-breakout`, `mean-reversion`, `scalp-momentum`, `dv-zscore-regime`, `htf-trend-pullback`), and 5-fixture sandbox validator (`validator.py`). |
+| ↳ `src/brain/strategies/` | Python | `StrategySpec v2` parser, strategy family registry (`donchian-breakout`, `mean-reversion`, `scalp-momentum`, `dv-zscore-regime`, `htf-trend-pullback`, `technical-basic`), and 5-fixture sandbox validator (`validator.py`). |
 | ↳ `src/brain/backtest/` | Python | R-based backtest engine (parity with `runner.py`), Walk-Forward (`wfo.py`) + multiple-testing hurdle. |
 | ↳ `src/brain/macro/` | Python | *(Phase 3)* Zero-key macro & positioning feeds (Polymarket FOMC, Binance/OKX BTC derivatives, ForexFactory, RSS) + `MacroBiasSnapshot` builder. |
 | ↳ `src/brain/knowledge/` | Python | *(Phase 3)* Structured Knowledge Cards + Qdrant dense vector RAG + freshness cutoffs + Retraction SOP. |

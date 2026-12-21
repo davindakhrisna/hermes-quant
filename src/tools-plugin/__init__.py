@@ -28,6 +28,7 @@ ALL_FAMILIES = [
     "scalp-momentum",
     "dv-zscore-regime",
     "htf-trend-pullback",
+    "technical-basic",
 ]
 ALL_TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
 USD_INSTRUMENTS = ["BTCUSD", "USTEC", "XAUUSD"]
@@ -152,7 +153,7 @@ def quant_backtest_wfo(params: dict) -> str:
         "params": params.get("params") or {},
         "folds": _opt_int(params, "folds", 4),
         "n_trials": _opt_int(params, "n_trials", 1),
-        "limit": min(max(_opt_int(params, "limit", 1500), 160), 3000),
+        "limit": min(max(_opt_int(params, "limit", 20000), 160), 60000),
     }
     return json.dumps(_brain("POST", "/backtest/wfo", payload, timeout=120.0))
 
@@ -402,7 +403,7 @@ TOOL_SPECS = [
                     "params": {"type": "object"},
                     "folds": {"type": "integer", "minimum": 2, "maximum": 8},
                     "n_trials": {"type": "integer", "minimum": 1, "maximum": 500},
-                    "limit": {"type": "integer", "minimum": 160, "maximum": 3000},
+                    "limit": {"type": "integer", "minimum": 160, "maximum": 60000},
                 },
                 "required": ["symbol", "family"],
             },

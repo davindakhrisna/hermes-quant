@@ -127,6 +127,10 @@ func TestDeniesInsufficientFreeMargin(t *testing.T) {
 	if d := Check(s, Order{RiskPct: 0.25, RequiredMargin: 50}); !d.Allow {
 		t.Fatalf("expected allow when margin is comfortable, got %q", d.Reason)
 	}
+	s.MarginFree = 0
+	if d := Check(s, Order{RiskPct: 0.25, RequiredMargin: 50}); d.Allow {
+		t.Fatal("expected fail-closed denial when required margin has no reported free margin")
+	}
 }
 
 func TestWeekendWindowDSTWinterAndSummerUTC(t *testing.T) {

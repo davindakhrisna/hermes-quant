@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import unittest
 
@@ -58,6 +59,10 @@ class WFOTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertTrue(first.data_hash)
         self.assertTrue(first.config_hash)
+        if first.total_oos_n >= 30:
+            self.assertGreater(first.oos_psr, 0.0)
+            self.assertLessEqual(first.oos_psr, 1.0)
+        self.assertTrue(math.isfinite(first.oos_sharpe))
 
     def test_multiple_testing_hurdle_increases_monotonically(self) -> None:
         h1 = multiple_testing_hurdle(0.08, 1)
@@ -91,6 +96,22 @@ class WFOTests(unittest.TestCase):
         passed_weak, reasons_weak = evaluate_wfo_gate(weak_trials, n_trials=50)
         self.assertFalse(passed_weak)
         self.assertTrue(any("hurdle" in r for r in reasons_weak))
+
+    def test_min_psr_gate_is_opt_in_and_uses_candidate_psr(self) -> None:
+        strong = WFOResult(
+            total_oos_n=200,
+            oos_expectancy_r=0.35,
+            oos_profit_factor=1.8,
+            oos_max_dd_r=3.5,
+            oos_psr=0.97,
+            positive_folds=3,
+            positive_fold_ratio=0.75,
+        )
+        passed, reasons = evaluate_wfo_gate(strong, min_psr=0.95)
+        self.assertTrue(passed, reasons)
+        passed, reasons = evaluate_wfo_gate(strong, min_psr=0.99)
+        self.assertFalse(passed)
+        self.assertTrue(any("oos_psr" in r for r in reasons))
 
 
 if __name__ == "__main__":

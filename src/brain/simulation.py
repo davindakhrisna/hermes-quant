@@ -216,6 +216,9 @@ def simulate(
     def force_exit(ts: int) -> bool:
         return schedule_should_flatten(ts, no_weekend, no_overnight)
 
+    replay_guardrails = dict(profile)
+    if max_trades > 0:
+        replay_guardrails["profit_target_pct"] = 0.0
     return run(
         bars,
         strategy,
@@ -230,7 +233,7 @@ def simulate(
         trade_start_ts=start_ts,
         window_end_ts=window_end_ts,
         max_trades=max_trades,
-        guardrails=profile,
+        guardrails=replay_guardrails,
         news_windows=news_windows,
         block_entry_fn=block_entry,
         force_exit_fn=force_exit,

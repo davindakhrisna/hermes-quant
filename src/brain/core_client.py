@@ -90,6 +90,18 @@ def workspaces() -> list[dict]:
     return _request("GET", "/api/workspaces")["workspaces"]
 
 
+def canonical_symbols() -> list[dict]:
+    return _request("GET", "/api/canonical-symbols", timeout=10.0)["symbols"]
+
+
+def gate(workspace_id: int) -> dict:
+    return _request("GET", f"/api/gate?workspace_id={int(workspace_id)}", timeout=15.0)
+
+
+def replay_tests_all() -> list[dict]:
+    return _request("GET", "/api/replay-tests?status=all", timeout=15.0)["replay_tests"]
+
+
 def slots() -> list[dict]:
     return _request("GET", "/api/slots", timeout=15.0)["slots"]
 

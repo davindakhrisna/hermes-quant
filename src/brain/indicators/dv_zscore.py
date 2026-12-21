@@ -76,6 +76,147 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+def dvz_series(
+    bars: Sequence,
+    er_period: int = 20,
+    min_window: int = 10,
+    max_window: int = 60,
+    z_base: float = 1.6,
+    vsi_power: float = 0.8,
+    hv_short: int = 20,
+    hv_long: int = 120,
+    atr_period: int = 14,
+    gap_breaker_atr: float = 3.0,
+    gap_freeze_bars: int = 3,
+) -> dict[str, list]:
+    n = len(bars)
+    z_scores = [0.0] * n
+    thresholds = [2.25] * n
+    regimes = [""] * n
+    gaps = [False] * n
+    decel_long = [False] * n
+    decel_short = [False] * n
+    valid = [False] * n
+    if n == 0:
+        return {
+            "valid": valid,
+            "z_score": z_scores,
+            "threshold": thresholds,
+            "regime": regimes,
+            "gap_breaker": gaps,
+            "decel_long": decel_long,
+            "decel_short": decel_short,
+        }
+    closes = [float(b.close) for b in bars]
+    opens = [float(b.open) for b in bars]
+    highs = [float(b.high) for b in bars]
+    lows = [float(b.low) for b in bars]
+    vols = [max(0.0, float(getattr(b, "volume", 0) or 0)) for b in bars]
+    typical = [(highs[k] + lows[k] + closes[k]) / 3.0 for k in range(n)]
+    atrs = atr_series(bars, atr_period)
+    natrs = [atrs[k] / closes[k] if closes[k] > 0 else 0.0 for k in range(n)]
+    lrs = [0.0] * n
+    for k in range(1, n):
+        if closes[k - 1] > 0 and closes[k] > 0:
+            lrs[k] = math.log(closes[k] / closes[k - 1])
+    absdiff = [0.0] * n
+    for k in range(1, n):
+        absdiff[k] = abs(closes[k] - closes[k - 1])
+    pref_abs = [0.0] * (n + 1)
+    pref_lr = [0.0] * (n + 1)
+    pref_lr2 = [0.0] * (n + 1)
+    pref_natr = [0.0] * (n + 1)
+    for k in range(n):
+        pref_abs[k + 1] = pref_abs[k] + absdiff[k]
+        pref_lr[k + 1] = pref_lr[k] + lrs[k]
+        pref_lr2[k + 1] = pref_lr2[k] + lrs[k] * lrs[k]
+        pref_natr[k + 1] = pref_natr[k] + natrs[k]
+
+    def _hv(end_bar: int, period: int) -> float:
+        if period < 2 or end_bar < period:
+            return 0.0
+        # rets for lrs[end_bar-period+1 .. end_bar]
+        lo = end_bar - period + 1
+        hi = end_bar
+        total = pref_lr[hi + 1] - pref_lr[lo]
+        total2 = pref_lr2[hi + 1] - pref_lr2[lo]
+        mean = total / period
+        var = (total2 - period * mean * mean) / max(1, period - 1)
+        return math.sqrt(max(0.0, var))
+
+    needed = max(er_period + 2, max_window + 1, atr_period + 2)
+    span = max(0, max_window - min_window)
+    for i in range(needed - 1, n):
+        direction = abs(closes[i - 1] - closes[i - 1 - er_period])
+        volatility = pref_abs[i] - pref_abs[i - er_period]
+        if volatility <= 0.0 or not math.isfinite(volatility):
+            er = 0.0
+        else:
+            er = max(0.0, min(1.0, direction / volatility))
+        window = round(max_window - er * span)
+        window = max(min_window, min(max_window, window))
+        start = i - window + 1
+        vol_sum = sum(vols[start : i + 1])
+        if vol_sum > 0.0:
+            mu = sum(typical[k] * vols[k] for k in range(start, i + 1)) / vol_sum
+        else:
+            mu = sum(typical[start : i + 1]) / window
+        if mu <= 0.0 or not math.isfinite(mu):
+            continue
+        variance = sum((closes[k] - mu) ** 2 for k in range(start, i + 1)) / max(
+            1, window - 1
+        )
+        sigma = max(math.sqrt(max(0.0, variance)), 0.005 * mu)
+        z = (closes[i] - mu) / sigma
+        hv_long_eff = min(hv_long, i - 1)
+        hv_short_eff = min(hv_short, max(5, hv_long_eff // 2))
+        hv_fast = _hv(i - 1, hv_short_eff)
+        hv_slow = _hv(i - 1, hv_long_eff)
+        r_hv = hv_fast / hv_slow if hv_slow > 1e-12 else 1.0
+        base_len = min(hv_long, max(atr_period, i))
+        if base_len > 0:
+            baseline = (pref_natr[i] - pref_natr[i - base_len]) / base_len
+        else:
+            baseline = 0.0
+        r_atr = natrs[i - 1] / baseline if baseline > 1e-12 else 1.0
+        vsi = _clamp(0.5 * r_hv + 0.5 * r_atr, 0.2, 5.0)
+        gap_active = False
+        if gap_breaker_atr > 0 and gap_freeze_bars > 0:
+            start_idx = max(1, i + 1 - gap_freeze_bars)
+            for idx in range(start_idx, i + 1):
+                prev_atr = atrs[idx - 1]
+                if (
+                    prev_atr > 0
+                    and abs(opens[idx] - closes[idx - 1]) > gap_breaker_atr * prev_atr
+                ):
+                    gap_active = True
+                    break
+        curr_tr = true_range(closes[i - 1], highs[i], lows[i])
+        prev_tr = (
+            true_range(closes[i - 2], highs[i - 1], lows[i - 1]) if i >= 2 else curr_tr
+        )
+        bar_span = highs[i] - lows[i]
+        close_pos_long = (closes[i] - lows[i]) / bar_span if bar_span > 0 else 0.5
+        close_pos_short = (highs[i] - closes[i]) / bar_span if bar_span > 0 else 0.5
+        tr_decel = curr_tr < prev_tr
+        z_scores[i] = z
+        thresholds[i] = _clamp(z_base * (vsi**vsi_power), 0.75, 2.25)
+        regimes[i] = classify_vsi_regime(vsi, r_atr)
+        gaps[i] = gap_active
+        decel_long[i] = tr_decel or close_pos_long >= 0.30
+        decel_short[i] = tr_decel or close_pos_short >= 0.30
+        valid[i] = True
+    return {
+        "valid": valid,
+        "z_score": z_scores,
+        "threshold": thresholds,
+        "regime": regimes,
+        "gap_breaker": gaps,
+        "decel_long": decel_long,
+        "decel_short": decel_short,
+    }
+
+
 def compute_dv_zscore(
     bars: Sequence,
     er_period: int = 20,

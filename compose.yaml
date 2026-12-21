@@ -134,14 +134,15 @@ services:
     build: ./src/brain
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
-    mem_limit: 224m
-    memswap_limit: 512m
+    mem_limit: 384m
+    memswap_limit: 768m
     logging: *logs
     environment:
       - PORT=8081
       - CORE_URL=http://core:8080
       - QDRANT_URL=http://qdrant:6333
       - BRAIN_RUN_WORKERS=1
+      - OPTIMIZER_INTERVAL=10
       - NEWS_CALENDAR=/app/news/calendar.json
       - NEWS_SOURCE=${NEWS_SOURCE:-forexfactory}
       - NEWS_INTERVAL=${NEWS_INTERVAL:-60}

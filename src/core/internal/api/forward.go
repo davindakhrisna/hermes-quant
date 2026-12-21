@@ -196,7 +196,7 @@ func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`
 		SELECT rt.id, rt.workspace_id, rt.status, rt.created_at, rt.start_bar_ts,
-		       rt.window_end_ts, rt.last_bar_ts, rt.metrics, rt.reasons, rt.error,
+		       rt.window_end_ts, rt.last_bar_ts, rt.finished_at, rt.metrics, rt.reasons, rt.error,
 		       rt.profile_snapshot, w.name, w.clone_of, w.status, c.instrument,
 		       c.broker_symbol, c.timeframe, c.session_start_utc, c.session_end_utc,
 		       c.target_wr, c.target_rr, c.daily_dd_pct, c.strategy_family, c.params
@@ -214,13 +214,13 @@ func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 		var id, workspaceID int64
 		var status, errorText, wsStatus, name, instrument, symbol, timeframe, start, end, family string
 		var createdAt, startBarTs, windowEndTs time.Time
-		var lastBarTs *time.Time
+		var lastBarTs, finishedAt *time.Time
 		var metricsJSON, reasonsJSON, paramsJSON, profileJSON []byte
 		var cloneOf *int64
 		var targetWR, targetRR, dailyDD float64
 		if err := rows.Scan(
 			&id, &workspaceID, &status, &createdAt, &startBarTs, &windowEndTs,
-			&lastBarTs, &metricsJSON, &reasonsJSON, &errorText, &profileJSON,
+			&lastBarTs, &finishedAt, &metricsJSON, &reasonsJSON, &errorText, &profileJSON,
 			&name, &cloneOf, &wsStatus, &instrument, &symbol, &timeframe,
 			&start, &end, &targetWR, &targetRR, &dailyDD, &family, &paramsJSON,
 		); err != nil {
@@ -247,6 +247,9 @@ func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 		}
 		if lastBarTs != nil {
 			item["last_bar_ts"] = lastBarTs.UTC().Format(time.RFC3339)
+		}
+		if finishedAt != nil {
+			item["finished_at"] = finishedAt.UTC().Format(time.RFC3339)
 		}
 		out = append(out, item)
 	}

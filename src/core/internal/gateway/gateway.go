@@ -152,7 +152,7 @@ func (c WorkspaceConfig) Validate() error {
 		return errors.New("gateway: target_rr must be > 0")
 	}
 	switch c.StrategyFamily {
-	case "donchian-breakout", "mean-reversion", "scalp-momentum", "dv-zscore-regime", "htf-trend-pullback":
+	case "donchian-breakout", "mean-reversion", "scalp-momentum", "dv-zscore-regime", "htf-trend-pullback", "technical-basic":
 	default:
 		return fmt.Errorf("gateway: unknown strategy_family %q", c.StrategyFamily)
 	}

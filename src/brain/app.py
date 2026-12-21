@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 import core_client
 import forward
 import news_service
+import optimizer
 import runner
 from backtest.wfo import evaluate_wfo_gate, walk_forward
 from engine import Bar, Costs, run
@@ -469,6 +470,7 @@ def main() -> int:
                 ("runner", runner.main),
                 ("news", news_service.main),
                 ("forward", forward.main),
+                ("optimizer", optimizer.main),
             ]
         )
         supervisor.start()

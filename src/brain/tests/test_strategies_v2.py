@@ -1,4 +1,4 @@
-"""Unit tests for StrategySpec v2, all 5 families, and the 5-fixture validator."""
+"""Unit tests for StrategySpec v2, all 6 families, and the 5-fixture validator."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class StrategyV2AndValidatorTests(unittest.TestCase):
         self.assertFalse(v2.exit.exit_on_reverse)
         self.assertEqual(v2.exit.max_hold_bars, 36)
 
-    def test_all_five_families_pass_5_fixture_validator(self) -> None:
+    def test_all_families_pass_5_fixture_validator(self) -> None:
         for family in ALL_FAMILIES:
             strat = make_strategy({}, family)
             report = validate_strategy(strat)

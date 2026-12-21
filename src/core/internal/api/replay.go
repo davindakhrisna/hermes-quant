@@ -8,12 +8,13 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"hermes-quant/core/internal/history"
 )
 
 func (s *Server) activeSlots(w http.ResponseWriter, r *http.Request) {
@@ -262,93 +263,16 @@ func (s *Server) startReplayBackfill(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) backfillDataset(ctx context.Context, symbol, timeframe string) error {
-	days := 1460
-	if raw := os.Getenv("REPLAY_BACKFILL_DAYS"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			days = parsed
-		}
-	}
-	cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
-	const chunkSize = 5000
-	const upsertSQL = `
-		INSERT INTO bars (symbol, timeframe, ts, open, high, low, close, volume)
-		VALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8)
-		ON CONFLICT (symbol, timeframe, ts) DO UPDATE SET
-		  open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-		  close = EXCLUDED.close, volume = EXCLUDED.volume`
-	startPos := 1
-	total := 0
-	for chunk := 0; chunk < 200; chunk++ {
-		bars, err := s.market.BarsFrom(ctx, symbol, timeframe, chunkSize, false, startPos)
-		if err != nil {
-			if total > 0 {
-				log.Printf("replay backfill %s/%s stopped at available history (start_pos=%d): %v", symbol, timeframe, startPos, err)
-				break
-			}
-			return fmt.Errorf("bridge chunk start_pos=%d: %w", startPos, err)
-		}
-		if len(bars) == 0 {
-			break
-		}
-		batch := &pgx.Batch{}
-		var oldest int64
-		for i, b := range bars {
-			if i == 0 || b.TS < oldest {
-				oldest = b.TS
-			}
-			batch.Queue(upsertSQL, symbol, timeframe, b.TS, b.Open, b.High, b.Low, b.Close, b.Volume)
-		}
-		br := s.pool.SendBatch(ctx, batch)
-		for range bars {
-			if _, err := br.Exec(); err != nil {
-				_ = br.Close()
-				return err
-			}
-		}
-		if err := br.Close(); err != nil {
-			return err
-		}
-		total += len(bars)
-		log.Printf("replay backfill %s/%s chunk=%d bars=%d oldest=%s", symbol, timeframe, chunk, len(bars), time.Unix(oldest, 0).UTC().Format(time.RFC3339))
-		if time.Unix(oldest, 0).UTC().Before(cutoff) || len(bars) < chunkSize {
-			break
-		}
-		startPos += len(bars)
-	}
-	var minTS, maxTS time.Time
-	var count int
-	if err := s.pool.QueryRow(ctx, `
-		SELECT min(ts), max(ts), count(*) FROM bars WHERE symbol = $1 AND timeframe = $2`,
-		symbol, timeframe).Scan(&minTS, &maxTS, &count); err != nil {
+	resolved, err := s.resolveSymbol(ctx, symbol)
+	if err != nil {
 		return err
 	}
-	if count == 0 {
-		return errors.New("no bars available after backfill")
-	}
-	// 1 year of research history before the 3-year replay runway; if the broker
-	// has less depth, keep a 90-day research history before the replay cursor
-	// (enough for M15/H1 research while leaving the remaining bars as replay).
-	cursor := maxTS.Add(-3 * 365 * 24 * time.Hour)
-	minResearch := minTS.Add(90 * 24 * time.Hour)
-	if cursor.Before(minResearch) {
-		cursor = minResearch.Truncate(time.Minute)
-	}
-	if !cursor.Before(maxTS) {
-		return errors.New("insufficient bar history for replay cursor")
-	}
-	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO replay_cursors (symbol, timeframe, replay_cursor_ts, realtime_cursor_ts)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (symbol, timeframe) DO NOTHING`,
-		symbol, timeframe, cursor, maxTS); err != nil {
+	count, cursor, err := history.Backfill(ctx, s.pool, s.market, resolved, timeframe)
+	if err != nil {
 		return err
 	}
-	log.Printf("replay backfill %s/%s done bars=%d range=%s..%s cursor=%s",
-		symbol, timeframe, count,
-		minTS.UTC().Format(time.RFC3339), maxTS.UTC().Format(time.RFC3339),
-		cursor.UTC().Format(time.RFC3339))
 	backfillState.Lock()
-	backfillState.message = fmt.Sprintf("%s/%s ready: %d bars, cursor=%s", symbol, timeframe, count, cursor.UTC().Format(time.RFC3339))
+	backfillState.message = fmt.Sprintf("%s/%s ready: %d bars, cursor=%s", resolved, timeframe, count, cursor.UTC().Format(time.RFC3339))
 	backfillState.Unlock()
 	return nil
 }
@@ -393,6 +317,12 @@ func (s *Server) replayBars(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("api: symbol and timeframe are required"))
 		return
 	}
+	resolved, err := s.resolveSymbol(r.Context(), symbol)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	symbol = resolved
 	from, err := parseEpochOrRFC3339(r.URL.Query().Get("from"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -455,17 +385,23 @@ func (s *Server) researchBars(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("api: symbol and timeframe are required"))
 		return
 	}
+	resolved, err := s.resolveSymbol(r.Context(), symbol)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	symbol = resolved
 	limit := 1500
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 0 || parsed > 5000 {
-			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..5000"))
+		if err != nil || parsed <= 0 || parsed > 60000 {
+			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..60000"))
 			return
 		}
 		limit = parsed
 	}
 	var cursor time.Time
-	err := s.pool.QueryRow(r.Context(), `
+	err = s.pool.QueryRow(r.Context(), `
 		SELECT replay_cursor_ts FROM replay_cursors
 		WHERE symbol = $1 AND timeframe = $2`, symbol, timeframe).Scan(&cursor)
 	if err != nil {

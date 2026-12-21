@@ -80,6 +80,17 @@ def ema_last(closes: Sequence[float], period: int) -> float:
     return val
 
 
+def ema_last_at(bars: Sequence, index: int, period: int) -> float:
+    if period < 1 or index + 1 < period + 1:
+        return 0.0
+    start = max(0, index + 1 - period * 3)
+    weight = 2.0 / (period + 1)
+    value = sum(float(bars[k].close) for k in range(start, start + period)) / period
+    for k in range(start + period, index + 1):
+        value = float(bars[k].close) * weight + value * (1.0 - weight)
+    return value
+
+
 def kaufman_er(closes: Sequence[float], period: int = 20) -> float:
     """Kaufman Efficiency Ratio in [0.0, 1.0]: 1 = pure trend, 0 = pure chop."""
     if period < 2 or len(closes) <= period:

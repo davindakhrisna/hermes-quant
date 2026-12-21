@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -42,6 +44,7 @@ type Syncer struct {
 	pool   *pgxpool.Pool
 	client *market.Client
 	killDD float64
+	mu     sync.Mutex
 }
 
 func New(pool *pgxpool.Pool, client *market.Client, killDD float64) *Syncer {
@@ -69,6 +72,8 @@ func (s *Syncer) Run(ctx context.Context, interval time.Duration) {
 // SyncOnce mirrors broker equity into Postgres and trips the kill switch when
 // the day drawdown crosses the configured limit. It is idempotent.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	acc, err := s.client.Account(ctx)
 	if err != nil {
 		return err
@@ -79,17 +84,37 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	now := time.Now().UTC()
 
 	var halted bool
-	var dayStart, weekStart, peak float64
+	var dayStart, weekStart, peak, prevBalance float64
 	var initialEquity *float64
+	var flowCursor *int64
 	var dayAt, weekAt *time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT halted, initial_equity, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity
+	if err := s.pool.QueryRow(ctx, `SELECT halted, initial_equity, day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity, balance, flow_cursor_ticket
 		FROM accounts WHERE id = 1`).
-		Scan(&halted, &initialEquity, &dayStart, &dayAt, &weekStart, &weekAt, &peak); err != nil {
+		Scan(&halted, &initialEquity, &dayStart, &dayAt, &weekStart, &weekAt, &peak, &prevBalance, &flowCursor); err != nil {
 		return err
 	}
 	initEq := acc.Equity
 	if initialEquity != nil && *initialEquity > 0 {
 		initEq = *initialEquity
+	}
+	if flowCursor == nil || math.Abs(acc.Balance-prevBalance) > 0.005 {
+		deals, err := s.client.Deals(ctx, flowLookbackDays)
+		if err != nil {
+			return fmt.Errorf("account: reading capital-flow deals: %w", err)
+		}
+		if flowCursor == nil {
+			cursor := MaxDealTicket(deals)
+			flowCursor = &cursor
+		} else {
+			flow, next := ExternalFlows(deals, *flowCursor)
+			if next > *flowCursor {
+				*flowCursor = next
+			}
+			if flow != 0 {
+				initEq, dayStart, weekStart, peak = AdjustBaselines(initEq, dayStart, weekStart, peak, flow)
+				log.Printf("account: external capital flow %.2f adjusted drawdown baselines", flow)
+			}
+		}
 	}
 
 	var sessionStart string
@@ -123,20 +148,22 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if dayRolled {
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
 			currency = COALESCE(NULLIF($3, ''), currency),
-			initial_equity = COALESCE(initial_equity, $1),
+			initial_equity = $9,
 			day_start_equity = $4, day_start_at = $5, day_pnl = 0,
-			week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
-			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
+			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
+			flow_cursor_ticket = $10 WHERE id = 1`,
+			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor); err != nil {
 			return err
 		}
 	} else {
 		// Do not clobber day_pnl updated concurrently by RecordCloseWithCosts.
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
 			currency = COALESCE(NULLIF($3, ''), currency),
-			initial_equity = COALESCE(initial_equity, $1),
+			initial_equity = $9,
 			day_start_equity = $4, day_start_at = $5,
-			week_start_equity = $6, week_start_at = $7, peak_equity = $8 WHERE id = 1`,
-			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak); err != nil {
+			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
+			flow_cursor_ticket = $10 WHERE id = 1`,
+			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor); err != nil {
 			return err
 		}
 	}

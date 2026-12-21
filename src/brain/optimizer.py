@@ -1,0 +1,573 @@
+"""Deterministic strategy optimizer that seeds and refreshes canonical slots."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import core_client
+import simulation
+from engine import Bar, Costs
+
+INTERVAL_SECONDS = float(os.environ.get("OPTIMIZER_INTERVAL", "20"))
+WINDOW_SECONDS = 180 * 24 * 3600
+WARMUP_BARS = 3000
+
+CANDIDATE_LIBRARY = [
+    {
+        "period": 8,
+        "z_entry": 2.0,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 400,
+        "session": "12:00-20:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 200,
+        "session": "13:00-21:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 2.0,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 2.0,
+        "trend_ema": 100,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 1.5},
+    },
+    {
+        "period": 10,
+        "z_entry": 2.0,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 100,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 200,
+        "session": "12:00-20:00",
+        "exit": {"stop_atr": 2.0, "reward_ratio": 1.5},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 0,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 2.0,
+        "trend_ema": 200,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 10,
+        "z_entry": 2.0,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.8,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 100,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 0,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 10,
+        "z_entry": 2.0,
+        "trend_ema": 400,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 200,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 200,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 0,
+        "session": "12:00-20:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 0,
+        "session": "13:00-21:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 0,
+        "session": "13:00-21:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 200,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.5,
+        "trend_ema": 100,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 0,
+        "session": "12:00-20:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 0,
+        "session": "13:00-21:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 0,
+        "session": "12:00-20:00",
+        "exit": {"stop_atr": 2.0, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 100,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 8,
+        "z_entry": 1.8,
+        "trend_ema": 400,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 5,
+        "z_entry": 1.8,
+        "trend_ema": 400,
+        "atr_ratio_cap": 1.2,
+        "session": "12:00-20:00",
+        "exit": {"stop_atr": 1.5, "reward_ratio": 2.0},
+    },
+    {
+        "period": 8,
+        "z_entry": 2.0,
+        "trend_ema": 0,
+        "exit": {"stop_atr": 1.5, "reward_ratio": 1.5},
+    },
+    {
+        "period": 10,
+        "z_entry": 2.5,
+        "rsi_buy_max": 35.0,
+        "rsi_sell_min": 65.0,
+        "atr_ratio_cap": 1.2,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+    {
+        "period": 10,
+        "z_entry": 2.5,
+        "rsi_buy_max": 35.0,
+        "rsi_sell_min": 65.0,
+        "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
+    },
+]
+
+
+def _thresholds(settings: dict) -> dict:
+    return {
+        "n": int(settings.get("gate_target_trades") or 200),
+        "exp": float(settings.get("gate_min_expectancy_r") or 0.0),
+        "pf": float(settings.get("gate_min_profit_factor") or 0.0),
+        "dd": float(settings.get("gate_max_drawdown_r") or 1e9),
+        "last50": float(settings.get("gate_min_last50_r") or 0.0),
+    }
+
+
+def _profile(settings: dict) -> dict:
+    return {
+        "profile": settings.get("profile", "custom"),
+        "max_risk_pct": float(settings.get("max_risk_pct") or 0.5),
+        "daily_dd_pct": float(settings.get("daily_dd_pct") or 3.0),
+        "weekly_dd_pct": float(settings.get("weekly_dd_pct") or 8.0),
+        "kill_dd_pct": float(settings.get("kill_dd_pct") or 20.0),
+        "max_positions": int(settings.get("max_positions") or 1),
+        "max_consec_losses": int(settings.get("max_consec_losses") or 0),
+        "dd_mode": settings.get("dd_mode", "trailing"),
+        "profit_target_pct": 0.0,
+        "no_weekend_holding": False,
+        "no_overnight_holding": False,
+        "gate_target_trades": int(settings.get("gate_target_trades") or 200),
+        "gate_min_expectancy_r": _thresholds(settings)["exp"],
+        "gate_min_profit_factor": _thresholds(settings)["pf"],
+        "gate_max_drawdown_r": _thresholds(settings)["dd"],
+        "gate_min_last50_r": _thresholds(settings)["last50"],
+    }
+
+
+def _metrics(rs: list[float]) -> dict:
+    n = len(rs)
+    if n == 0:
+        return {"n": 0, "exp": 0.0, "pf": 0.0, "dd": 0.0, "last50": 0.0, "wr": 0.0}
+    wins = sum(r for r in rs if r > 0)
+    losses = -sum(r for r in rs if r < 0)
+    eq = 0.0
+    peak = 0.0
+    dd = 0.0
+    for r in rs:
+        eq += r
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+    tail = rs[-50:]
+    return {
+        "n": n,
+        "exp": sum(rs) / n,
+        "pf": wins / losses if losses > 0 else 99.0,
+        "dd": dd,
+        "last50": sum(tail) / len(tail),
+        "wr": 100.0 * sum(1 for r in rs if r > 0) / n,
+    }
+
+
+def _passed(m: dict, th: dict) -> bool:
+    return (
+        m["n"] >= th["n"]
+        and m["exp"] >= th["exp"]
+        and m["pf"] >= th["pf"]
+        and m["dd"] <= th["dd"]
+        and m["last50"] >= th["last50"]
+    )
+
+
+def _costs_for(symbol: str, info: dict) -> Costs:
+    spread = 0.0
+    try:
+        tick = core_client.price(symbol)
+        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
+    except (OSError, ValueError, KeyError, RuntimeError):
+        spread = 0.0
+    tick_size = float(info.get("tick_size") or 0.0)
+    tick_value = float(info.get("tick_value") or 0.0)
+    return Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+
+
+def _bars(rows: list[dict]) -> list[Bar]:
+    return [
+        Bar(
+            ts=int(r["ts"]),
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+            volume=int(r.get("volume") or 0),
+        )
+        for r in rows
+    ]
+
+
+def _windows(symbol: str, bars: list[Bar], timeframe: str) -> list[dict]:
+    if len(bars) < 200:
+        return []
+    end_ts = bars[-1].ts
+    out = []
+    for slot in range(2):
+        end = end_ts - slot * WINDOW_SECONDS
+        start = end - WINDOW_SECONDS
+        idx_end = next((i for i, b in enumerate(bars) if b.ts > end), len(bars))
+        idx = next((i for i, b in enumerate(bars) if b.ts > start), idx_end)
+        if idx_end - idx < 100:
+            continue
+        window = bars[max(0, idx - WARMUP_BARS) : idx_end]
+        try:
+            events = core_client.news_events(max(0, start - 7200), end + 7200)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            events = []
+        out.append(
+            {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "start": start,
+                "end": end,
+                "bars": window,
+                "news": simulation.news_blackout_windows(events, window),
+            }
+        )
+    return out
+
+
+def _evaluate_candidate(
+    candidate: dict,
+    windows: list[dict],
+    costs: Costs,
+    settings: dict,
+    profile: dict,
+    th: dict,
+) -> tuple[float, list[dict]]:
+    session = str(candidate.get("session") or "")
+    if "-" in session:
+        start, end = session.split("-", 1)
+    else:
+        start, end = "", ""
+    params = {k: v for k, v in candidate.items() if k != "session"}
+    params["risk_pct"] = 0.25
+    workspace = {
+        "symbol": "symbol",
+        "timeframe": "M15",
+        "instrument": "XAUUSD",
+        "strategy_family": "mean-reversion",
+        "params": params,
+        "session_start_utc": start,
+        "session_end_utc": end,
+    }
+    results = []
+    for win in windows:
+        ws = dict(workspace)
+        ws["symbol"] = win["symbol"]
+        ws["timeframe"] = win["timeframe"]
+        res = simulation.simulate(
+            ws,
+            profile,
+            win["bars"],
+            costs,
+            start_ts=win["start"],
+            window_end_ts=win["end"],
+            max_trades=th["n"],
+            news_windows=win["news"],
+            initial_equity=10_000.0,
+            ignore_weekend_holding=True,
+            ignore_overnight_holding=True,
+        )
+        rs = [t.r_multiple for t in res.trades if t.entry_ts > win["start"]]
+        results.append(_metrics(rs))
+    if not results:
+        return -1e9, []
+    recent = results[0]
+    avg_exp = sum(m["exp"] for m in results) / len(results)
+    avg_pf = sum(min(m["pf"], 3.0) for m in results) / len(results)
+    avg_dd = sum(m["dd"] for m in results) / len(results)
+    pass_count = sum(1 for m in results if _passed(m, th))
+    sample_gap = max(0, th["n"] - recent["n"])
+    score = (
+        pass_count * 100.0
+        + (50.0 if _passed(recent, th) else 0.0)
+        + recent["exp"] * 20.0
+        + avg_exp * 10.0
+        + avg_pf * 3.0
+        - avg_dd * 0.2
+        - recent["dd"] * 0.1
+        - sample_gap * 0.5
+    )
+    if recent["last50"] < th["last50"]:
+        score -= 20.0
+    return score, results
+
+
+def _active_workspaces(canonical: str, workspaces: list[dict]) -> list[dict]:
+    return [
+        w
+        for w in workspaces
+        if str(w.get("instrument") or "").upper() == canonical
+        and w.get("status") in ("draft", "paper", "live")
+    ]
+
+
+def _pending_replay(symbol: str) -> bool:
+    try:
+        tests = core_client.replay_tests()
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return False
+    for test in tests:
+        ws = test.get("workspace") or {}
+        if str(ws.get("symbol") or "") == symbol:
+            return True
+    return False
+
+
+def poll_once() -> int:
+    try:
+        symbols = core_client.canonical_symbols()
+        workspaces = core_client.workspaces()
+        settings = core_client.settings()
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"optimizer: core unavailable ({exc})", flush=True)
+        return 0
+    th = _thresholds(settings)
+    profile = _profile(settings)
+    created = 0
+    for info in symbols:
+        canonical = str(info.get("canonical") or "").upper()
+        symbol = str(info.get("broker_symbol") or "")
+        if not info.get("resolved") or not canonical or not symbol:
+            print(f"optimizer: {canonical or '?'} unresolved, skipping", flush=True)
+            continue
+        active = _active_workspaces(canonical, workspaces)
+        if any(w.get("status") == "live" for w in active):
+            continue
+        if _pending_replay(symbol):
+            continue
+        need_candidate = True
+        for ws in active:
+            if ws.get("status") == "draft":
+                need_candidate = False
+                break
+            if ws.get("status") == "paper":
+                try:
+                    verdict = core_client.gate(int(ws["id"]))
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    verdict = {}
+                if verdict.get("pass"):
+                    need_candidate = False
+                    break
+        if not need_candidate:
+            continue
+        try:
+            rows = core_client.research_bars(canonical, "M15", 45000)
+            if len(rows) < 500:
+                print(
+                    f"optimizer: {canonical} research bars insufficient ({len(rows)})",
+                    flush=True,
+                )
+                continue
+            bars = _bars(rows)
+            windows = _windows(canonical, bars, "M15")
+            if not windows:
+                print(
+                    f"optimizer: {canonical} no replay-sized research windows",
+                    flush=True,
+                )
+                continue
+            costs = _costs_for(symbol, info)
+            best = None
+            for candidate in CANDIDATE_LIBRARY:
+                score, results = _evaluate_candidate(
+                    candidate, windows, costs, settings, profile, th
+                )
+                if best is None or score > best[0]:
+                    best = (score, candidate, results)
+            if best is None:
+                continue
+            score, candidate, results = best
+            trial = int(time.time())
+            day = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+            config = {
+                "instrument": canonical,
+                "broker_symbol": symbol,
+                "timeframe": "M15",
+                "session_start_utc": "00:00",
+                "session_end_utc": "23:59",
+                "target_wr": 60.0,
+                "target_rr": 2.0,
+                "daily_dd_pct": min(3.0, float(settings.get("daily_dd_pct") or 3.0)),
+                "strategy_family": "mean-reversion",
+                "params": {
+                    **{k: v for k, v in candidate.items() if k != "session"},
+                    "risk_pct": 0.25,
+                    "optimizer_trial": trial,
+                },
+            }
+            session = str(candidate.get("session") or "")
+            if "-" in session:
+                config["session_start_utc"], config["session_end_utc"] = session.split(
+                    "-", 1
+                )
+            body = {
+                "name": f"auto-{canonical.lower()}-{day}",
+                "created_by": "auto-optimizer",
+                "auto_generated": True,
+                "config": config,
+            }
+            result = core_client._request("POST", "/api/workspaces", body, timeout=30.0)
+            created += 1
+            recent = results[0]
+            print(
+                f"optimizer: created workspace #{result.get('id')} {canonical} "
+                f"score={score:.2f} research n={recent['n']} exp={recent['exp']:+.3f} "
+                f"pf={recent['pf']:.2f} dd={recent['dd']:.1f}",
+                flush=True,
+            )
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+            print(f"optimizer: {canonical} skipped ({exc})", flush=True)
+    return created
+
+
+def main(stop_event: threading.Event | None = None, on_heartbeat=None) -> int:
+    last_success = 0.0
+    while not (stop_event and stop_event.is_set()):
+        if on_heartbeat is not None:
+            on_heartbeat()
+        try:
+            if time.time() - last_success >= INTERVAL_SECONDS:
+                poll_once()
+                last_success = time.time()
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+            print(f"optimizer: poll skipped ({exc})", flush=True)
+        if stop_event is not None:
+            if stop_event.wait(5.0):
+                break
+        else:
+            time.sleep(5.0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

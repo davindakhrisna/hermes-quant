@@ -16,6 +16,7 @@ import (
 	"hermes-quant/core/internal/api"
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/gateway"
+	"hermes-quant/core/internal/history"
 	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/monitor"
 	"hermes-quant/core/internal/recorder"
@@ -76,6 +77,7 @@ func main() {
 		syncFn = sync.SyncOnce
 		go sync.Run(runCtx, 30*time.Second)
 		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 10*time.Second)
+		go history.Bootstrap(runCtx, st.Pool, marketClient, nil)
 	}
 	go gw.RunForwardLifecycle(runCtx, 30*time.Second)
 

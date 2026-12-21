@@ -1,6 +1,11 @@
 """StrategySpec v2, family implementations, and 5-fixture validator."""
 
-from strategies.families import ALL_FAMILIES, DVZScoreRegime, HTFTrendPullback
+from strategies.families import (
+    ALL_FAMILIES,
+    DVZScoreRegime,
+    HTFTrendPullback,
+    TechnicalBasic,
+)
 from strategies.spec import (
     ExitSpec,
     RegimeFilterSpec,
@@ -16,6 +21,7 @@ __all__ = [
     "HTFTrendPullback",
     "RegimeFilterSpec",
     "StrategySpec",
+    "TechnicalBasic",
     "ValidationReport",
     "parse_strategy_spec",
     "synthetic_fixtures",

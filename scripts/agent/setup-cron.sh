@@ -8,7 +8,7 @@ ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
 HERMES_BIN="/opt/hermes/.venv/bin/hermes"
 RSI_MODEL="${RSI_MODEL:-deepseek-v4.1-flash}"
 RSI_PROVIDER="${RSI_PROVIDER:-opencode-go}"
-RSI_REASONING_EFFORT="${RSI_REASONING_EFFORT:-high}"
+RSI_REASONING_EFFORT="${RSI_REASONING_EFFORT_OVERRIDE:-max}"
 
 if docker compose version >/dev/null 2>&1; then
 	DC=(docker compose)
@@ -31,8 +31,10 @@ for _ in $(seq 1 15); do
 	sleep 2
 done
 
+RSI_PROMPT="Call quant_rsi_pending with min_sample=15. If pending is false, stop immediately and reply 'NOOP: <reason>'. If pending is true (including failed historical replay diagnostics with no live workspace), execute the strategy-architect workflow: classify operational cost vs strategy mismatch from gross vs net diagnostics, recall falsification lessons, design a StrategySpec v2 candidate for the Canonical instrument (XAUUSD/USTEC/BTCUSD), run quant_backtest_wfo + perturbation check, audit with risk-auditor, and call quant_propose_draft ONLY when risk-auditor returns PASS. Use only aggregate diagnostics and research bars up to the cursor; never request raw holdout trades or bars. Optimize net expectancy/PF and drawdown sample-by-sample; treat 60% WR at 1:2 as an aspirational ceiling, not a guarantee. Never activate workspaces or place orders."
+
 if ! grep -q "quant-rsi-cycle" <<<"$existing"; then
-	run_hermes cron create "30m" \
+	run_hermes cron create "10m" \
 		--name "quant-rsi-cycle" \
 		--deliver local \
 		--catch-up off \
@@ -44,7 +46,7 @@ if ! grep -q "quant-rsi-cycle" <<<"$existing"; then
 		--skill strategy-architect \
 		--skill risk-auditor \
 		--skill usd-instrument-playbooks \
-		"Call quant_rsi_pending with min_sample=15 (Phased RSI Ladder: 15->35->75->120->160->200). If pending is false, stop immediately and reply 'NOOP: <reason>'. If pending is true, execute the full strategy-architect workflow (diagnosis, falsification recall, StrategySpec v2 hypothesis targeting WR/RR + positive R-expectancy, quant_backtest_wfo + 15% perturbation check), then audit with risk-auditor, and call quant_propose_draft ONLY when risk-auditor returns PASS. Never activate workspaces or place orders."
+		"$RSI_PROMPT"
 	echo "setup-cron: created quant-rsi-cycle"
 else
 	echo "setup-cron: quant-rsi-cycle already exists"
@@ -71,9 +73,10 @@ fi
 # code_execution, browser, or cronjob tools — Hard Invariants #3 & #8).
 rsi_id="$(
 	"${DC[@]}" --profile hermes --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
-		/opt/hermes/.venv/bin/python - "$RSI_MODEL" "$RSI_PROVIDER" "$RSI_REASONING_EFFORT" <<'PY'
+		/opt/hermes/.venv/bin/python - "$RSI_MODEL" "$RSI_PROVIDER" "$RSI_REASONING_EFFORT" "$RSI_PROMPT" <<'PY'
 import json, pathlib, sys
-rsi_model, rsi_provider, rsi_effort = sys.argv[1:4]
+from datetime import UTC, datetime, timedelta
+rsi_model, rsi_provider, rsi_effort, rsi_prompt = sys.argv[1:5]
 p = pathlib.Path("/opt/data/cron/jobs.json")
 if not p.exists():
     raise SystemExit(0)
@@ -91,18 +94,25 @@ for job in data.get("jobs", []):
         job["enabled_toolsets"] = want
         changed = True
     if name == "quant-rsi-cycle":
+        schedule = job.get("schedule") or {}
+        if schedule.get("minutes") != 10:
+            job["schedule"] = {"kind": "interval", "minutes": 10, "display": "every 10m"}
+            job["schedule_display"] = "every 10m"
+            job["next_run_at"] = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+            changed = True
+        if job.get("prompt") != rsi_prompt:
+            job["prompt"] = rsi_prompt
+            changed = True
         if (
             job.get("model") != rsi_model
             or job.get("provider") != rsi_provider
             or job.get("reasoning_effort") != rsi_effort
         ):
-            rsi_job_id = str(job.get("id", ""))
-        if "min_sample=30" in str(job.get("prompt", "")):
-            job["prompt"] = str(job.get("prompt")).replace(
-                "min_sample=30",
-                "min_sample=15 (Phased RSI Ladder: 15->35->75->120->160->200)",
-            )
+            job["model"] = rsi_model
+            job["provider"] = rsi_provider
+            job["reasoning_effort"] = rsi_effort
             changed = True
+            rsi_job_id = str(job.get("id", ""))
 if changed:
     p.write_text(json.dumps(data, indent=2) + "\n")
 if rsi_job_id:

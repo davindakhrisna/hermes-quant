@@ -41,6 +41,7 @@
           nodejs_22
           pnpm
           biome
+          playwright-driver
 
           # engine/ and scripts/ are shell.
           shellcheck
