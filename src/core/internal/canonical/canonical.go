@@ -233,19 +233,22 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 	return nil
 }
 
-func SetManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client, canonicalName, brokerSymbol string) error {
-	canonicalName = strings.ToUpper(strings.TrimSpace(canonicalName))
-	brokerSymbol = strings.TrimSpace(brokerSymbol)
-	valid := false
-	for _, name := range Symbols {
-		if name == canonicalName {
-			valid = true
-			break
+func normalizeCanonicalName(value string) (string, error) {
+	name := strings.ToUpper(strings.TrimSpace(value))
+	for _, symbol := range Symbols {
+		if symbol == name {
+			return name, nil
 		}
 	}
-	if !valid {
-		return fmt.Errorf("canonical: unsupported canonical symbol %q", canonicalName)
+	return "", fmt.Errorf("canonical: unsupported canonical symbol %q", value)
+}
+
+func SetManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client, canonicalName, brokerSymbol string) error {
+	canonicalName, err := normalizeCanonicalName(canonicalName)
+	if err != nil {
+		return err
 	}
+	brokerSymbol = strings.TrimSpace(brokerSymbol)
 	if brokerSymbol == "" {
 		return errors.New("canonical: broker_symbol is required")
 	}
@@ -286,7 +289,10 @@ func SetManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client, c
 }
 
 func ClearManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client, canonicalName string) error {
-	canonicalName = strings.ToUpper(strings.TrimSpace(canonicalName))
+	canonicalName, err := normalizeCanonicalName(canonicalName)
+	if err != nil {
+		return err
+	}
 	if _, err := pool.Exec(ctx, `
 		UPDATE canonical_symbols SET manual = FALSE, updated_at = now()
 		WHERE canonical = $1`, canonicalName); err != nil {

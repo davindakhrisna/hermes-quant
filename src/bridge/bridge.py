@@ -129,10 +129,10 @@ def _to_utc_epoch(
         dst_zone = _BROKER_DST_ZONE
     offset = int(offset_seconds)
     if dst_zone is not None:
-        standard_utc = datetime.fromtimestamp(ts - offset, UTC)
-        dst = standard_utc.astimezone(dst_zone).dst()
-        if dst is not None:
-            offset += int(dst.total_seconds())
+        dst_utc = ts - (offset + 3600)
+        dst = datetime.fromtimestamp(dst_utc, UTC).astimezone(dst_zone).dst()
+        if dst is not None and dst.total_seconds() > 0:
+            return dst_utc
     return ts - offset
 
 

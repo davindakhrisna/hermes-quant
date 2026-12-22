@@ -1,6 +1,7 @@
 package canonical
 
 import (
+	"context"
 	"testing"
 
 	"hermes-quant/core/internal/market"
@@ -83,5 +84,25 @@ func TestResolveNDX100BrokerSymbol(t *testing.T) {
 	got, ok := resolve("USTEC", symbols)
 	if !ok || got.Name != "NDX100" {
 		t.Fatalf("resolve(USTEC) = %q/%v, want NDX100", got.Name, ok)
+	}
+}
+
+func TestManualOverrideValidation(t *testing.T) {
+	ctx := context.Background()
+	if err := SetManual(ctx, nil, nil, "BAD", "XAUUSD"); err == nil {
+		t.Fatal("SetManual accepted unsupported canonical name")
+	}
+	if err := SetManual(ctx, nil, nil, "XAUUSD", "   "); err == nil {
+		t.Fatal("SetManual accepted empty broker symbol")
+	}
+	if err := SetManual(ctx, nil, nil, "XAUUSD", "XAUUSD"); err == nil {
+		t.Fatal("SetManual accepted nil broker client")
+	}
+	if err := ClearManual(ctx, nil, nil, "BAD"); err == nil {
+		t.Fatal("ClearManual accepted unsupported canonical name")
+	}
+	name, err := normalizeCanonicalName("  xauusd ")
+	if err != nil || name != "XAUUSD" {
+		t.Fatalf("normalizeCanonicalName = %q/%v, want XAUUSD", name, err)
 	}
 }

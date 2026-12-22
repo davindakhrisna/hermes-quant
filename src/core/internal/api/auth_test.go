@@ -23,6 +23,8 @@ func TestAdminTokenEnforcedOnHumanOnlyRoutes(t *testing.T) {
 		{http.MethodDelete, "/api/workspaces/2", ``},
 		{http.MethodPost, "/api/positions/close-all", `{}`},
 		{http.MethodPost, "/api/resume", `{}`},
+		{http.MethodPost, "/api/broker/settings", `{"trading_mode":"NORMAL"}`},
+		{http.MethodPost, "/api/canonical-symbols/XAUUSD", `{"broker_symbol":"XAUUSD"}`},
 	}
 	for _, rt := range routes {
 		req := httptest.NewRequest(rt.method, rt.path, bytes.NewBufferString(rt.body))

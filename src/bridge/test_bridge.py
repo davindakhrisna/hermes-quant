@@ -120,6 +120,27 @@ class BridgeTests(unittest.TestCase):
             int(datetime(2026, 7, 24, 3, 0, tzinfo=UTC).timestamp()),
         )
 
+    @unittest.mock.patch.object(bridge, "BROKER_TZ_OFFSET_SECONDS", 7200)
+    @unittest.mock.patch.object(
+        bridge, "_BROKER_DST_ZONE", ZoneInfo("America/New_York")
+    )
+    def test_broker_time_dst_boundaries(self) -> None:
+        def wall(year: int, month: int, day: int, hour: int, minute: int) -> int:
+            return int(datetime(year, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+        def utc(year: int, month: int, day: int, hour: int, minute: int) -> int:
+            return int(datetime(year, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+        cases = [
+            (wall(2026, 11, 1, 7, 30), utc(2026, 11, 1, 4, 30)),
+            (wall(2026, 11, 1, 8, 30), utc(2026, 11, 1, 5, 30)),
+            (wall(2026, 11, 1, 9, 30), utc(2026, 11, 1, 7, 30)),
+            (wall(2026, 3, 8, 8, 30), utc(2026, 3, 8, 6, 30)),
+            (wall(2026, 3, 8, 10, 30), utc(2026, 3, 8, 7, 30)),
+        ]
+        for raw, want in cases:
+            self.assertEqual(bridge._to_utc_epoch(raw), want)
+
     def test_request_broker_time_and_trading_mode_headers(self) -> None:
         offset, zone = bridge._request_broker_time(
             {
