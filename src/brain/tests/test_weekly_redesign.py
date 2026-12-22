@@ -6,6 +6,7 @@ from unittest import mock
 
 import optimizer
 from engine import Bar, Costs, Result, Trade, run
+from forward import _run_paper_track
 from strategies import ALL_FAMILIES, parse_strategy_spec
 from strategy import make_strategy
 
@@ -230,6 +231,89 @@ class StrategySpecDailyCapTests(unittest.TestCase):
                 bar.volume,
             )
         self.assertEqual(signals[:cut], strategy.signals(mutated)[:cut])
+
+
+class PaperTrackScheduleTests(unittest.TestCase):
+    def test_paper_track_honors_weekend_guardrail(self) -> None:
+        saturday = int(datetime(2026, 12, 19, 12, 0, tzinfo=UTC).timestamp())
+        rows = [
+            {
+                "ts": saturday + i * 900,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "volume": 1,
+            }
+            for i in range(12)
+        ]
+
+        class FakeCore:
+            recorded: list
+
+            def __init__(self) -> None:
+                self.recorded = []
+
+            def replay_bars(self, *_args, **_kwargs):
+                return rows
+
+            def news_events(self, *_args, **_kwargs):
+                return []
+
+            def macro_history(self, *_args, **_kwargs):
+                return []
+
+            def price(self, _symbol):
+                return {"bid": 99.9, "ask": 100.0}
+
+            def symbol(self, _symbol):
+                return {
+                    "tick_size": 0.01,
+                    "tick_value": 0.01,
+                    "swap_long": 0,
+                    "swap_short": 0,
+                }
+
+            def record_paper_result(self, *args):
+                self.recorded.append(args)
+                return {}
+
+        track = {
+            "id": 9,
+            "start_bar_ts": datetime.fromtimestamp(saturday - 3600, tz=UTC).isoformat(),
+            "initial_equity": 10_000.0,
+            "workspace": {
+                "symbol": "XAUUSD",
+                "timeframe": "M15",
+                "instrument": "XAUUSD",
+                "strategy_family": "donchian-breakout",
+                "params": {},
+                "session_start_utc": "00:00",
+                "session_end_utc": "23:59",
+            },
+            "profile": {
+                "no_weekend_holding": True,
+                "no_overnight_holding": False,
+                "max_risk_pct": 0.5,
+            },
+        }
+        core = FakeCore()
+        with mock.patch(
+            "simulation.make_strategy",
+            return_value=type(
+                "AlwaysLong",
+                (),
+                {
+                    "reward_ratio": 2.0,
+                    "exit_on_reverse": False,
+                    "signal": lambda self, _bars: 1,
+                    "stop_distance": lambda self, _bars: 1.0,
+                },
+            )(),
+        ):
+            _run_paper_track(track, core)
+        self.assertEqual(len(core.recorded), 1)
+        self.assertEqual(core.recorded[0][1], [])
 
 
 class WeeklyMetricsTests(unittest.TestCase):

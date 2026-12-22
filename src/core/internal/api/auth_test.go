@@ -2,10 +2,13 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"hermes-quant/core/internal/gateway"
 )
 
 func TestAdminTokenEnforcedOnHumanOnlyRoutes(t *testing.T) {
@@ -72,5 +75,34 @@ func TestValidateTradeInputs(t *testing.T) {
 		if err := validateTradeInputs([]tradeInput{tr}); err == nil {
 			t.Fatalf("bad trade %d accepted", i)
 		}
+	}
+}
+
+func TestResolveUnknownIntentValidation(t *testing.T) {
+	if err := (&gateway.Gateway{}).ResolveUnknownIntent(context.Background(), 1, "   "); err == nil {
+		t.Fatal("expected resolution note validation error")
+	}
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	h := New(nil, nil, nil, nil)
+	cases := []string{
+		`{}`,
+		`{"confirm_no_fill":true}`,
+		`{"confirm_no_fill":false,"note":"x"}`,
+	}
+	for _, body := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/api/intents/1/resolve-unknown", bytes.NewBufferString(body))
+		req.Header.Set("X-Admin-Token", "secret-human-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body %s: expected 400, got %d (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/intents/bad/resolve-unknown", bytes.NewBufferString(`{"confirm_no_fill":true,"note":"x"}`))
+	req.Header.Set("X-Admin-Token", "secret-human-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad id: expected 400, got %d", rec.Code)
 	}
 }
