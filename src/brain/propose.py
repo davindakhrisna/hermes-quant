@@ -11,6 +11,7 @@ import itertools
 import math
 
 from engine import Bar, Costs, run
+from strategies.spec import parse_strategy_spec
 from strategy import make_strategy
 
 FAMILIES = ("donchian-breakout", "mean-reversion")
@@ -56,12 +57,18 @@ def summarize(result) -> dict:
 def evaluate(bars: list[Bar], spread: float, family: str, params: dict) -> dict:
     split = max(100, int(len(bars) * SPLIT))
     strategy = make_strategy(params, family)
+    spec = parse_strategy_spec(params, family)
+    cap = spec.max_trades_per_day
     costs = Costs(spread=spread)
     return {
         "family": family,
         "params": params,
-        "in_sample": summarize(run(bars[:split], strategy, costs)),
-        "out_of_sample": summarize(run(bars[split:], strategy, costs)),
+        "in_sample": summarize(
+            run(bars[:split], strategy, costs, max_trades_per_day=cap)
+        ),
+        "out_of_sample": summarize(
+            run(bars[split:], strategy, costs, max_trades_per_day=cap)
+        ),
     }
 
 

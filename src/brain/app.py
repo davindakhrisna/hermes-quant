@@ -78,10 +78,27 @@ def backtest(payload: dict) -> dict:
         spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
     except (OSError, ValueError, KeyError, RuntimeError):
         spread = 0.0
-    result = run(bars, make_strategy(params, family), Costs(spread=spread))
+    spec = parse_strategy_spec(params, family)
+    cap = spec.max_trades_per_day
+    result = run(
+        bars,
+        make_strategy(params, family),
+        Costs(spread=spread),
+        max_trades_per_day=cap,
+    )
     split = max(50, int(len(bars) * 0.7))
-    train = run(bars[:split], make_strategy(params, family), Costs(spread=spread))
-    test = run(bars[split:], make_strategy(params, family), Costs(spread=spread))
+    train = run(
+        bars[:split],
+        make_strategy(params, family),
+        Costs(spread=spread),
+        max_trades_per_day=cap,
+    )
+    test = run(
+        bars[split:],
+        make_strategy(params, family),
+        Costs(spread=spread),
+        max_trades_per_day=cap,
+    )
     return {
         "symbol": symbol,
         "timeframe": timeframe,

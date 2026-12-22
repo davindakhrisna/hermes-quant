@@ -5,14 +5,11 @@ from __future__ import annotations
 import os
 import threading
 import time
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime, timedelta
 
 import core_client
+import engine
 import simulation
-
-if TYPE_CHECKING:
-    import engine
 
 INTERVAL_SECONDS = float(os.environ.get("OPTIMIZER_INTERVAL", "20"))
 WINDOW_SECONDS = 180 * 24 * 3600
@@ -442,7 +439,20 @@ def _windows(symbol: str, bars: list[engine.Bar], timeframe: str) -> list[dict]:
     return out
 
 
-def _weekly_metrics(trades: list, window_start: float, window_end: float) -> dict:
+def _week_monday(ts: int, session_start_utc: str = "") -> datetime:
+    minutes = engine._session_start_minutes(session_start_utc)
+    shifted = datetime.fromtimestamp(int(ts) - minutes * 60, tz=UTC).date()
+    return datetime.combine(
+        shifted - timedelta(days=shifted.weekday()), datetime.min.time(), tzinfo=UTC
+    )
+
+
+def _weekly_metrics(
+    trades: list,
+    window_start: float,
+    window_end: float,
+    session_start_utc: str = "",
+) -> dict:
     if not trades:
         return {
             "weekly_avg": 0.0,
@@ -450,19 +460,50 @@ def _weekly_metrics(trades: list, window_start: float, window_end: float) -> dic
             "weeks_with_trades": 0,
             "trades_per_day": 0.0,
         }
-    weeks: dict[tuple[int, int], float] = {}
+    weeks: dict[float, float] = {}
     for trade in trades:
-        stamp = datetime.fromtimestamp(int(trade.exit_ts), tz=UTC).date()
-        iso = stamp.isocalendar()
-        key = (iso.year, iso.week)
-        weeks[key] = weeks.get(key, 0.0) + trade.r_multiple
+        monday = _week_monday(trade.exit_ts, session_start_utc).timestamp()
+        weeks[monday] = weeks.get(monday, 0.0) + trade.r_multiple
+    first = min(weeks)
+    last = max(weeks)
+    week_span = max(1, int((last - first) // (7 * 86400)) + 1)
+    weekly_values = [weeks.get(first + i * 7 * 86400, 0.0) for i in range(week_span)]
     span_days = max(1.0, (float(window_end) - float(window_start)) / 86400.0)
     return {
-        "weekly_avg": sum(t.r_multiple for t in trades) / max(1.0, span_days / 7.0),
-        "weekly_worst": min(weeks.values()),
+        "weekly_avg": sum(t.r_multiple for t in trades) / float(week_span),
+        "weekly_worst": min(weekly_values),
         "weeks_with_trades": len(weeks),
         "trades_per_day": len(trades) / span_days,
     }
+
+
+def _score_metrics(results: list[dict], effective_th: dict) -> float:
+    recent = results[0]
+    avg_exp = sum(m["exp"] for m in results) / len(results)
+    avg_pf = sum(min(m["pf"], 3.0) for m in results) / len(results)
+    avg_dd = sum(m["dd"] for m in results) / len(results)
+    avg_weekly = sum(m["weekly_avg"] for m in results) / len(results)
+    worst_weekly = min(m["weekly_worst"] for m in results)
+    pass_count = sum(1 for m in results if _passed(m, effective_th))
+    sample_gap = max(0, effective_th["n"] - recent["n"])
+    score = (
+        pass_count * 100.0
+        + (50.0 if _passed(recent, effective_th) else 0.0)
+        + recent["weekly_avg"] * 60.0
+        + avg_weekly * 30.0
+        + recent["wr"] * 0.4
+        + recent["exp"] * 20.0
+        + avg_exp * 10.0
+        + avg_pf * 3.0
+        + recent["trades_per_day"] * 5.0
+        - avg_dd * 0.2
+        - recent["dd"] * 0.1
+        + worst_weekly * 5.0
+        - sample_gap * 0.5
+    )
+    if recent["last50"] < effective_th["last50"]:
+        score -= 20.0
+    return score
 
 
 def _evaluate_candidate(
@@ -518,36 +559,12 @@ def _evaluate_candidate(
         )
         trades = [t for t in res.trades if t.entry_ts > win["start"]]
         metrics = _metrics([t.r_multiple for t in trades])
-        metrics.update(_weekly_metrics(trades, win["start"], win["end"]))
+        metrics.update(_weekly_metrics(trades, win["start"], win["end"], start))
         metrics["target"] = effective_th["n"]
         results.append(metrics)
     if not results:
         return -1e9, []
-    recent = results[0]
-    avg_exp = sum(m["exp"] for m in results) / len(results)
-    avg_pf = sum(min(m["pf"], 3.0) for m in results) / len(results)
-    avg_dd = sum(m["dd"] for m in results) / len(results)
-    avg_weekly = sum(m["weekly_avg"] for m in results) / len(results)
-    worst_weekly = min(m["weekly_worst"] for m in results)
-    pass_count = sum(1 for m in results if _passed(m, effective_th))
-    sample_gap = max(0, effective_th["n"] - recent["n"])
-    score = (
-        pass_count * 100.0
-        + (50.0 if _passed(recent, effective_th) else 0.0)
-        + recent["weekly_avg"] * 60.0
-        + avg_weekly * 30.0
-        + recent["wr"] * 0.4
-        + recent["exp"] * 20.0
-        + avg_exp * 10.0
-        + avg_pf * 3.0
-        - avg_dd * 0.2
-        - recent["dd"] * 0.1
-        - worst_weekly * 5.0
-        - sample_gap * 0.5
-    )
-    if recent["last50"] < effective_th["last50"]:
-        score -= 20.0
-    return score, results
+    return _score_metrics(results, effective_th), results
 
 
 def _active_workspaces(canonical: str, workspaces: list[dict]) -> list[dict]:

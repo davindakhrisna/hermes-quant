@@ -19,6 +19,7 @@ import (
 	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/canonical"
+	"hermes-quant/core/internal/gate"
 	"hermes-quant/core/internal/risk"
 	"hermes-quant/core/internal/trade"
 )
@@ -480,7 +481,12 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&openTotal); err != nil {
 		return err
 	}
-	if openTotal > 0 {
+	var pendingTotal int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM intents WHERE state IN ('proposed', 'sent', 'unknown')`).Scan(&pendingTotal); err != nil {
+		return err
+	}
+	if openTotal > 0 || pendingTotal > 0 {
 		return ErrNotFlat
 	}
 	now := g.now().UTC()
@@ -674,7 +680,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		if err := tx.QueryRow(ctx, `
 			SELECT count(*) FROM intents
 			WHERE workspace_id = $1 AND id <> $2 AND created_at >= $3
-			  AND state IN ('proposed', 'filled', 'unknown')`,
+			  AND state IN ('proposed', 'sent', 'filled', 'unknown')`,
 			req.WorkspaceID, intentID, since).Scan(&tradesToday); err != nil {
 			return IntentResult{}, err
 		}
@@ -864,6 +870,22 @@ func (g *Gateway) State(ctx context.Context) (StateView, error) {
 		v.LiveWorkspaceID = *id
 		v.Paused = pausedAt != nil
 		v.PauseReason = pauseReason
+		var rawParams []byte
+		if err := g.pool.QueryRow(ctx, `
+			SELECT params FROM workspace_configs WHERE workspace_id = $1`, *id).Scan(&rawParams); err != nil {
+			return v, err
+		}
+		if len(rawParams) > 0 {
+			var params map[string]any
+			if err := json.Unmarshal(rawParams, &params); err != nil {
+				return v, err
+			}
+			capPerDay, err := maxTradesPerDayFromParams(params)
+			if err != nil {
+				return v, err
+			}
+			v.GateTarget = gate.EffectiveTargetTrades(GateTargetTrades, capPerDay)
+		}
 	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return v, err
 	}
@@ -948,7 +970,7 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID, curre
 	var pending int
 	if err := tx.QueryRow(ctx, `
 		SELECT count(*) FROM intents
-		WHERE workspace_id = $1 AND id <> $2 AND state IN ('proposed', 'unknown')`,
+		WHERE workspace_id = $1 AND id <> $2 AND state IN ('proposed', 'sent', 'unknown')`,
 		workspaceID, currentIntentID).Scan(&pending); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}

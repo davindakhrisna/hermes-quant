@@ -175,6 +175,16 @@ func (s *Server) switchLive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, errors.New("api: account still has open positions after flatten"))
 		return
 	}
+	var pending int
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT count(*) FROM intents WHERE state IN ('proposed', 'sent', 'unknown')`).Scan(&pending); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if pending > 0 {
+		writeErr(w, http.StatusConflict, errors.New("api: account has pending/unknown intents; reconcile before switching live"))
+		return
+	}
 	if err := s.gw.Activate(r.Context(), body.WorkspaceID); err != nil {
 		writeErr(w, statusFor(err), err)
 		return
@@ -324,14 +334,14 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 	var status string
 	var workspaceID int64
 	var profileSnapshot []byte
-	var instrument, symbol, timeframe string
+	var instrument, symbol, timeframe, sessionStart string
 	err = tx.QueryRow(r.Context(), `
 		SELECT rt.status, rt.workspace_id, rt.profile_snapshot,
-		       c.instrument, c.broker_symbol, c.timeframe
+		       c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc
 		FROM replay_tests rt
 		JOIN workspace_configs c ON c.workspace_id = rt.workspace_id
 		WHERE rt.id = $1 FOR UPDATE OF rt`, testID).Scan(
-		&status, &workspaceID, &profileSnapshot, &instrument, &symbol, &timeframe)
+		&status, &workspaceID, &profileSnapshot, &instrument, &symbol, &timeframe, &sessionStart)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: replay test not found"))
@@ -345,9 +355,9 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	symbol = canonical.WorkspaceBrokerSymbol(r.Context(), tx, instrument, symbol)
-	rs := make([]float64, 0, len(body.Trades))
+	samples := make([]gate.Sample, 0, len(body.Trades))
 	for _, tr := range body.Trades {
-		rs = append(rs, tr.RMultiple)
+		samples = append(samples, gate.Sample{R: tr.RMultiple, ClosedAt: tr.ClosedAt})
 	}
 	if _, err := tx.Exec(r.Context(), `DELETE FROM replay_trades WHERE replay_test_id = $1`, testID); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
@@ -365,7 +375,7 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	metrics := gate.Compute(rs)
+	metrics := gate.ComputeSamples(samples, sessionStart)
 	thresholds := thresholdsFromRawProfile(profileSnapshot)
 	metricsJSON, _ := json.Marshal(metrics)
 	reasons := []string{}
@@ -374,11 +384,11 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		if body.Error != "" {
 			finalStatus = "failed"
 			reasons = []string{body.Error}
-		} else if len(rs) < thresholds.TargetTrades {
+		} else if len(samples) < thresholds.TargetTrades {
 			finalStatus = "failed"
-			reasons = []string{fmt.Sprintf("insufficient_sample: got %d < target %d in 180d", len(rs), thresholds.TargetTrades)}
+			reasons = []string{fmt.Sprintf("insufficient_sample: got %d < target %d in 180d", len(samples), thresholds.TargetTrades)}
 		} else {
-			verdict := gate.EvaluateWithThresholds(rs, thresholds)
+			verdict := gate.EvaluateSamplesWithThresholds(samples, thresholds, sessionStart)
 			reasons = verdict.Reasons
 			if verdict.Pass {
 				finalStatus = "passed"
@@ -541,14 +551,14 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
-	var instrument, symbol, timeframe string
+	var instrument, symbol, timeframe, sessionStart string
 	var initialEquity float64
 	err = tx.QueryRow(r.Context(), `
-		SELECT c.instrument, c.broker_symbol, c.timeframe, pt.initial_equity
+		SELECT c.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, pt.initial_equity
 		FROM paper_tracks pt
 		JOIN workspace_configs c ON c.workspace_id = pt.workspace_id
 		WHERE pt.id = $1 AND pt.status = 'running'
-		FOR UPDATE OF pt`, trackID).Scan(&instrument, &symbol, &timeframe, &initialEquity)
+		FOR UPDATE OF pt`, trackID).Scan(&instrument, &symbol, &timeframe, &sessionStart, &initialEquity)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: running paper track not found"))
@@ -558,9 +568,9 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	symbol = canonical.WorkspaceBrokerSymbol(r.Context(), tx, instrument, symbol)
-	rs := make([]float64, 0, len(body.Trades))
+	samples := make([]gate.Sample, 0, len(body.Trades))
 	for _, tr := range body.Trades {
-		rs = append(rs, tr.RMultiple)
+		samples = append(samples, gate.Sample{R: tr.RMultiple, ClosedAt: tr.ClosedAt})
 	}
 	if _, err := tx.Exec(r.Context(), `DELETE FROM paper_trades WHERE track_id = $1`, trackID); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
@@ -578,7 +588,7 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	metrics := gate.Compute(rs)
+	metrics := gate.ComputeSamples(samples, sessionStart)
 	metricsJSON, _ := json.Marshal(metrics)
 	equity := initialEquity
 	if body.Equity != nil {

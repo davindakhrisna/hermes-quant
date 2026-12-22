@@ -379,7 +379,14 @@ def run(
         return idx >= 0 and ts <= news_ends[idx]
 
     def roll_calendar(ts: int, eq_before: float) -> None:
-        nonlocal cur_day, cur_week, day_start_eq, week_start_eq, day_halted, week_halted, consec_losses
+        nonlocal \
+            cur_day, \
+            cur_week, \
+            day_start_eq, \
+            week_start_eq, \
+            day_halted, \
+            week_halted, \
+            consec_losses
         d = _trading_day(ts, start_minutes)
         w = _week_key(ts, start_minutes)
         if d != cur_day:

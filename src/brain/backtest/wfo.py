@@ -15,6 +15,7 @@ from backtest.validation import (
     sharpe_ratio,
 )
 from engine import Bar, Costs, Result, run
+from strategies.spec import parse_strategy_spec
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,9 @@ def walk_forward(
             macro_bias_series=window_macro,
             macro_bias_mode=macro_bias_mode,
             macro_bias_threshold=macro_bias_threshold,
+            max_trades_per_day=parse_strategy_spec(
+                params or {}, family
+            ).max_trades_per_day,
         )
         oos_trades = [t for t in res.trades if t.entry_ts >= oos_start_ts]
         rs = [t.r_multiple for t in oos_trades]

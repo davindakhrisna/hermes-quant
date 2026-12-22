@@ -63,18 +63,22 @@ def _bool(source: dict, fallback: dict, key: str, default: bool) -> bool:
     return default
 
 
-def _max_trades_per_day(entry: dict, raw: dict) -> int:
-    value = entry.get("max_trades_per_day", raw.get("max_trades_per_day", 0))
-    if value is None or value == "":
+def _max_trades_per_day(raw: dict) -> int:
+    found = False
+    value = None
+    if "max_trades_per_day" in raw:
+        value, found = raw["max_trades_per_day"], True
+    else:
+        for section in ("entry", "execution"):
+            nested = raw.get(section)
+            if isinstance(nested, dict) and "max_trades_per_day" in nested:
+                value, found = nested["max_trades_per_day"], True
+                break
+    if not found or value is None:
         return 0
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError("strategy: max_trades_per_day must be an integer 0..20")
-    try:
-        number = float(value)
-    except ValueError as exc:
-        raise ValueError(
-            "strategy: max_trades_per_day must be an integer 0..20"
-        ) from exc
+    number = float(value)
     if not math.isfinite(number) or number != int(number) or number < 0 or number > 20:
         raise ValueError("strategy: max_trades_per_day must be an integer 0..20")
     return int(number)
@@ -140,5 +144,5 @@ def parse_strategy_spec(
         entry=entry,
         regime_filter=regime_filter,
         exit=exit_spec,
-        max_trades_per_day=_max_trades_per_day(entry, raw),
+        max_trades_per_day=_max_trades_per_day(raw),
     )

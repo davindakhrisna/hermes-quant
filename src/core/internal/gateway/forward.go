@@ -548,10 +548,10 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var testID, candidateID int64
-	var instrument, symbol, timeframe string
+	var instrument, symbol, timeframe, sessionStart string
 	var snapshot []byte
 	err = tx.QueryRow(ctx, `
-		SELECT ft.id, ft.workspace_id, w.instrument, c.broker_symbol, c.timeframe, ft.profile_snapshot
+		SELECT ft.id, ft.workspace_id, w.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, ft.profile_snapshot
 		FROM replay_tests ft
 		JOIN workspaces w ON w.id = ft.workspace_id
 		JOIN workspace_configs c ON c.workspace_id = w.id
@@ -559,7 +559,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		ORDER BY COALESCE((ft.metrics->>'expectancy_r')::double precision, -1e9) DESC,
 		         ft.finished_at ASC NULLS LAST, ft.id ASC
 		LIMIT 1
-		FOR UPDATE OF w`).Scan(&testID, &candidateID, &instrument, &symbol, &timeframe, &snapshot)
+		FOR UPDATE OF w`).Scan(&testID, &candidateID, &instrument, &symbol, &timeframe, &sessionStart, &snapshot)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -568,25 +568,26 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	}
 	symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, instrument, symbol)
 
-	rows, err := tx.Query(ctx, `SELECT r_multiple FROM replay_trades WHERE replay_test_id = $1 ORDER BY seq ASC`, testID)
+	rows, err := tx.Query(ctx, `SELECT r_multiple, closed_at FROM replay_trades WHERE replay_test_id = $1 ORDER BY seq ASC`, testID)
 	if err != nil {
 		return false, err
 	}
-	var rs []float64
+	samples := make([]gate.Sample, 0, 64)
 	for rows.Next() {
 		var r float64
-		if err := rows.Scan(&r); err != nil {
+		var closedAt time.Time
+		if err := rows.Scan(&r, &closedAt); err != nil {
 			rows.Close()
 			return false, err
 		}
-		rs = append(rs, r)
+		samples = append(samples, gate.Sample{R: r, ClosedAt: closedAt.UTC().Unix()})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return false, err
 	}
 	rows.Close()
-	if verdict := gate.EvaluateWithThresholds(rs, thresholdsFromSnapshot(snapshot)); !verdict.Pass {
+	if verdict := gate.EvaluateSamplesWithThresholds(samples, thresholdsFromSnapshot(snapshot), sessionStart); !verdict.Pass {
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_tests SET status = 'failed', finished_at = $2,
 			    reasons = $3, error = 'gate proof failed at promotion'
@@ -636,11 +637,15 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	}
 
 	if liveSameInstrument {
-		var open int
+		var open, pending int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
 			return false, err
 		}
-		if open > 0 {
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM intents WHERE state IN ('proposed', 'sent', 'unknown')`).Scan(&pending); err != nil {
+			return false, err
+		}
+		if open > 0 || pending > 0 {
 			return false, nil
 		}
 		if err := archiveWorkspaceTx(ctx, tx, liveID, now); err != nil {
@@ -663,7 +668,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		if !hasLive {
 			var allowLive, halted bool
 			var executionMode string
-			var open int
+			var open, pending int
 			if err := tx.QueryRow(ctx, `SELECT allow_live, execution_mode FROM account_guardrails WHERE account_id = 1`).Scan(&allowLive, &executionMode); err != nil {
 				return false, err
 			}
@@ -673,6 +678,11 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
 				return false, err
 			}
+			if err := tx.QueryRow(ctx, `
+				SELECT count(*) FROM intents WHERE state IN ('proposed', 'sent', 'unknown')`).Scan(&pending); err != nil {
+				return false, err
+			}
+			open += pending
 			autoLive = autoLiveEligible(allowLive, halted, open, executionMode)
 		}
 		if autoLive {

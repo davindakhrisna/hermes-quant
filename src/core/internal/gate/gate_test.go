@@ -121,4 +121,13 @@ func TestWeeklyMetricsFromSamples(t *testing.T) {
 	if m3.WeeklyAvgR != 2.0 || m3.TradesPerWeek != 2.0 {
 		t.Fatalf("midnight boundary grouped same week unexpectedly: %+v", m3)
 	}
+	// An empty middle week is included in the denominator and worst-week metric.
+	emptyGap := []Sample{
+		{R: 2.0, ClosedAt: mon.Add(12 * time.Hour).Unix()},
+		{R: 1.0, ClosedAt: mon.AddDate(0, 0, 14).Add(12 * time.Hour).Unix()},
+	}
+	m4 := ComputeSamples(emptyGap, "00:00")
+	if m4.WeeklyAvgR != 1.0 || m4.WeeklyWorstR != 0.0 || m4.TradesPerWeek != 2.0/3.0 {
+		t.Fatalf("empty week not accounted correctly: %+v", m4)
+	}
 }

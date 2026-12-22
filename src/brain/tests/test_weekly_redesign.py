@@ -130,15 +130,83 @@ class StrategySpecDailyCapTests(unittest.TestCase):
         self.assertEqual(parse_strategy_spec({}, "weekly-sniper").max_trades_per_day, 0)
 
     def test_invalid_caps_fail_loudly(self) -> None:
-        for bad in (-1, 1.5, "abc", True, 21):
+        for bad in (-1, 1.5, "abc", "1", "", True, 21):
             with self.subTest(value=bad), self.assertRaises((ValueError, TypeError)):
                 parse_strategy_spec({"max_trades_per_day": bad}, "weekly-sniper")
+
+    def test_cap_precedence_and_execution_section_match_go(self) -> None:
+        top = parse_strategy_spec(
+            {
+                "schema_version": 2,
+                "max_trades_per_day": 2,
+                "entry": {"max_trades_per_day": 1},
+            },
+            "weekly-sniper",
+        )
+        self.assertEqual(top.max_trades_per_day, 2)
+        exec_section = parse_strategy_spec(
+            {"execution": {"max_trades_per_day": 1}}, "weekly-sniper"
+        )
+        self.assertEqual(exec_section.max_trades_per_day, 1)
+        self.assertEqual(
+            parse_strategy_spec(
+                {"max_trades_per_day": None}, "weekly-sniper"
+            ).max_trades_per_day,
+            0,
+        )
 
     def test_weekly_sniper_is_registered_and_validates(self) -> None:
         self.assertIn("weekly-sniper", ALL_FAMILIES)
         strategy = make_strategy({}, "weekly-sniper")
         self.assertEqual(strategy.reward_ratio, 2.0)
         self.assertEqual(len(strategy.signals([])), 0)
+
+    def test_weekly_sniper_emits_causal_signal_on_pullback_reclaim(self) -> None:
+        strategy = make_strategy(
+            {
+                "trend_ema": 100,
+                "fast_ema": 10,
+                "rsi_period": 7,
+                "rsi_pullback_max": 50.0,
+            },
+            "weekly-sniper",
+        )
+        bars = []
+        price = 1000.0
+        for i in range(200):
+            delta = 1.0
+            if i in (150, 151, 152):
+                delta = -4.0
+            elif i == 153:
+                delta = 5.0
+            open_ = price
+            price += delta
+            close = price
+            bars.append(
+                Bar(
+                    i * 900,
+                    open_,
+                    max(open_, close) + 0.5,
+                    min(open_, close) - 0.5,
+                    close,
+                    100,
+                )
+            )
+        signals = strategy.signals(bars)
+        self.assertEqual(signals[154], 1)
+        cut = 180
+        mutated = list(bars)
+        for j in range(cut, len(mutated)):
+            bar = mutated[j]
+            mutated[j] = Bar(
+                bar.ts,
+                bar.open * 2,
+                bar.high * 2,
+                bar.low * 2,
+                bar.close * 2,
+                bar.volume,
+            )
+        self.assertEqual(signals[:cut], strategy.signals(mutated)[:cut])
 
 
 class WeeklyMetricsTests(unittest.TestCase):
@@ -171,6 +239,57 @@ class WeeklyMetricsTests(unittest.TestCase):
         self.assertEqual(metrics["weeks_with_trades"], 2)
         self.assertAlmostEqual(metrics["weekly_avg"], 2.0 / 3.0, places=6)
         self.assertEqual(metrics["weekly_worst"], 0.0)
+        # All-positive active weeks still count the empty middle week as 0R.
+        positive = [trade(2.0, first), trade(2.0, second), trade(1.0, second)]
+        pos_metrics = optimizer._weekly_metrics(positive, first, first + 21 * 86400)
+        self.assertEqual(pos_metrics["weeks_with_trades"], 2)
+        self.assertAlmostEqual(pos_metrics["weekly_avg"], 5.0 / 3.0, places=6)
+        self.assertEqual(pos_metrics["weekly_worst"], 0.0)
+
+    def test_weekly_metrics_use_session_start_week_boundary(self) -> None:
+        monday = datetime(2026, 1, 5, 0, 0, tzinfo=UTC).timestamp()
+
+        def trade(r: float, ts: float) -> Trade:
+            return Trade(
+                entry_ts=int(ts),
+                exit_ts=int(ts),
+                side=1,
+                entry=100.0,
+                exit=101.0,
+                stop=99.0,
+                target=102.0,
+                r_multiple=r,
+                costs=0.0,
+            )
+
+        boundary = [trade(1.0, monday + 6 * 3600), trade(1.0, monday + 8 * 3600)]
+        session = optimizer._weekly_metrics(
+            boundary, monday, monday + 21 * 86400, "07:00"
+        )
+        midnight = optimizer._weekly_metrics(
+            boundary, monday, monday + 21 * 86400, "00:00"
+        )
+        self.assertAlmostEqual(session["weekly_avg"], 1.0, places=6)
+        self.assertAlmostEqual(midnight["weekly_avg"], 2.0, places=6)
+
+    def test_score_penalizes_worse_worst_week(self) -> None:
+        base = {
+            "n": 120,
+            "exp": 0.1,
+            "pf": 1.5,
+            "dd": 5.0,
+            "last50": 0.1,
+            "wr": 60.0,
+            "weekly_avg": 1.0,
+            "weekly_worst": 0.0,
+            "trades_per_day": 0.8,
+        }
+        thresholds = {"n": 120, "exp": 0.0, "pf": 1.0, "dd": 20.0, "last50": 0.0}
+        good = optimizer._score_metrics([dict(base)], thresholds)
+        bad_row = dict(base)
+        bad_row["weekly_worst"] = -2.0
+        bad = optimizer._score_metrics([bad_row], thresholds)
+        self.assertLess(bad, good)
 
     def test_candidate_evaluation_wires_family_and_daily_cap(self) -> None:
         captured: dict = {}

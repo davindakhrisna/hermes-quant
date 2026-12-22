@@ -186,12 +186,11 @@ func ComputeSamples(samples []Sample, sessionStartUTC string) Metrics {
 	}
 	total := 0.0
 	worst := 0.0
-	seen := false
-	for _, sum := range weekly {
+	for i := 0; i < weeks; i++ {
+		sum := weekly[first.AddDate(0, 0, 7*i).Unix()]
 		total += sum
-		if !seen || sum < worst {
+		if i == 0 || sum < worst {
 			worst = sum
-			seen = true
 		}
 	}
 	m.WeeklyAvgR = total / float64(weeks)

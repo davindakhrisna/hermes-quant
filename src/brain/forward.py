@@ -127,6 +127,7 @@ def simulate_forward(test: dict, client=None) -> dict:
         macro_bias_series=macro_series,
         macro_bias_mode=spec.regime_filter.macro_bias_mode,
         macro_bias_threshold=spec.regime_filter.macro_bias_threshold,
+        max_trades_per_day=spec.max_trades_per_day,
         trade_start_ts=start_ts,
     )
     trades = simulation.trade_payload(result, symbol, start_ts, "forward")

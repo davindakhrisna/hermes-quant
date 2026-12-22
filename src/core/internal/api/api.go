@@ -499,7 +499,7 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	if err := s.pool.QueryRow(r.Context(), `
 		SELECT count(*) FROM intents
 		WHERE workspace_id = $1 AND created_at >= $2
-		  AND state IN ('proposed', 'filled', 'unknown')`, id, since).Scan(&entriesToday); err != nil {
+		  AND state IN ('proposed', 'sent', 'filled', 'unknown')`, id, since).Scan(&entriesToday); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
