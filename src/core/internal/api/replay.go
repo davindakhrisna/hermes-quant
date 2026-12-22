@@ -19,9 +19,7 @@ import (
 
 func (s *Server) activeSlots(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT w.id, w.status, c.instrument,
-		       COALESCE(NULLIF((SELECT broker_symbol FROM canonical_symbols WHERE canonical = c.instrument), ''), c.broker_symbol),
-		       c.timeframe,
+		SELECT w.id, w.status, c.instrument, c.broker_symbol, c.timeframe,
 		       c.session_start_utc, c.session_end_utc, c.target_wr, c.target_rr,
 		       c.daily_dd_pct, c.strategy_family, c.params, w.paused_at IS NOT NULL,
 		       w.pause_reason
@@ -47,6 +45,7 @@ func (s *Server) activeSlots(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, symbol)
 		trades := make([]map[string]any, 0, 500)
 		if status == "live" {
 			trows, err := s.pool.Query(r.Context(), `

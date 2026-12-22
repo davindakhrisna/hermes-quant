@@ -12,3 +12,4 @@ find scripts -name '*.sh' -exec shellcheck {} +
 bash scripts/verify/check-theme.sh
 bash scripts/test/theme-check.sh
 docker compose --env-file .env.example config -q
+bash scripts/test/compose-ram.sh
