@@ -1,6 +1,9 @@
 package gate
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestEmptyIsNotAPass(t *testing.T) {
 	v := Evaluate(nil)
@@ -69,5 +72,53 @@ func TestProfitFactorAndTail(t *testing.T) {
 	}
 	if v.Metrics.Last50Expectancy >= 0 {
 		t.Fatalf("tail expectancy should be negative: %+v", v.Metrics)
+	}
+}
+
+func TestEffectiveTargetTradesWithDailyCap(t *testing.T) {
+	if got := EffectiveTargetTrades(200, 0); got != 200 {
+		t.Fatalf("unlimited cap changed target: %d", got)
+	}
+	if got := EffectiveTargetTrades(200, 1); got != 120 {
+		t.Fatalf("cap=1 target = %d, want 120", got)
+	}
+	if got := EffectiveTargetTrades(90, 1); got != 90 {
+		t.Fatalf("lower configured target changed: %d", got)
+	}
+	if got := EffectiveTargetTrades(200, 2); got != 200 {
+		t.Fatalf("cap=2 target = %d, want 200", got)
+	}
+}
+
+func TestWeeklyMetricsFromSamples(t *testing.T) {
+	// Session starts at 00:00. Weeks: Mon 2026-01-05 and Mon 2026-01-12.
+	mon := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	nextMon := mon.AddDate(0, 0, 7)
+	samples := []Sample{
+		{R: 2.0, ClosedAt: mon.Add(12 * time.Hour).Unix()},
+		{R: 1.0, ClosedAt: mon.Add(24 * time.Hour).Unix()},
+		{R: -1.0, ClosedAt: nextMon.Add(6 * time.Hour).Unix()},
+		{R: 2.0, ClosedAt: nextMon.Add(12 * time.Hour).Unix()},
+	}
+	m := ComputeSamples(samples, "00:00")
+	if m.N != 4 || m.WinRatePct != 75.0 {
+		t.Fatalf("unexpected sample metrics: %+v", m)
+	}
+	if m.WeeklyAvgR != 2.0 || m.WeeklyWorstR != 1.0 || m.TradesPerWeek != 2.0 {
+		t.Fatalf("unexpected weekly metrics: %+v", m)
+	}
+	// With a 07:00 session boundary, Monday 06:00 belongs to the prior trading
+	// week while Monday 08:00 starts the new trading week.
+	boundary := []Sample{
+		{R: 1.0, ClosedAt: mon.Add(6 * time.Hour).Unix()},
+		{R: 1.0, ClosedAt: mon.Add(8 * time.Hour).Unix()},
+	}
+	m2 := ComputeSamples(boundary, "07:00")
+	if m2.WeeklyAvgR != 1.0 || m2.TradesPerWeek != 1.0 {
+		t.Fatalf("session start boundary not reflected in weekly metrics: %+v", m2)
+	}
+	m3 := ComputeSamples(boundary, "00:00")
+	if m3.WeeklyAvgR != 2.0 || m3.TradesPerWeek != 2.0 {
+		t.Fatalf("midnight boundary grouped same week unexpectedly: %+v", m3)
 	}
 }

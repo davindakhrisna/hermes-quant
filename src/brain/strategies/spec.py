@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -34,6 +35,7 @@ class StrategySpec:
     entry: dict
     regime_filter: RegimeFilterSpec
     exit: ExitSpec
+    max_trades_per_day: int = 0
 
 
 def _section(params: dict, key: str) -> dict:
@@ -59,6 +61,23 @@ def _bool(source: dict, fallback: dict, key: str, default: bool) -> bool:
     if key in fallback and fallback[key] is not None:
         return bool(fallback[key])
     return default
+
+
+def _max_trades_per_day(entry: dict, raw: dict) -> int:
+    value = entry.get("max_trades_per_day", raw.get("max_trades_per_day", 0))
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError("strategy: max_trades_per_day must be an integer 0..20")
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise ValueError(
+            "strategy: max_trades_per_day must be an integer 0..20"
+        ) from exc
+    if not math.isfinite(number) or number != int(number) or number < 0 or number > 20:
+        raise ValueError("strategy: max_trades_per_day must be an integer 0..20")
+    return int(number)
 
 
 def parse_strategy_spec(
@@ -121,4 +140,5 @@ def parse_strategy_spec(
         entry=entry,
         regime_filter=regime_filter,
         exit=exit_spec,
+        max_trades_per_day=_max_trades_per_day(entry, raw),
     )

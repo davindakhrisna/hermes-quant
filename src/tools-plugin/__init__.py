@@ -29,6 +29,7 @@ ALL_FAMILIES = [
     "dv-zscore-regime",
     "htf-trend-pullback",
     "technical-basic",
+    "weekly-sniper",
 ]
 ALL_TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
 USD_INSTRUMENTS = ["BTCUSD", "USTEC", "XAUUSD"]

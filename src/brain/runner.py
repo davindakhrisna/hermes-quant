@@ -472,6 +472,14 @@ def main(
                 workspace.get("params"),
                 workspace.get("strategy_family") or "donchian-breakout",
             )
+            spec = parse_strategy_spec(
+                workspace.get("params"),
+                workspace.get("strategy_family") or "donchian-breakout",
+            )
+            max_daily = int(spec.max_trades_per_day or 0)
+            daily_cap_reached = (
+                max_daily > 0 and int(workspace.get("entries_today") or 0) >= max_daily
+            )
             last_ts = int(snapshot[-1]["ts"])
             if not bars_fresh(last_ts, int(time.time()), workspace["timeframe"]):
                 print(f"runner: stale bars last={last_ts}, skipping", flush=True)
@@ -548,26 +556,21 @@ def main(
                 initial_stops.clear()
             signal = raw_signal
             macro_note = ""
-            if signal != 0:
-                spec = parse_strategy_spec(
-                    workspace.get("params"),
-                    workspace.get("strategy_family") or "donchian-breakout",
-                )
-                if spec.regime_filter.macro_bias_mode == "filter_opposing":
-                    try:
-                        macro_snap = core_client.macro_bias(
-                            str(workspace.get("instrument") or "BTCUSD")
-                        )
-                    except (OSError, ValueError, KeyError, RuntimeError):
-                        macro_snap = None
-                    signal, macro_note = apply_macro_bias_filter(
-                        signal,
-                        macro_snap,
-                        mode=spec.regime_filter.macro_bias_mode,
-                        threshold=spec.regime_filter.macro_bias_threshold,
+            if signal != 0 and spec.regime_filter.macro_bias_mode == "filter_opposing":
+                try:
+                    macro_snap = core_client.macro_bias(
+                        str(workspace.get("instrument") or "BTCUSD")
                     )
-                    if macro_note:
-                        print(f"runner: {macro_note}", flush=True)
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    macro_snap = None
+                signal, macro_note = apply_macro_bias_filter(
+                    signal,
+                    macro_snap,
+                    mode=spec.regime_filter.macro_bias_mode,
+                    threshold=spec.regime_filter.macro_bias_threshold,
+                )
+                if macro_note:
+                    print(f"runner: {macro_note}", flush=True)
             tf_span = TIMEFRAME_SECONDS.get(
                 str(workspace.get("timeframe", "")).upper(), 0
             )
@@ -580,6 +583,7 @@ def main(
             if (
                 not schedule_block_entry
                 and not workspace.get("paused")
+                and not daily_cap_reached
                 and session_open
                 and should_act(current, last_ts, last_acted, signal)
             ):
@@ -698,6 +702,7 @@ def main(
             elif (
                 not schedule_block_entry
                 and not workspace.get("paused")
+                and not daily_cap_reached
                 and execution_mode in ("assist", "full")
                 and current.get("allow_live")
                 and not current.get("halted")
@@ -730,36 +735,28 @@ def main(
                             )
                             if forming_snap and int(forming_snap[-1]["ts"]) > last_ts:
                                 pre_sig = signal_for(forming_snap, strategy)
-                                if pre_sig != 0:
-                                    spec = parse_strategy_spec(
-                                        workspace.get("params"),
-                                        workspace.get("strategy_family")
-                                        or "donchian-breakout",
-                                    )
-                                    if (
-                                        spec.regime_filter.macro_bias_mode
-                                        == "filter_opposing"
-                                    ):
-                                        try:
-                                            macro_snap = core_client.macro_bias(
-                                                str(
-                                                    workspace.get("instrument")
-                                                    or "BTCUSD"
-                                                )
-                                            )
-                                        except (
-                                            OSError,
-                                            ValueError,
-                                            KeyError,
-                                            RuntimeError,
-                                        ):
-                                            macro_snap = None
-                                        pre_sig, _ = apply_macro_bias_filter(
-                                            pre_sig,
-                                            macro_snap,
-                                            mode=spec.regime_filter.macro_bias_mode,
-                                            threshold=spec.regime_filter.macro_bias_threshold,
+                                if (
+                                    pre_sig != 0
+                                    and spec.regime_filter.macro_bias_mode
+                                    == "filter_opposing"
+                                ):
+                                    try:
+                                        macro_snap = core_client.macro_bias(
+                                            str(workspace.get("instrument") or "BTCUSD")
                                         )
+                                    except (
+                                        OSError,
+                                        ValueError,
+                                        KeyError,
+                                        RuntimeError,
+                                    ):
+                                        macro_snap = None
+                                    pre_sig, _ = apply_macro_bias_filter(
+                                        pre_sig,
+                                        macro_snap,
+                                        mode=spec.regime_filter.macro_bias_mode,
+                                        threshold=spec.regime_filter.macro_bias_threshold,
+                                    )
                                 if pre_sig != 0:
                                     symbol = core_client.symbol(workspace["symbol"])
                                     stop_dist = strategy.stop_distance(

@@ -68,6 +68,23 @@ func TestDeniesOversizedRisk(t *testing.T) {
 	}
 }
 
+func TestDailyTradeCapAllowsBelowAndDeniesAtCap(t *testing.T) {
+	s := baseState()
+	s.Limits.MaxTradesPerDay = 1
+	s.TradesToday = 0
+	if d := Check(s, Order{RiskPct: 0.1}); !d.Allow {
+		t.Fatalf("expected allow below daily cap, got %q", d.Reason)
+	}
+	s.TradesToday = 1
+	if d := Check(s, Order{RiskPct: 0.1}); d.Allow || d.Reason != "risk:max-trades-per-day 1 >= 1" {
+		t.Fatalf("expected daily cap denial, got %+v", d)
+	}
+	s.Limits.MaxTradesPerDay = 0
+	if d := Check(s, Order{RiskPct: 0.1}); !d.Allow {
+		t.Fatalf("zero cap must mean unlimited: %q", d.Reason)
+	}
+}
+
 func TestDeniesMissingClock(t *testing.T) {
 	s := baseState()
 	s.Now = time.Time{}
@@ -116,7 +133,6 @@ func TestDeniesNonPositiveEquity(t *testing.T) {
 		t.Fatal("expected fail-closed denial when equity <= 0")
 	}
 }
-
 
 func TestDeniesInsufficientFreeMargin(t *testing.T) {
 	s := baseState()

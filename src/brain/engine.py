@@ -215,7 +215,7 @@ def _in_utc_session(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
     start_m = sh * 60 + sm
     end_m = eh * 60 + em
     if start_m == end_m:
-        return False
+        return True
     minute_of_day = (int(ts) % 86400) // 60
     if end_m > start_m:
         return start_m <= minute_of_day < end_m
@@ -289,8 +289,28 @@ def _macro_allows_entry(
     return not (want == -1 and bias >= threshold)
 
 
-def _week_key(ts: int) -> tuple[int, int]:
-    d = datetime.fromtimestamp(int(ts), tz=UTC).date()
+def _session_start_minutes(session_start_utc: str) -> int:
+    text = str(session_start_utc or "").strip()
+    if not text:
+        return 0
+    try:
+        hours, minutes = (int(part) for part in text.split(":", 1))
+    except (TypeError, ValueError):
+        return 0
+    if not (0 <= hours < 24 and 0 <= minutes < 60):
+        return 0
+    return hours * 60 + minutes
+
+
+def _trading_day(ts: int, session_start_minutes: int = 0) -> int:
+    shifted = int(ts) - session_start_minutes * 60
+    return int(shifted) // 86400
+
+
+def _week_key(ts: int, session_start_minutes: int = 0) -> tuple[int, int]:
+    d = datetime.fromtimestamp(
+        _trading_day(ts, session_start_minutes) * 86400, tz=UTC
+    ).date()
     iso = d.isocalendar()
     return (iso.year, iso.week)
 
@@ -309,6 +329,7 @@ def run(
     trade_start_ts: int | None = None,
     window_end_ts: int | None = None,
     max_trades: int = 0,
+    max_trades_per_day: int = 0,
     guardrails: dict | None = None,
     news_windows: Sequence[tuple[int, int]] = (),
     block_entry_fn: Callable[[int], bool] | None = None,
@@ -318,6 +339,8 @@ def run(
         raise ValueError("engine: need at least 3 bars")
     if initial_equity <= 0 or risk_pct <= 0:
         raise ValueError("engine: initial_equity and risk_pct must be positive")
+    if max_trades_per_day < 0:
+        raise ValueError("engine: max_trades_per_day must be >= 0")
     signals = _signal_series(bars, strategy)
     result = Result()
     equity = initial_equity
@@ -338,8 +361,10 @@ def run(
     peak_eq = equity
     day_start_eq = equity
     week_start_eq = equity
-    cur_day = datetime.fromtimestamp(int(bars[0].ts), tz=UTC).date()
-    cur_week = _week_key(bars[0].ts)
+    start_minutes = _session_start_minutes(session_start_utc)
+    cur_day = _trading_day(bars[0].ts, start_minutes)
+    cur_week = _week_key(bars[0].ts, start_minutes)
+    trades_by_day: dict[int, int] = {}
     consec_losses = 0
     halted = False
     day_halted = False
@@ -354,13 +379,14 @@ def run(
         return idx >= 0 and ts <= news_ends[idx]
 
     def roll_calendar(ts: int, eq_before: float) -> None:
-        nonlocal cur_day, cur_week, day_start_eq, week_start_eq, day_halted, week_halted
-        d = datetime.fromtimestamp(int(ts), tz=UTC).date()
-        w = _week_key(ts)
+        nonlocal cur_day, cur_week, day_start_eq, week_start_eq, day_halted, week_halted, consec_losses
+        d = _trading_day(ts, start_minutes)
+        w = _week_key(ts, start_minutes)
         if d != cur_day:
             cur_day = d
             day_start_eq = eq_before
             day_halted = False
+            consec_losses = 0
         if w != cur_week:
             cur_week = w
             week_start_eq = eq_before
@@ -482,12 +508,19 @@ def run(
             and _in_utc_session(nxt.ts, session_start_utc, session_end_utc)
             and not in_news_blackout(nxt.ts)
             and not (block_entry_fn is not None and block_entry_fn(nxt.ts))
+            and (
+                max_trades_per_day <= 0
+                or trades_by_day.get(_trading_day(nxt.ts, start_minutes), 0)
+                < max_trades_per_day
+            )
             and _macro_allows_entry(
                 want, macro_snap, macro_bias_mode, macro_bias_threshold
             )
         ):
             stop_distance = strategy.stop_distance(bars[: i + 1])
             if stop_distance > 0:
+                entry_day = _trading_day(nxt.ts, start_minutes)
+                trades_by_day[entry_day] = trades_by_day.get(entry_day, 0) + 1
                 entry = nxt.open + costs.spread / 2.0 * want
                 init_stop = entry - stop_distance * want
                 filled = {

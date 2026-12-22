@@ -153,7 +153,7 @@ func (c WorkspaceConfig) Validate() error {
 		return errors.New("gateway: target_rr must be > 0")
 	}
 	switch c.StrategyFamily {
-	case "donchian-breakout", "mean-reversion", "scalp-momentum", "dv-zscore-regime", "htf-trend-pullback", "technical-basic":
+	case "donchian-breakout", "mean-reversion", "scalp-momentum", "dv-zscore-regime", "htf-trend-pullback", "technical-basic", "weekly-sniper":
 	default:
 		return fmt.Errorf("gateway: unknown strategy_family %q", c.StrategyFamily)
 	}
@@ -170,6 +170,9 @@ func (c WorkspaceConfig) Validate() error {
 	if err := validateParamsMap(c.Params, 0); err != nil {
 		return err
 	}
+	if _, err := maxTradesPerDayFromParams(c.Params); err != nil {
+		return err
+	}
 	if len(c.Params) > 0 {
 		encoded, err := json.Marshal(c.Params)
 		if err != nil {
@@ -184,6 +187,59 @@ func (c WorkspaceConfig) Validate() error {
 		return nil
 	}
 	return nil
+}
+
+// maxTradesPerDayFromParams validates the per-workspace daily entry cap from
+// StrategySpec params (top-level, entry, or execution section). Zero means
+// unlimited; malformed or out-of-range values fail closed.
+func maxTradesPerDayFromParams(params map[string]any) (int, error) {
+	if len(params) == 0 {
+		return 0, nil
+	}
+	var raw any
+	found := false
+	for _, key := range []string{"max_trades_per_day"} {
+		if value, ok := params[key]; ok {
+			raw, found = value, true
+			break
+		}
+	}
+	if !found {
+		for _, section := range []string{"entry", "execution"} {
+			sub, ok := params[section].(map[string]any)
+			if !ok {
+				continue
+			}
+			if value, exists := sub["max_trades_per_day"]; exists {
+				raw, found = value, true
+				break
+			}
+		}
+	}
+	if !found || raw == nil {
+		return 0, nil
+	}
+	var value float64
+	switch typed := raw.(type) {
+	case float64:
+		value = typed
+	case int:
+		value = float64(typed)
+	case int64:
+		value = float64(typed)
+	case json.Number:
+		parsed, err := typed.Float64()
+		if err != nil {
+			return 0, errors.New("gateway: max_trades_per_day must be an integer 0..20")
+		}
+		value = parsed
+	default:
+		return 0, errors.New("gateway: max_trades_per_day must be an integer 0..20")
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) || value != math.Trunc(value) || value < 0 || value > 20 {
+		return 0, errors.New("gateway: max_trades_per_day must be an integer 0..20")
+	}
+	return int(value), nil
 }
 
 func (c WorkspaceConfig) Hash() (string, error) {
@@ -561,7 +617,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 
-	cfg, limits, equity, dayPnL, open, consecLosses, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID)
+	cfg, limits, equity, dayPnL, open, consecLosses, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID, intentID)
 	if err != nil {
 		return IntentResult{}, err
 	}
@@ -612,11 +668,23 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	if err != nil {
 		return IntentResult{}, err
 	}
+	tradesToday := 0
+	if limits.MaxTradesPerDay > 0 {
+		since := account.TradingDayStart(cfg.SessionStartUTC, g.now())
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM intents
+			WHERE workspace_id = $1 AND id <> $2 AND created_at >= $3
+			  AND state IN ('proposed', 'filled', 'unknown')`,
+			req.WorkspaceID, intentID, since).Scan(&tradesToday); err != nil {
+			return IntentResult{}, err
+		}
+	}
 	decision := risk.Check(risk.State{
 		Equity:        equity,
 		MarginFree:    req.MarginFree,
 		DayPnL:        dayPnL,
 		OpenPositions: open,
+		TradesToday:   tradesToday,
 		ConsecLosses:  consecLosses,
 		Now:           g.now().UTC(),
 		Session:       session,
@@ -831,23 +899,35 @@ func (g *Gateway) Pnl(ctx context.Context) (PnlView, error) {
 	return v, err
 }
 
-func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, int, bool, bool, error) {
+func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID, currentIntentID int64) (WorkspaceConfig, risk.Limits, float64, float64, int, int, bool, bool, error) {
 	var cfg WorkspaceConfig
 	var limits risk.Limits
 	var equity, dayPnL float64
 	var open, consecLosses int
 	var halted, allowLive bool
 	var dayStartAt *time.Time
+	var paramsJSON []byte
 
 	if err := tx.QueryRow(ctx, `
 		SELECT instrument, broker_symbol, timeframe, session_start_utc, session_end_utc,
-		       target_wr, target_rr, daily_dd_pct, strategy_family
+		       target_wr, target_rr, daily_dd_pct, strategy_family, params
 		FROM workspace_configs WHERE workspace_id = $1`, workspaceID).Scan(
 		&cfg.Instrument, &cfg.BrokerSymbol, &cfg.Timeframe, &cfg.SessionStartUTC,
-		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.DailyDDPct, &cfg.StrategyFamily,
+		&cfg.SessionEndUTC, &cfg.TargetWR, &cfg.TargetRR, &cfg.DailyDDPct, &cfg.StrategyFamily, &paramsJSON,
 	); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
+	if len(paramsJSON) > 0 {
+		cfg.Params = map[string]any{}
+		if err := json.Unmarshal(paramsJSON, &cfg.Params); err != nil {
+			return cfg, limits, 0, 0, 0, 0, false, false, err
+		}
+	}
+	maxTradesPerDay, err := maxTradesPerDayFromParams(cfg.Params)
+	if err != nil {
+		return cfg, limits, 0, 0, 0, 0, false, false, err
+	}
+	limits.MaxTradesPerDay = maxTradesPerDay
 	cfg.BrokerSymbol = canonical.WorkspaceBrokerSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
 	if err := tx.QueryRow(ctx, `
 		SELECT max_risk_pct, daily_dd_pct, max_positions, max_consec_losses, allow_live, no_weekend_holding, no_overnight_holding FROM account_guardrails WHERE account_id = 1`).
@@ -860,10 +940,19 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	// Count open positions account-wide so account_guardrails.max_positions is
-	// never bypassed across workspace transitions.
+	// never bypassed across workspace transitions. Pending/unknown intents also
+	// hold a slot fail-closed until reconciled.
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&open); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
+	var pending int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM intents
+		WHERE workspace_id = $1 AND id <> $2 AND state IN ('proposed', 'unknown')`,
+		workspaceID, currentIntentID).Scan(&pending); err != nil {
+		return cfg, limits, 0, 0, 0, 0, false, false, err
+	}
+	open += pending
 	if limits.MaxConsecLosses > 0 {
 		since := account.TradingDayStart(cfg.SessionStartUTC, g.now())
 		if dayStartAt != nil && dayStartAt.UTC().After(since) {

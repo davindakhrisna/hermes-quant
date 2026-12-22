@@ -15,6 +15,7 @@ from strategies.families import (
     DVZScoreRegime,
     HTFTrendPullback,
     TechnicalBasic,
+    WeeklySniper,
 )
 from strategies.spec import ExitSpec, parse_strategy_spec
 
@@ -469,6 +470,16 @@ def make_strategy(params: dict | None, family: str = "donchian-breakout"):
                 min_atr_ratio=float(entry.get("min_atr_ratio", 0.0)),
             ),
             ex,
+        )
+    if family == "weekly-sniper":
+        return WeeklySniper(
+            trend_ema=int(entry.get("trend_ema", 200)),
+            fast_ema=int(entry.get("fast_ema", 20)),
+            rsi_period=int(entry.get("rsi_period", 14)),
+            rsi_pullback_max=float(entry.get("rsi_pullback_max", 45.0)),
+            atr_ratio_cap=float(entry.get("atr_ratio_cap", 0.0)),
+            regime_filter=spec.regime_filter,
+            exit_spec=ex,
         )
     return _attach_exit_spec(
         DonchianBreakout(

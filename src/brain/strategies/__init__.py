@@ -5,6 +5,7 @@ from strategies.families import (
     DVZScoreRegime,
     HTFTrendPullback,
     TechnicalBasic,
+    WeeklySniper,
 )
 from strategies.spec import (
     ExitSpec,
@@ -23,6 +24,7 @@ __all__ = [
     "StrategySpec",
     "TechnicalBasic",
     "ValidationReport",
+    "WeeklySniper",
     "parse_strategy_spec",
     "synthetic_fixtures",
     "validate_strategy",

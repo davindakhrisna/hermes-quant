@@ -36,6 +36,22 @@ func (g *Gateway) EvaluateWorkspaceGate(ctx context.Context, workspaceID int64) 
 	return evaluateWorkspaceGate(ctx, g.pool, workspaceID)
 }
 
+func workspaceMaxTradesPerDayTx(ctx context.Context, q gateQuerier, workspaceID int64) (int, error) {
+	var raw []byte
+	if err := q.QueryRow(ctx, `
+		SELECT params FROM workspace_configs WHERE workspace_id = $1`, workspaceID).Scan(&raw); err != nil {
+		return 0, err
+	}
+	if len(raw) == 0 {
+		return 0, nil
+	}
+	var params map[string]any
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return 0, err
+	}
+	return maxTradesPerDayFromParams(params)
+}
+
 func evaluateWorkspaceGate(ctx context.Context, q gateQuerier, workspaceID int64) (WorkspaceGateResult, error) {
 	th := gate.DefaultThresholds()
 	if err := q.QueryRow(ctx, `
@@ -46,8 +62,18 @@ func evaluateWorkspaceGate(ctx context.Context, q gateQuerier, workspaceID int64
 		&th.MaxDrawdownR, &th.MinLast50); err != nil {
 		return WorkspaceGateResult{}, err
 	}
+	var sessionStart string
+	if err := q.QueryRow(ctx, `
+		SELECT session_start_utc FROM workspace_configs WHERE workspace_id = $1`, workspaceID).Scan(&sessionStart); err != nil {
+		return WorkspaceGateResult{}, err
+	}
+	capPerDay, err := workspaceMaxTradesPerDayTx(ctx, q, workspaceID)
+	if err != nil {
+		return WorkspaceGateResult{}, err
+	}
+	th.TargetTrades = gate.EffectiveTargetTrades(th.TargetTrades, capPerDay)
 	rows, err := q.Query(ctx, `
-		SELECT r_multiple, source FROM (
+		SELECT r_multiple, source, ts FROM (
 			SELECT rt.r_multiple::double precision AS r_multiple,
 			       'historical_paper'::text AS source,
 			       rt.closed_at AS ts, rt.id AS tie
@@ -77,15 +103,16 @@ func evaluateWorkspaceGate(ctx context.Context, q gateQuerier, workspaceID int64
 		return WorkspaceGateResult{}, err
 	}
 	defer rows.Close()
-	rs := make([]float64, 0, 256)
+	samples := make([]gate.Sample, 0, 256)
 	sources := map[string]int{"historical_paper": 0, "paper": 0, "live": 0}
 	for rows.Next() {
 		var rMultiple float64
 		var source string
-		if err := rows.Scan(&rMultiple, &source); err != nil {
+		var ts time.Time
+		if err := rows.Scan(&rMultiple, &source, &ts); err != nil {
 			return WorkspaceGateResult{}, err
 		}
-		rs = append(rs, rMultiple)
+		samples = append(samples, gate.Sample{R: rMultiple, ClosedAt: ts.UTC().Unix()})
 		if _, ok := sources[source]; ok {
 			sources[source]++
 		}
@@ -93,11 +120,11 @@ func evaluateWorkspaceGate(ctx context.Context, q gateQuerier, workspaceID int64
 	if err := rows.Err(); err != nil {
 		return WorkspaceGateResult{}, err
 	}
-	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
-		rs[i], rs[j] = rs[j], rs[i]
+	for i, j := 0, len(samples)-1; i < j; i, j = i+1, j-1 {
+		samples[i], samples[j] = samples[j], samples[i]
 	}
 	return WorkspaceGateResult{
-		Verdict: gate.EvaluateWithThresholds(rs, th),
+		Verdict: gate.EvaluateSamplesWithThresholds(samples, th, sessionStart),
 		Sources: sources,
 	}, nil
 }
@@ -188,9 +215,21 @@ func prepareReplayTestTx(
 	if active != nil {
 		return 0, ErrReplayBusy
 	}
-	_, snapshot, hash, err := loadReplayProfileTx(ctx, tx)
+	p, snapshot, hash, err := loadReplayProfileTx(ctx, tx)
 	if err != nil {
 		return 0, err
+	}
+	capPerDay, err := workspaceMaxTradesPerDayTx(ctx, tx, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	if capPerDay > 0 {
+		p.GateTargetTrades = gate.EffectiveTargetTrades(p.GateTargetTrades, capPerDay)
+		snapshot, err = json.Marshal(p)
+		if err != nil {
+			return 0, err
+		}
+		hash = profileFingerprint(p)
 	}
 	var testID int64
 	err = tx.QueryRow(ctx, `

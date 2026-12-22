@@ -235,7 +235,74 @@ CANDIDATE_LIBRARY = [
         "rsi_sell_min": 65.0,
         "exit": {"stop_atr": 2.0, "reward_ratio": 2.0},
     },
+    {
+        "family": "weekly-sniper",
+        "trend_ema": 200,
+        "fast_ema": 20,
+        "rsi_period": 14,
+        "rsi_pullback_max": 45.0,
+        "atr_ratio_cap": 1.5,
+        "exit": {
+            "stop_atr": 1.5,
+            "reward_ratio": 2.0,
+            "be_trigger_r": 1.0,
+            "max_hold_bars": 64,
+        },
+    },
+    {
+        "family": "weekly-sniper",
+        "trend_ema": 400,
+        "fast_ema": 20,
+        "rsi_period": 14,
+        "rsi_pullback_max": 45.0,
+        "atr_ratio_cap": 1.2,
+        "session": "12:00-20:00",
+        "exit": {
+            "stop_atr": 1.25,
+            "reward_ratio": 1.5,
+            "be_trigger_r": 1.0,
+            "trail_atr": 1.0,
+            "max_hold_bars": 32,
+        },
+    },
+    {
+        "family": "weekly-sniper",
+        "trend_ema": 200,
+        "fast_ema": 10,
+        "rsi_period": 7,
+        "rsi_pullback_max": 40.0,
+        "session": "07:00-21:00",
+        "exit": {
+            "stop_atr": 1.0,
+            "reward_ratio": 1.0,
+            "be_trigger_r": 0.5,
+            "max_hold_bars": 32,
+        },
+    },
+    {
+        "family": "weekly-sniper",
+        "trend_ema": 100,
+        "fast_ema": 20,
+        "rsi_period": 14,
+        "rsi_pullback_max": 50.0,
+        "atr_ratio_cap": 1.2,
+        "exit": {
+            "stop_atr": 1.5,
+            "reward_ratio": 2.0,
+            "be_trigger_r": 1.0,
+            "exit_on_reverse": True,
+        },
+    },
 ]
+
+
+MAX_TRADING_DAYS_PER_REPLAY_WINDOW = 120
+
+
+def _effective_target_trades(configured: int, max_trades_per_day: int) -> int:
+    if configured <= 0 or max_trades_per_day <= 0:
+        return configured
+    return min(configured, max_trades_per_day * MAX_TRADING_DAYS_PER_REPLAY_WINDOW)
 
 
 def _thresholds(settings: dict) -> dict:
@@ -375,6 +442,29 @@ def _windows(symbol: str, bars: list[engine.Bar], timeframe: str) -> list[dict]:
     return out
 
 
+def _weekly_metrics(trades: list, window_start: float, window_end: float) -> dict:
+    if not trades:
+        return {
+            "weekly_avg": 0.0,
+            "weekly_worst": 0.0,
+            "weeks_with_trades": 0,
+            "trades_per_day": 0.0,
+        }
+    weeks: dict[tuple[int, int], float] = {}
+    for trade in trades:
+        stamp = datetime.fromtimestamp(int(trade.exit_ts), tz=UTC).date()
+        iso = stamp.isocalendar()
+        key = (iso.year, iso.week)
+        weeks[key] = weeks.get(key, 0.0) + trade.r_multiple
+    span_days = max(1.0, (float(window_end) - float(window_start)) / 86400.0)
+    return {
+        "weekly_avg": sum(t.r_multiple for t in trades) / max(1.0, span_days / 7.0),
+        "weekly_worst": min(weeks.values()),
+        "weeks_with_trades": len(weeks),
+        "trades_per_day": len(trades) / span_days,
+    }
+
+
 def _evaluate_candidate(
     candidate: dict,
     windows: list[dict],
@@ -388,17 +478,26 @@ def _evaluate_candidate(
         start, end = session.split("-", 1)
     else:
         start, end = "", ""
-    params = {k: v for k, v in candidate.items() if k != "session"}
+    family = str(candidate.get("family") or "mean-reversion")
+    max_trades_per_day = int(candidate.get("max_trades_per_day") or 1)
+    params = {
+        k: v
+        for k, v in candidate.items()
+        if k not in ("session", "family", "max_trades_per_day")
+    }
     params["risk_pct"] = 0.25
+    params["max_trades_per_day"] = max_trades_per_day
     workspace = {
         "symbol": "symbol",
         "timeframe": "M15",
         "instrument": "XAUUSD",
-        "strategy_family": "mean-reversion",
+        "strategy_family": family,
         "params": params,
         "session_start_utc": start,
         "session_end_utc": end,
     }
+    effective_th = dict(th)
+    effective_th["n"] = _effective_target_trades(th["n"], max_trades_per_day)
     results = []
     for win in windows:
         ws = dict(workspace)
@@ -411,33 +510,42 @@ def _evaluate_candidate(
             costs,
             start_ts=win["start"],
             window_end_ts=win["end"],
-            max_trades=th["n"],
+            max_trades=effective_th["n"],
             news_windows=win["news"],
             initial_equity=10_000.0,
             ignore_weekend_holding=True,
             ignore_overnight_holding=True,
         )
-        rs = [t.r_multiple for t in res.trades if t.entry_ts > win["start"]]
-        results.append(_metrics(rs))
+        trades = [t for t in res.trades if t.entry_ts > win["start"]]
+        metrics = _metrics([t.r_multiple for t in trades])
+        metrics.update(_weekly_metrics(trades, win["start"], win["end"]))
+        metrics["target"] = effective_th["n"]
+        results.append(metrics)
     if not results:
         return -1e9, []
     recent = results[0]
     avg_exp = sum(m["exp"] for m in results) / len(results)
     avg_pf = sum(min(m["pf"], 3.0) for m in results) / len(results)
     avg_dd = sum(m["dd"] for m in results) / len(results)
-    pass_count = sum(1 for m in results if _passed(m, th))
-    sample_gap = max(0, th["n"] - recent["n"])
+    avg_weekly = sum(m["weekly_avg"] for m in results) / len(results)
+    worst_weekly = min(m["weekly_worst"] for m in results)
+    pass_count = sum(1 for m in results if _passed(m, effective_th))
+    sample_gap = max(0, effective_th["n"] - recent["n"])
     score = (
         pass_count * 100.0
-        + (50.0 if _passed(recent, th) else 0.0)
+        + (50.0 if _passed(recent, effective_th) else 0.0)
+        + recent["weekly_avg"] * 60.0
+        + avg_weekly * 30.0
+        + recent["wr"] * 0.4
         + recent["exp"] * 20.0
         + avg_exp * 10.0
         + avg_pf * 3.0
         - avg_dd * 0.2
         - recent["dd"] * 0.1
+        - worst_weekly * 5.0
         - sample_gap * 0.5
     )
-    if recent["last50"] < th["last50"]:
+    if recent["last50"] < effective_th["last50"]:
         score -= 20.0
     return score, results
 
@@ -552,18 +660,23 @@ def poll_once() -> int:
             score, candidate, results = best
             trial = int(time.time()) % 99991 or 1
             day = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+            candidate_family = str(candidate.get("family") or "mean-reversion")
+            candidate_params = {
+                k: v for k, v in candidate.items() if k not in ("session", "family")
+            }
             config = {
                 "instrument": canonical,
                 "broker_symbol": symbol,
                 "timeframe": "M15",
                 "session_start_utc": "00:00",
                 "session_end_utc": "23:59",
-                "target_wr": 60.0,
+                "target_wr": 80.0,
                 "target_rr": 2.0,
-                "daily_dd_pct": min(3.0, float(settings.get("daily_dd_pct") or 3.0)),
-                "strategy_family": "mean-reversion",
+                "daily_dd_pct": min(3.2, float(settings.get("daily_dd_pct") or 3.0)),
+                "strategy_family": candidate_family,
                 "params": {
-                    **{k: v for k, v in candidate.items() if k != "session"},
+                    **candidate_params,
+                    "max_trades_per_day": int(candidate.get("max_trades_per_day") or 1),
                     "risk_pct": 0.25,
                     "optimizer_trial": trial,
                 },

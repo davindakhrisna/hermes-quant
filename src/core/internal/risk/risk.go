@@ -22,6 +22,7 @@ type Limits struct {
 	MaxRiskPct         float64
 	DailyDDPct         float64
 	MaxPositions       int
+	MaxTradesPerDay    int
 	MaxConsecLosses    int
 	NoWeekendHolding   bool
 	NoOvernightHolding bool
@@ -70,6 +71,7 @@ type State struct {
 	MarginFree    float64
 	DayPnL        float64
 	OpenPositions int
+	TradesToday   int
 	ConsecLosses  int
 	Now           time.Time
 	Session       Session
@@ -107,6 +109,9 @@ func Check(state State, order Order) Decision {
 	}
 	if state.OpenPositions >= state.Limits.MaxPositions {
 		return Deny("risk:max-positions")
+	}
+	if state.Limits.MaxTradesPerDay > 0 && state.TradesToday >= state.Limits.MaxTradesPerDay {
+		return Deny(fmt.Sprintf("risk:max-trades-per-day %d >= %d", state.TradesToday, state.Limits.MaxTradesPerDay))
 	}
 	// Daily loss: DayPnL is signed, a loss is negative. Fail closed on
 	// non-positive equity rather than skipping the drawdown gate.

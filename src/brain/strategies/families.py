@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from indicators.common import atr_last, ema_last, ema_series
+from indicators.common import atr_last, atr_series, ema_last, ema_series
 from indicators.dv_zscore import (
     VSI_REGIME_EXTREME_PANIC,
     VSI_REGIME_OVERHEATED,
@@ -30,6 +30,7 @@ ALL_FAMILIES = (
     "dv-zscore-regime",
     "htf-trend-pullback",
     "technical-basic",
+    "weekly-sniper",
 )
 
 
@@ -329,6 +330,104 @@ class HTFTrendPullback:
                     side = -1
             out[i] = side
         return out
+
+
+class WeeklySniper:
+    """Trend-aligned pullback reclaim designed for one high-conviction trade per day."""
+
+    def __init__(
+        self,
+        trend_ema: int = 200,
+        fast_ema: int = 20,
+        rsi_period: int = 14,
+        rsi_pullback_max: float = 45.0,
+        atr_ratio_cap: float = 0.0,
+        regime_filter: RegimeFilterSpec | None = None,
+        exit_spec: ExitSpec | None = None,
+    ) -> None:
+        if trend_ema < 20 or fast_ema < 2 or fast_ema >= trend_ema:
+            raise ValueError("strategy: weekly-sniper needs fast_ema < trend_ema")
+        if rsi_period < 2:
+            raise ValueError("strategy: weekly-sniper rsi_period must be >= 2")
+        if not (0.0 <= rsi_pullback_max <= 50.0):
+            raise ValueError("strategy: weekly-sniper rsi_pullback_max must be 0..50")
+        if atr_ratio_cap < 0:
+            raise ValueError("strategy: weekly-sniper atr_ratio_cap must be >= 0")
+        self.trend_ema = trend_ema
+        self.fast_ema = fast_ema
+        self.rsi_period = rsi_period
+        self.rsi_pullback_max = rsi_pullback_max
+        self.atr_ratio_cap = atr_ratio_cap
+        self.regime_filter = regime_filter or RegimeFilterSpec(vsi_enabled=False)
+        self.exit_spec = exit_spec or ExitSpec(stop_atr=1.5, reward_ratio=2.0)
+        self.atr_period = self.exit_spec.atr_period
+        self.stop_atr = self.exit_spec.stop_atr
+        self.reward_ratio = self.exit_spec.reward_ratio
+        self.be_trigger_r = self.exit_spec.be_trigger_r
+        self.trail_atr = self.exit_spec.trail_atr
+        self.exit_on_reverse = self.exit_spec.exit_on_reverse
+        self.max_hold_bars = self.exit_spec.max_hold_bars
+
+    def stop_distance(self, bars: Sequence) -> float:
+        return atr_last(bars, self.atr_period) * self.stop_atr
+
+    def signals(self, bars: Sequence) -> list[int]:
+        n = len(bars)
+        out = [0] * n
+        warmup = max(self.trend_ema, self.fast_ema, self.rsi_period) + 2
+        if n <= warmup:
+            return out
+        closes = [float(bar.close) for bar in bars]
+        trend = ema_series(closes, self.trend_ema)
+        fast = ema_series(closes, self.fast_ema)
+        rsi = rsi_series(closes, self.rsi_period)
+        fast_atr: list[float] = []
+        slow_atr: list[float] = []
+        if self.atr_ratio_cap > 0:
+            fast_atr = atr_series(bars, 14)
+            slow_atr = atr_series(bars, 96)
+        for i in range(warmup, n):
+            close = closes[i]
+            prev = closes[i - 1]
+            if trend[i] <= 0 or trend[i - 1] <= 0 or fast[i] <= 0 or fast[i - 1] <= 0:
+                continue
+            if not (math.isfinite(rsi[i]) and math.isfinite(rsi[i - 1])):
+                continue
+            if self.atr_ratio_cap > 0:
+                f_atr = fast_atr[i]
+                s_atr = slow_atr[i]
+                if not (f_atr > 0 and s_atr > 0):
+                    continue
+                if not (math.isfinite(f_atr) and math.isfinite(s_atr)):
+                    continue
+                if f_atr / s_atr >= self.atr_ratio_cap:
+                    continue
+            if (
+                trend[i] > trend[i - 1]
+                and close > trend[i]
+                and prev <= fast[i - 1]
+                and close > fast[i]
+                and rsi[i - 1] <= self.rsi_pullback_max
+                and rsi[i] < 70.0
+                and close > prev
+            ):
+                out[i] = 1
+            elif (
+                trend[i] < trend[i - 1]
+                and close < trend[i]
+                and prev >= fast[i - 1]
+                and close < fast[i]
+                and rsi[i - 1] >= 100.0 - self.rsi_pullback_max
+                and rsi[i] > 30.0
+                and close < prev
+            ):
+                out[i] = -1
+        return out
+
+    def signal(self, bars: Sequence) -> int:
+        if not bars:
+            return 0
+        return self.signals(bars)[-1]
 
 
 class TechnicalBasic:

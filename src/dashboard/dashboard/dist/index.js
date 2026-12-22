@@ -15,6 +15,7 @@
 			"scalp-momentum",
 			"dv-zscore-regime",
 			"htf-trend-pullback",
+			"weekly-sniper",
 		];
 		var TABS = [
 			{ id: "overview", label: "Overview" },

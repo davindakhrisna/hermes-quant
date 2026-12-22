@@ -1,7 +1,11 @@
 // Package gate turns a series of R multiples into a promotion verdict.
 package gate
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
 
 const (
 	TargetTrades    = 200
@@ -9,6 +13,11 @@ const (
 	MinProfitFactor = 1.3
 	MaxDrawdownR    = 12.0
 	MinLast50       = 0.0
+
+	// MaxTradingDaysPerReplayWindow is the conservative number of 5-day
+	// trading weeks inside the 180-day replay window used to cap the effective
+	// sample target when a workspace limits entries per day.
+	MaxTradingDaysPerReplayWindow = 120
 )
 
 type Metrics struct {
@@ -17,6 +26,10 @@ type Metrics struct {
 	ProfitFactor     float64 `json:"profit_factor"`
 	MaxDrawdownR     float64 `json:"max_drawdown_r"`
 	Last50Expectancy float64 `json:"last50_expectancy_r"`
+	WinRatePct       float64 `json:"win_rate_pct"`
+	WeeklyAvgR       float64 `json:"weekly_avg_r"`
+	WeeklyWorstR     float64 `json:"weekly_worst_r"`
+	TradesPerWeek    float64 `json:"trades_per_week"`
 }
 
 type Thresholds struct {
@@ -37,6 +50,24 @@ func DefaultThresholds() Thresholds {
 	}
 }
 
+// EffectiveTargetTrades keeps the gate sample requirement attainable when a
+// workspace caps entries per trading day inside the 180-day replay window.
+func EffectiveTargetTrades(configured, maxTradesPerDay int) int {
+	if configured <= 0 || maxTradesPerDay <= 0 {
+		return configured
+	}
+	maxPossible := maxTradesPerDay * MaxTradingDaysPerReplayWindow
+	if configured > maxPossible {
+		return maxPossible
+	}
+	return configured
+}
+
+type Sample struct {
+	R        float64
+	ClosedAt int64
+}
+
 type Verdict struct {
 	Pass     bool     `json:"pass"`
 	Reasons  []string `json:"reasons"`
@@ -51,15 +82,18 @@ func Compute(rs []float64) Metrics {
 		return m
 	}
 	sum, wins, losses := 0.0, 0.0, 0.0
+	winCount := 0
 	for _, r := range rs {
 		sum += r
 		if r > 0 {
 			wins += r
+			winCount++
 		} else {
 			losses += -r
 		}
 	}
 	m.ExpectancyR = sum / float64(m.N)
+	m.WinRatePct = 100.0 * float64(winCount) / float64(m.N)
 	if losses > 0 {
 		m.ProfitFactor = wins / losses
 	} else if wins > 0 {
@@ -88,11 +122,85 @@ func Compute(rs []float64) Metrics {
 	return m
 }
 
-func Evaluate(rs []float64) Verdict {
-	return EvaluateWithThresholds(rs, DefaultThresholds())
+func sessionStartMinutes(raw string) int {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return 0
+	}
+	var h, m int
+	if _, err := fmt.Sscanf(text, "%d:%d", &h, &m); err != nil {
+		return 0
+	}
+	if h < 0 || h >= 24 || m < 0 || m >= 60 {
+		return 0
+	}
+	return h*60 + m
 }
 
-func EvaluateWithThresholds(rs []float64, t Thresholds) Verdict {
+func tradingWeekMonday(ts int64, startMinutes int) time.Time {
+	shifted := time.Unix(ts, 0).UTC().Add(-time.Duration(startMinutes) * time.Minute)
+	d := time.Date(shifted.Year(), shifted.Month(), shifted.Day(), 0, 0, 0, 0, time.UTC)
+	weekday := int(d.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	return d.AddDate(0, 0, -(weekday - 1))
+}
+
+func ComputeSamples(samples []Sample, sessionStartUTC string) Metrics {
+	rs := make([]float64, len(samples))
+	hasTimestamps := false
+	for i, sample := range samples {
+		rs[i] = sample.R
+		if sample.ClosedAt > 0 {
+			hasTimestamps = true
+		}
+	}
+	m := Compute(rs)
+	if m.N == 0 || !hasTimestamps {
+		return m
+	}
+	startMinutes := sessionStartMinutes(sessionStartUTC)
+	weekly := map[int64]float64{}
+	var first, last time.Time
+	for _, sample := range samples {
+		if sample.ClosedAt <= 0 {
+			continue
+		}
+		monday := tradingWeekMonday(sample.ClosedAt, startMinutes)
+		key := monday.Unix()
+		weekly[key] += sample.R
+		if first.IsZero() || monday.Before(first) {
+			first = monday
+		}
+		if last.IsZero() || monday.After(last) {
+			last = monday
+		}
+	}
+	if first.IsZero() {
+		return m
+	}
+	weeks := int(last.Sub(first).Hours()/24/7) + 1
+	if weeks < 1 {
+		weeks = 1
+	}
+	total := 0.0
+	worst := 0.0
+	seen := false
+	for _, sum := range weekly {
+		total += sum
+		if !seen || sum < worst {
+			worst = sum
+			seen = true
+		}
+	}
+	m.WeeklyAvgR = total / float64(weeks)
+	m.WeeklyWorstR = worst
+	m.TradesPerWeek = float64(m.N) / float64(weeks)
+	return m
+}
+
+func verdictFromMetrics(m Metrics, t Thresholds) Verdict {
 	if t.TargetTrades <= 0 {
 		t.TargetTrades = TargetTrades
 	}
@@ -102,7 +210,6 @@ func EvaluateWithThresholds(rs []float64, t Thresholds) Verdict {
 	if t.MaxDrawdownR <= 0 {
 		t.MaxDrawdownR = MaxDrawdownR
 	}
-	m := Compute(rs)
 	v := Verdict{Pass: true, Metrics: m, Target: t.TargetTrades, Progress: m.N, Reasons: []string{}}
 	if m.N < t.TargetTrades {
 		v.Pass = false
@@ -125,4 +232,16 @@ func EvaluateWithThresholds(rs []float64, t Thresholds) Verdict {
 		v.Reasons = append(v.Reasons, "last 50 trades below minimum")
 	}
 	return v
+}
+
+func Evaluate(rs []float64) Verdict {
+	return EvaluateWithThresholds(rs, DefaultThresholds())
+}
+
+func EvaluateWithThresholds(rs []float64, t Thresholds) Verdict {
+	return verdictFromMetrics(Compute(rs), t)
+}
+
+func EvaluateSamplesWithThresholds(samples []Sample, t Thresholds, sessionStartUTC string) Verdict {
+	return verdictFromMetrics(ComputeSamples(samples, sessionStartUTC), t)
 }

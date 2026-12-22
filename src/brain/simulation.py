@@ -233,6 +233,7 @@ def simulate(
         trade_start_ts=start_ts,
         window_end_ts=window_end_ts,
         max_trades=max_trades,
+        max_trades_per_day=spec.max_trades_per_day,
         guardrails=replay_guardrails,
         news_windows=news_windows,
         block_entry_fn=block_entry,

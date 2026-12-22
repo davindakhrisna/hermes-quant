@@ -494,12 +494,22 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, symbol)
+	since := account.TradingDayStart(start, time.Now().UTC())
+	var entriesToday int
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT count(*) FROM intents
+		WHERE workspace_id = $1 AND created_at >= $2
+		  AND state IN ('proposed', 'filled', 'unknown')`, id, since).Scan(&entriesToday); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id, "instrument": instrument, "symbol": symbol, "timeframe": timeframe,
 		"session_start_utc": start, "session_end_utc": end,
 		"target_wr": targetWR, "target_rr": targetRR, "daily_dd_pct": dailyDD,
 		"strategy_family": family, "params": json.RawMessage(params),
-		"paused": pausedAt != nil, "pause_reason": pauseReason,
+		"entries_today": entriesToday,
+		"paused":        pausedAt != nil, "pause_reason": pauseReason,
 	})
 }
 
