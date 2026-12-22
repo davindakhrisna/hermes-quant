@@ -8,12 +8,18 @@ x-hardening: &hardening
   security_opt:
     - no-new-privileges:true
 
+# Per-service caps fit the 15 GiB node without the old tight ceilings:
+# 11 GiB total memory and 13 GiB memory+swap, leaving host headroom and
+# preventing any single container from exhausting RAM/swap.
+
 name: hermes-quant
 
 services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1280m
     logging: *logs
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cloudquant}
@@ -32,6 +38,8 @@ services:
     image: ${HERMES_QUANT_MT5_IMAGE:-hermes-quant-mt5}
     container_name: mt5
     restart: unless-stopped
+    mem_limit: 3g
+    memswap_limit: 3328m
     logging: *logs
     networks:
       - execution
@@ -59,6 +67,8 @@ services:
     build: ./src/bridge
     image: ${HERMES_QUANT_BRIDGE_IMAGE:-hermes-quant-bridge}
     restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 768m
     logging: *logs
     networks:
       - execution
@@ -87,6 +97,8 @@ services:
     build: ./src/core
     image: ${HERMES_QUANT_CORE_IMAGE:-hermes-quant-core}
     restart: unless-stopped
+    mem_limit: 768m
+    memswap_limit: 1024m
     logging: *logs
     networks:
       - default
@@ -118,6 +130,8 @@ services:
   qdrant:
     image: qdrant/qdrant@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
     restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 768m
     logging: *logs
     volumes:
       - qdrantdata:/qdrant/storage
@@ -135,6 +149,8 @@ services:
     build: ./src/brain
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
+    mem_limit: 2g
+    memswap_limit: 2304m
     logging: *logs
     environment:
       - PORT=8081
@@ -167,6 +183,8 @@ services:
     profiles: ["hermes"]
     image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
     restart: unless-stopped
+    mem_limit: 3g
+    memswap_limit: 3328m
     logging: *logs
     environment:
       - HERMES_UID=${UID:-1000}
@@ -203,6 +221,8 @@ services:
     <<: *hardening
     image: postgres:17-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    memswap_limit: 512m
     logging: *logs
     environment:
       - PGPASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
