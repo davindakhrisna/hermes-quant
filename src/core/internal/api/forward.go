@@ -314,6 +314,11 @@ func validateTradeInputs(trades []tradeInput) error {
 		if tr.OpenedAt <= 0 || tr.ClosedAt <= 0 || tr.ClosedAt < tr.OpenedAt {
 			return errors.New("api: trade timestamps must be positive and ordered")
 		}
+		if math.IsNaN(tr.OpenPrice) || math.IsInf(tr.OpenPrice, 0) ||
+			math.IsNaN(tr.ClosePrice) || math.IsInf(tr.ClosePrice, 0) ||
+			tr.OpenPrice <= 0 || tr.ClosePrice <= 0 {
+			return errors.New("api: trade prices must be finite and positive")
+		}
 		if tr.Side != "buy" && tr.Side != "sell" {
 			return errors.New("api: trade side must be buy or sell")
 		}

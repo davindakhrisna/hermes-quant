@@ -60,11 +60,13 @@ func TestValidateTradeInputs(t *testing.T) {
 		t.Fatalf("valid trades rejected: %v", err)
 	}
 	bad := []tradeInput{
-		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: math.NaN()},
-		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, GrossRMultiple: math.Inf(1)},
-		{Side: "buy", OpenedAt: 0, ClosedAt: 20, RMultiple: 1},
-		{Side: "buy", OpenedAt: 20, ClosedAt: 10, RMultiple: 1},
-		{Side: "hold", OpenedAt: 10, ClosedAt: 20, RMultiple: 1},
+		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: math.NaN(), OpenPrice: 1, ClosePrice: 2},
+		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, GrossRMultiple: math.Inf(1), OpenPrice: 1, ClosePrice: 2},
+		{Side: "buy", OpenedAt: 0, ClosedAt: 20, RMultiple: 1, OpenPrice: 1, ClosePrice: 2},
+		{Side: "buy", OpenedAt: 20, ClosedAt: 10, RMultiple: 1, OpenPrice: 1, ClosePrice: 2},
+		{Side: "hold", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, OpenPrice: 1, ClosePrice: 2},
+		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, OpenPrice: 0, ClosePrice: 2},
+		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, OpenPrice: 1, ClosePrice: math.Inf(1)},
 	}
 	for i, tr := range bad {
 		if err := validateTradeInputs([]tradeInput{tr}); err == nil {

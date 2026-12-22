@@ -56,7 +56,7 @@ func (g *Gateway) ResolveUnknownIntent(ctx context.Context, id int64, note strin
 		}
 		return err
 	}
-	if state != "unknown" {
+	if state != "unknown" && state != "proposed" && state != "sent" {
 		return fmt.Errorf("%w: %s", ErrIntentNotUnknown, state)
 	}
 	var fills int
@@ -68,8 +68,7 @@ func (g *Gateway) ResolveUnknownIntent(ctx context.Context, id int64, note strin
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE intents
-		SET state = 'rejected',
-		    payload = payload || jsonb_build_object('resolution_note', $2, 'resolved_at', now())
+		SET state = 'rejected', resolution_note = $2, resolved_at = now()
 		WHERE id = $1`, id, note); err != nil {
 		return err
 	}

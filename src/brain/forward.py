@@ -268,8 +268,6 @@ def _run_paper_track(track: dict, core) -> str | None:
         news_windows=news_windows,
         macro_series=macro_series,
         initial_equity=initial_equity,
-        ignore_weekend_holding=True,
-        ignore_overnight_holding=True,
     )
     trades = simulation.trade_payload(result, symbol, start, "paper")
     equity = result.equity[-1] if result.equity else initial_equity
