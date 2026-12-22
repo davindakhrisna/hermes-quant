@@ -15,3 +15,6 @@ class FreshnessTests(unittest.TestCase):
 
     def test_unknown_timeframe_uses_fifteen_minutes(self) -> None:
         self.assertFalse(bars_fresh(0, 900 * 3, "M7"))
+
+    def test_future_timestamp_is_rejected(self) -> None:
+        self.assertFalse(bars_fresh(10_000, 9_000, "M15"))

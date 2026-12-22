@@ -160,7 +160,10 @@ def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 2.0) ->
     the latest closed bar until now_ts reaches last_ts + 2*S.
     """
     span = TIMEFRAME_SECONDS.get(timeframe, 900)
-    return now_ts - last_ts <= span * grace + 120
+    age = now_ts - last_ts
+    if age < -120:
+        return False
+    return age <= span * grace + 120
 
 
 def position_size(

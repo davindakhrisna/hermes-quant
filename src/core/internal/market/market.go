@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -47,13 +49,42 @@ type Position struct {
 	OpenedAt     string  `json:"opened_at,omitempty"`
 }
 
+type RuntimeConfig struct {
+	TradingMode     string
+	TZOffsetSeconds int
+	TZDSTZone       string
+}
+
 type Client struct {
-	base string
-	http *http.Client
+	base    string
+	http    *http.Client
+	mu      sync.RWMutex
+	runtime RuntimeConfig
 }
 
 func New(baseURL string) *Client {
 	return &Client{base: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
+}
+
+func (c *Client) SetRuntime(cfg RuntimeConfig) {
+	c.mu.Lock()
+	c.runtime = cfg
+	c.mu.Unlock()
+}
+
+func (c *Client) Runtime() RuntimeConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.runtime
+}
+
+func (c *Client) applyRuntimeHeaders(req *http.Request) {
+	cfg := c.Runtime()
+	req.Header.Set("X-Broker-TZ-Offset-Seconds", strconv.Itoa(cfg.TZOffsetSeconds))
+	req.Header.Set("X-Broker-TZ-DST-Zone", cfg.TZDSTZone)
+	if cfg.TradingMode != "" {
+		req.Header.Set("X-Trading-Mode", cfg.TradingMode)
+	}
 }
 
 func (c *Client) get(ctx context.Context, path string, out any) error {
@@ -61,6 +92,7 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
+	c.applyRuntimeHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("market: %s: %w", path, err)
@@ -86,6 +118,7 @@ func (c *Client) post(ctx context.Context, path string, in, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.applyRuntimeHeaders(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("market: %s: %w", path, err)
@@ -261,5 +294,16 @@ type Tick struct {
 func (c *Client) Price(ctx context.Context, name string) (Tick, error) {
 	var out Tick
 	err := c.get(ctx, "/tick?name="+url.QueryEscape(name), &out)
+	return out, err
+}
+
+type BrokerClock struct {
+	Symbol     string `json:"symbol"`
+	ServerTime int64  `json:"server_time"`
+}
+
+func (c *Client) BrokerClock(ctx context.Context, symbol string) (BrokerClock, error) {
+	var out BrokerClock
+	err := c.get(ctx, "/broker-clock?symbol="+url.QueryEscape(symbol), &out)
 	return out, err
 }

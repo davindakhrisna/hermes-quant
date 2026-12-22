@@ -15,13 +15,30 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mt5linux import MetaTrader5
 
 MT5_HOST = os.environ.get("MT5_HOST", "mt5")
 MT5_PORT = int(os.environ.get("MT5_PORT", "8001"))
 BROKER_TZ_OFFSET_SECONDS = int(os.environ.get("BROKER_TZ_OFFSET_SECONDS", "0"))
+BROKER_TZ_DST_ZONE = os.environ.get("BROKER_TZ_DST_ZONE", "").strip()
+
+
+def _parse_broker_zone(name: str) -> ZoneInfo | None:
+    name = name.strip()
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"unknown broker DST zone {name!r}") from exc
+
+
+_BROKER_DST_ZONE: ZoneInfo | None = _parse_broker_zone(BROKER_TZ_DST_ZONE)
 TRADING_MODE = os.environ.get("TRADING_MODE", "NORMAL").strip().upper()
+if TRADING_MODE not in ("NORMAL", "HERETIC"):
+    raise RuntimeError(f"bridge: invalid TRADING_MODE {TRADING_MODE!r}")
 GUI_AGENT_URL = os.environ.get("GUI_AGENT_URL", "http://mt5:8091").rstrip("/")
 GUI_TIMEOUT = float(os.environ.get("GUI_TIMEOUT", "20"))
 GUI_CONFIRM_TIMEOUT = float(os.environ.get("GUI_CONFIRM_TIMEOUT", "6"))
@@ -99,11 +116,53 @@ def round_price(client: MetaTrader5, symbol: str, value: float) -> float:
     return round(snapped, digits)
 
 
-def _to_utc_epoch(raw_ts: int) -> int:
+def _to_utc_epoch(
+    raw_ts: int,
+    offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+) -> int:
     ts = int(raw_ts)
     if ts <= 0:
         return 0
-    return ts - BROKER_TZ_OFFSET_SECONDS
+    if offset_seconds is None:
+        offset_seconds = BROKER_TZ_OFFSET_SECONDS
+        dst_zone = _BROKER_DST_ZONE
+    offset = int(offset_seconds)
+    if dst_zone is not None:
+        standard_utc = datetime.fromtimestamp(ts - offset, UTC)
+        dst = standard_utc.astimezone(dst_zone).dst()
+        if dst is not None:
+            offset += int(dst.total_seconds())
+    return ts - offset
+
+
+def _request_broker_time(headers) -> tuple[int, ZoneInfo | None]:
+    raw_offset = headers.get("X-Broker-TZ-Offset-Seconds")
+    if raw_offset is None:
+        offset = BROKER_TZ_OFFSET_SECONDS
+    else:
+        try:
+            offset = int(str(raw_offset).strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid broker timezone offset {raw_offset!r}") from exc
+        if offset < -12 * 3600 or offset > 14 * 3600 or offset % 60 != 0:
+            raise ValueError(f"invalid broker timezone offset {raw_offset!r}")
+    raw_zone = headers.get("X-Broker-TZ-DST-Zone")
+    if raw_zone is None:
+        zone = _BROKER_DST_ZONE
+    else:
+        zone = _parse_broker_zone(str(raw_zone))
+    return offset, zone
+
+
+def _request_trading_mode(headers) -> str:
+    raw = headers.get("X-Trading-Mode")
+    if raw is None or not str(raw).strip():
+        return TRADING_MODE
+    mode = str(raw).strip().upper()
+    if mode not in ("NORMAL", "HERETIC"):
+        raise ValueError(f"invalid trading mode {raw!r}")
+    return mode
 
 
 def resolve_filling_mode(client: MetaTrader5, symbol: str) -> int:
@@ -123,6 +182,8 @@ def bars_payload(
     count: int,
     include_forming: bool = False,
     start_pos: int | None = None,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
 ) -> list:
     tf = TIMEFRAMES.get(timeframe)
     if tf is None:
@@ -138,7 +199,7 @@ def bars_payload(
         raise RuntimeError(f"copy_rates_from_pos failed: {client.last_error()}")
     return [
         {
-            "ts": _to_utc_epoch(int(r["time"])),
+            "ts": _to_utc_epoch(int(r["time"]), tz_offset_seconds, dst_zone),
             "open": float(r["open"]),
             "high": float(r["high"]),
             "low": float(r["low"]),
@@ -171,7 +232,12 @@ def positions_payload(client: MetaTrader5) -> list:
     ]
 
 
-def tick_payload(client: MetaTrader5, name: str) -> dict:
+def tick_payload(
+    client: MetaTrader5,
+    name: str,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+) -> dict:
     if not client.symbol_select(name, True):
         raise ValueError(f"symbol {name!r} is not selectable")
     tick = client.symbol_info_tick(name)
@@ -181,8 +247,17 @@ def tick_payload(client: MetaTrader5, name: str) -> dict:
         "symbol": name,
         "bid": float(tick.bid),
         "ask": float(tick.ask),
-        "time": _to_utc_epoch(int(tick.time)),
+        "time": _to_utc_epoch(int(tick.time), tz_offset_seconds, dst_zone),
     }
+
+
+def broker_clock_payload(client: MetaTrader5, name: str) -> dict:
+    if not client.symbol_select(name, True):
+        raise ValueError(f"symbol {name!r} is not selectable")
+    tick = client.symbol_info_tick(name)
+    if tick is None:
+        raise ValueError(f"no tick for {name!r}")
+    return {"symbol": name, "server_time": int(tick.time)}
 
 
 def symbols_payload(client: MetaTrader5) -> list[dict]:
@@ -222,7 +297,12 @@ def symbol_payload(client: MetaTrader5, name: str) -> dict:
     }
 
 
-def deals_payload(client: MetaTrader5, days: int) -> list:
+def deals_payload(
+    client: MetaTrader5,
+    days: int,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+) -> list:
     # mt5linux cannot pickle datetime arguments: serialize ISO strings and let
     # the remote interpreter construct them, which also avoids its missing
     # datetime import in the eval namespace. Add +1 day to the upper bound so
@@ -252,7 +332,7 @@ def deals_payload(client: MetaTrader5, days: int) -> list:
             "commission": float(d.commission),
             "swap": float(d.swap),
             "position": int(d.position_id),
-            "time": _to_utc_epoch(int(d.time)),
+            "time": _to_utc_epoch(int(d.time), tz_offset_seconds, dst_zone),
             "magic": int(d.magic),
             "comment": d.comment,
         }
@@ -534,10 +614,15 @@ def order_payload_gui(client: MetaTrader5, body: dict) -> dict:
     }
 
 
-def _close_deal_price(client: MetaTrader5, ticket: int) -> float:
+def _close_deal_price(
+    client: MetaTrader5,
+    ticket: int,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+) -> float:
     deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
     while True:
-        deals = deals_payload(client, 1)
+        deals = deals_payload(client, 1, tz_offset_seconds, dst_zone)
         matching = [
             deal
             for deal in deals
@@ -558,7 +643,12 @@ def _close_deal_price(client: MetaTrader5, ticket: int) -> float:
         time.sleep(GUI_POLL_INTERVAL)
 
 
-def close_payload_gui(client: MetaTrader5, body: dict) -> dict:
+def close_payload_gui(
+    client: MetaTrader5,
+    body: dict,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+) -> dict:
     ticket = int(body["ticket"])
     rows = client.positions_get()
     if rows is None:
@@ -586,7 +676,7 @@ def close_payload_gui(client: MetaTrader5, body: dict) -> dict:
         if current is None:
             raise RuntimeError(f"positions_get returned None: {client.last_error()}")
         if not any(int(p.ticket) == ticket for p in current):
-            price = _close_deal_price(client, ticket)
+            price = _close_deal_price(client, ticket, tz_offset_seconds, dst_zone)
             print(
                 f"bridge: heretic close {ticket} gui_ms={gui.get('latency_ms')}",
                 flush=True,
@@ -719,6 +809,7 @@ class Handler(BaseHTTPRequestHandler):
         with _RPYC_LOCK:
             client = None
             try:
+                tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
                 client = connect()
                 if parsed.path == "/account":
                     self._json(200, account_payload(client))
@@ -740,20 +831,41 @@ class Handler(BaseHTTPRequestHandler):
                                 int(query.get("count", "500")),
                                 include_forming=include_forming,
                                 start_pos=start_pos,
+                                tz_offset_seconds=tz_offset_seconds,
+                                dst_zone=dst_zone,
                             )
                         },
                     )
                 elif parsed.path == "/positions":
                     self._json(200, {"positions": positions_payload(client)})
                 elif parsed.path == "/tick":
-                    self._json(200, tick_payload(client, query.get("name", "")))
+                    self._json(
+                        200,
+                        tick_payload(
+                            client,
+                            query.get("name", ""),
+                            tz_offset_seconds,
+                            dst_zone,
+                        ),
+                    )
+                elif parsed.path == "/broker-clock":
+                    self._json(
+                        200, broker_clock_payload(client, query.get("symbol", ""))
+                    )
                 elif parsed.path == "/symbol":
                     self._json(200, symbol_payload(client, query.get("name", "")))
                 elif parsed.path == "/symbols":
                     self._json(200, {"symbols": symbols_payload(client)})
                 elif parsed.path == "/deals":
                     days = int(query.get("days", "7"))
-                    self._json(200, {"deals": deals_payload(client, days)})
+                    self._json(
+                        200,
+                        {
+                            "deals": deals_payload(
+                                client, days, tz_offset_seconds, dst_zone
+                            )
+                        },
+                    )
                 else:
                     self._json(404, {"error": "not found"})
             except (ValueError, KeyError, TypeError) as exc:
@@ -769,19 +881,26 @@ class Handler(BaseHTTPRequestHandler):
             client = None
             try:
                 body = self._body()
+                tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
+                trading_mode = _request_trading_mode(self.headers)
                 client = connect()
                 if self.path == "/order":
-                    if TRADING_MODE == "HERETIC":
+                    if trading_mode == "HERETIC":
                         self._json(200, order_payload_gui(client, body))
                     else:
                         self._json(200, order_payload(client, body))
                 elif self.path == "/close":
-                    if TRADING_MODE == "HERETIC":
-                        self._json(200, close_payload_gui(client, body))
+                    if trading_mode == "HERETIC":
+                        self._json(
+                            200,
+                            close_payload_gui(
+                                client, body, tz_offset_seconds, dst_zone
+                            ),
+                        )
                     else:
                         self._json(200, close_payload(client, body))
                 elif self.path == "/modify":
-                    if TRADING_MODE == "HERETIC":
+                    if trading_mode == "HERETIC":
                         self._json(200, modify_payload_gui(client, body))
                     else:
                         self._json(200, modify_payload(client, body))

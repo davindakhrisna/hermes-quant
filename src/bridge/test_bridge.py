@@ -7,7 +7,9 @@ import sys
 import types
 import unittest
 import unittest.mock
+from datetime import UTC, datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 
 def _load_bridge():
@@ -101,6 +103,39 @@ class BridgeTests(unittest.TestCase):
 
         bridge.bars_payload(client, "BTCUSDm", "M30", 50, include_forming=True)
         self.assertEqual(client.copy_args[-1], ("BTCUSDm", 30, 0, 50))
+
+    @unittest.mock.patch.object(bridge, "BROKER_TZ_OFFSET_SECONDS", 7200)
+    @unittest.mock.patch.object(
+        bridge, "_BROKER_DST_ZONE", ZoneInfo("America/New_York")
+    )
+    def test_broker_time_converts_standard_and_dst_wall_clock(self) -> None:
+        winter_wall = int(datetime(2026, 12, 22, 10, 15, tzinfo=UTC).timestamp())
+        summer_wall = int(datetime(2026, 7, 24, 6, 0, tzinfo=UTC).timestamp())
+        self.assertEqual(
+            bridge._to_utc_epoch(winter_wall),
+            int(datetime(2026, 12, 22, 8, 15, tzinfo=UTC).timestamp()),
+        )
+        self.assertEqual(
+            bridge._to_utc_epoch(summer_wall),
+            int(datetime(2026, 7, 24, 3, 0, tzinfo=UTC).timestamp()),
+        )
+
+    def test_request_broker_time_and_trading_mode_headers(self) -> None:
+        offset, zone = bridge._request_broker_time(
+            {
+                "X-Broker-TZ-Offset-Seconds": "7200",
+                "X-Broker-TZ-DST-Zone": "America/New_York",
+            }
+        )
+        self.assertEqual(offset, 7200)
+        self.assertEqual(str(zone), "America/New_York")
+        self.assertEqual(
+            bridge._request_trading_mode({"X-Trading-Mode": "heretic"}), "HERETIC"
+        )
+        with self.assertRaises(ValueError):
+            bridge._request_broker_time({"X-Broker-TZ-Offset-Seconds": "99"})
+        with self.assertRaises(ValueError):
+            bridge._request_trading_mode({"X-Trading-Mode": "YOLO"})
 
     def test_order_selects_symbol_and_sets_price_deviation_and_filling(self) -> None:
         client = FakeClient(filling_mode=2)  # IOC

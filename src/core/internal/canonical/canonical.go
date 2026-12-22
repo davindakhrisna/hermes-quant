@@ -30,6 +30,7 @@ type Info struct {
 	VolumeStep   float64    `json:"volume_step"`
 	Digits       int        `json:"digits"`
 	Resolved     bool       `json:"resolved"`
+	Manual       bool       `json:"manual"`
 	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
 }
 
@@ -157,8 +158,12 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 	var failures []string
 	for _, canonicalName := range Symbols {
 		var existing *string
-		if err := pool.QueryRow(ctx, `SELECT broker_symbol FROM canonical_symbols WHERE canonical = $1`, canonicalName).Scan(&existing); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		var manual bool
+		if err := pool.QueryRow(ctx, `SELECT broker_symbol, manual FROM canonical_symbols WHERE canonical = $1`, canonicalName).Scan(&existing, &manual); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if manual {
+			continue
 		}
 		var chosen market.SymbolSummary
 		found := false
@@ -208,6 +213,7 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 				volume_max = EXCLUDED.volume_max,
 				volume_step = EXCLUDED.volume_step,
 				digits = EXCLUDED.digits,
+				manual = FALSE,
 				updated_at = now()`,
 			canonicalName, info.Name, info.Description, info.ContractSize, info.TickSize,
 			info.TickValue, info.VolumeMin, info.VolumeMax, info.VolumeStep, info.Digits); err != nil {
@@ -225,6 +231,68 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 		log.Printf("canonical: unresolved broker symbols: %s", strings.Join(failures, ", "))
 	}
 	return nil
+}
+
+func SetManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client, canonicalName, brokerSymbol string) error {
+	canonicalName = strings.ToUpper(strings.TrimSpace(canonicalName))
+	brokerSymbol = strings.TrimSpace(brokerSymbol)
+	valid := false
+	for _, name := range Symbols {
+		if name == canonicalName {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return fmt.Errorf("canonical: unsupported canonical symbol %q", canonicalName)
+	}
+	if brokerSymbol == "" {
+		return errors.New("canonical: broker_symbol is required")
+	}
+	if client == nil {
+		return errors.New("canonical: broker client is required")
+	}
+	info, err := client.Symbol(ctx, brokerSymbol)
+	if err != nil {
+		return fmt.Errorf("canonical: broker symbol %s is not selectable: %w", brokerSymbol, err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO canonical_symbols
+			(canonical, broker_symbol, description, contract_size, tick_size, tick_value,
+			 volume_min, volume_max, volume_step, digits, manual, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, now())
+		ON CONFLICT (canonical) DO UPDATE SET
+			broker_symbol = EXCLUDED.broker_symbol,
+			description = EXCLUDED.description,
+			contract_size = EXCLUDED.contract_size,
+			tick_size = EXCLUDED.tick_size,
+			tick_value = EXCLUDED.tick_value,
+			volume_min = EXCLUDED.volume_min,
+			volume_max = EXCLUDED.volume_max,
+			volume_step = EXCLUDED.volume_step,
+			digits = EXCLUDED.digits,
+			manual = TRUE,
+			updated_at = now()`,
+		canonicalName, info.Name, info.Description, info.ContractSize, info.TickSize,
+		info.TickValue, info.VolumeMin, info.VolumeMax, info.VolumeStep, info.Digits); err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, `
+		UPDATE workspaces
+		SET paused_at = NULL, pause_reason = ''
+		WHERE instrument = $1 AND status IN ('paper', 'live')
+		  AND pause_reason = 'canonical symbol unresolved on broker'`, canonicalName)
+	return err
+}
+
+func ClearManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client, canonicalName string) error {
+	canonicalName = strings.ToUpper(strings.TrimSpace(canonicalName))
+	if _, err := pool.Exec(ctx, `
+		UPDATE canonical_symbols SET manual = FALSE, updated_at = now()
+		WHERE canonical = $1`, canonicalName); err != nil {
+		return err
+	}
+	return Refresh(ctx, pool, client)
 }
 
 // ResolveWorkspaceSymbol returns the broker symbol to use for a workspace,
@@ -263,7 +331,7 @@ func ResolveWorkspaceSymbol(
 func List(ctx context.Context, q Querier) ([]Info, error) {
 	rows, err := q.Query(ctx, `
 		SELECT canonical, broker_symbol, description, contract_size, tick_size, tick_value,
-		       volume_min, volume_max, volume_step, digits, updated_at
+		       volume_min, volume_max, volume_step, digits, updated_at, manual
 		FROM canonical_symbols ORDER BY canonical`)
 	if err != nil {
 		return nil, err
@@ -276,7 +344,7 @@ func List(ctx context.Context, q Querier) ([]Info, error) {
 		var updated time.Time
 		if err := rows.Scan(&item.Canonical, &broker, &item.Description, &item.ContractSize,
 			&item.TickSize, &item.TickValue, &item.VolumeMin, &item.VolumeMax,
-			&item.VolumeStep, &item.Digits, &updated); err != nil {
+			&item.VolumeStep, &item.Digits, &updated, &item.Manual); err != nil {
 			return nil, err
 		}
 		if broker != nil {

@@ -20,6 +20,7 @@ func TestCheckQuoteRejectsStaleOrMalformedQuotes(t *testing.T) {
 	}{
 		{"missing timestamp", market.Tick{Bid: 1, Ask: 1.1}},
 		{"stale", market.Tick{Bid: 1, Ask: 1.1, Time: now.Add(-6 * time.Minute).Unix()}},
+		{"future", market.Tick{Bid: 1, Ask: 1.1, Time: now.Add(6 * time.Minute).Unix()}},
 		{"non-positive bid", market.Tick{Bid: 0, Ask: 1.1, Time: now.Unix()}},
 		{"crossed", market.Tick{Bid: 2, Ask: 1.1, Time: now.Unix()}},
 	}

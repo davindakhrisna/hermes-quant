@@ -54,3 +54,24 @@ func TestPositionsPreservesPriceOpen(t *testing.T) {
 		t.Fatalf("expected price_open 43500.25 preserved, got %+v", rows)
 	}
 }
+
+func TestClientAttachesBrokerRuntimeHeaders(t *testing.T) {
+	var gotOffset, gotZone, gotMode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotOffset = r.Header.Get("X-Broker-TZ-Offset-Seconds")
+		gotZone = r.Header.Get("X-Broker-TZ-DST-Zone")
+		gotMode = r.Header.Get("X-Trading-Mode")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"symbol":"XAUUSD","server_time":1700000000}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	c.SetRuntime(RuntimeConfig{TradingMode: "HERETIC", TZOffsetSeconds: 7200, TZDSTZone: "America/New_York"})
+	if _, err := c.BrokerClock(context.Background(), "XAUUSD"); err != nil {
+		t.Fatalf("BrokerClock: %v", err)
+	}
+	if gotOffset != "7200" || gotZone != "America/New_York" || gotMode != "HERETIC" {
+		t.Fatalf("headers offset=%q zone=%q mode=%q", gotOffset, gotZone, gotMode)
+	}
+}

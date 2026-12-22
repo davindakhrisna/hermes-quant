@@ -312,17 +312,36 @@ def gate(workspace_id: int | None = None) -> dict:
         return _get(f"/api/gate?workspace_id={int(workspace_id)}")
     return _get("/api/gate")
 
+
 @router.get("/canonical-symbols")
 def canonical_symbols() -> dict:
     return _get("/api/canonical-symbols")
+
 
 @router.post("/canonical-symbols/refresh")
 def refresh_canonical_symbols() -> dict:
     return _post("/api/canonical-symbols/refresh", {})
 
+
+@router.post("/canonical-symbols/{canonical}")
+def set_canonical_symbol(canonical: str, payload: dict) -> dict:
+    return _post(f"/api/canonical-symbols/{canonical}", dict(payload or {}))
+
+
+@router.get("/broker")
+def broker_status() -> dict:
+    return _get("/api/broker")
+
+
+@router.post("/broker/settings")
+def update_broker_settings(payload: dict) -> dict:
+    return _post("/api/broker/settings", dict(payload or {}))
+
+
 @router.get("/cursors")
 def cursors() -> dict:
     return _get("/api/replay/cursors")
+
 
 @router.get("/knowledge")
 def knowledge() -> dict:

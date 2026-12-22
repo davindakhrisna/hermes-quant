@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/api"
 	"hermes-quant/core/internal/broker"
+	"hermes-quant/core/internal/brokerconfig"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/history"
 	"hermes-quant/core/internal/market"
@@ -69,6 +71,24 @@ func main() {
 
 	runCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if marketClient != nil {
+		defaultOffset, err := strconv.Atoi(envOr("BROKER_TZ_OFFSET_SECONDS", "0"))
+		if err != nil {
+			log.Fatalf("core: BROKER_TZ_OFFSET_SECONDS is not an integer: %v", err)
+		}
+		settings, err := brokerconfig.LoadOrSeed(ctx, st.Pool, brokerconfig.Settings{
+			TradingMode:     strings.ToUpper(envOr("TRADING_MODE", "NORMAL")),
+			TZOffsetSeconds: defaultOffset,
+			TZDSTZone:       os.Getenv("BROKER_TZ_DST_ZONE"),
+		})
+		if err != nil {
+			log.Fatalf("core: broker settings: %v", err)
+		}
+		brokerconfig.Apply(marketClient, settings)
+		log.Printf("core: broker settings trading_mode=%s tz_offset=%ds tz_dst_zone=%q",
+			settings.TradingMode, settings.TZOffsetSeconds, settings.TZDSTZone)
+	}
 
 	var syncFn func(context.Context) error
 	if marketClient != nil {

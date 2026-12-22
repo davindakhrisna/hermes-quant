@@ -21,6 +21,7 @@
 			{ id: "analytics", label: "Analytics" },
 			{ id: "workspaces", label: "Strategies" },
 			{ id: "symbols", label: "Symbols" },
+			{ id: "broker", label: "Broker" },
 			{ id: "execution", label: "Execution" },
 			{ id: "replay", label: "Replay & Shadow" },
 			{ id: "ai", label: "AI Lab" },
@@ -1715,11 +1716,308 @@
 			);
 		}
 
+		function offsetLabel(seconds) {
+			var n = Number(seconds) || 0;
+			var sign = n < 0 ? "-" : "+";
+			var abs = Math.abs(n);
+			var hours = Math.floor(abs / 3600);
+			var mins = Math.round((abs % 3600) / 60);
+			return (
+				"UTC" + sign + hours + (mins ? ":" + String(mins).padStart(2, "0") : "")
+			);
+		}
+
+		function BrokerWarnings(props) {
+			var warnings = props.warnings || [];
+			if (!warnings.length)
+				return h(
+					"div",
+					{ className: "q-banner q-banner-ok q-wrap" },
+					"Broker settings healthy: clock and symbol mappings verified.",
+				);
+			return h(
+				"div",
+				{ className: "q-stack", role: "alert" },
+				warnings.map(function (w, idx) {
+					var tone =
+						w.severity === "error"
+							? "q-banner q-banner-danger"
+							: w.severity === "warning"
+								? "q-banner q-banner-warn"
+								: "q-banner";
+					return h(
+						"div",
+						{
+							key: (w.code || "warning") + "-" + idx,
+							className: tone + " q-wrap",
+						},
+						"[" +
+							String(w.severity || "warning").toUpperCase() +
+							"] " +
+							String(w.message || w.code || ""),
+					);
+				}),
+			);
+		}
+
+		function BrokerView(props) {
+			var broker = useJson("/broker", props.rev);
+			var b = broker.data || {};
+			var settings = b.settings || {};
+			var warnings = b.warnings || [];
+			var [form, setForm] = React.useState(null);
+			React.useEffect(
+				function () {
+					var s = (broker.data && broker.data.settings) || null;
+					if (s && !form) {
+						setForm({
+							trading_mode: s.trading_mode || "NORMAL",
+							tz_offset_hours: String(Number(s.tz_offset_seconds || 0) / 3600),
+							tz_dst_zone: s.tz_dst_zone || "",
+						});
+					}
+				},
+				[broker.data, form],
+			);
+			if (broker.error)
+				return h(ErrorLine, {
+					error: "Broker status unavailable: " + broker.error,
+				});
+			if (!form) return h(Empty, null, "Loading broker settings...");
+			function setField(key, value) {
+				setForm(function (prev) {
+					return Object.assign({}, prev, { [key]: value });
+				});
+			}
+			function save() {
+				var hours = Number(form.tz_offset_hours);
+				if (!isFinite(hours)) {
+					props.notify("Timezone offset must be a number of hours.", "error");
+					return;
+				}
+				post("/broker/settings", {
+					trading_mode: form.trading_mode,
+					tz_offset_seconds: Math.round(hours * 3600),
+					tz_dst_zone: String(form.tz_dst_zone || "").trim(),
+				})
+					.then(function () {
+						props.notify("Broker settings saved.", "ok");
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify(
+							"Broker settings save failed: " + String(err),
+							"error",
+						);
+					});
+			}
+			function useDetected() {
+				if (
+					b.detected_offset_seconds === null ||
+					b.detected_offset_seconds === undefined
+				) {
+					props.notify("No fresh broker clock detected yet.", "error");
+					return;
+				}
+				setField(
+					"tz_offset_hours",
+					String(Number(b.detected_offset_seconds) / 3600),
+				);
+				setField(
+					"tz_dst_zone",
+					b.detected_offset_seconds !== b.effective_offset_seconds
+						? ""
+						: form.tz_dst_zone,
+				);
+			}
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(ErrorLine, { error: broker.error }),
+				h(BrokerWarnings, { warnings: warnings }),
+				h(
+					"div",
+					{ className: "q-grid-2" },
+					h(
+						Card,
+						{
+							title: "Broker characteristics",
+							sub: "Per-broker account identity, wall-clock timezone and execution path. Human-owned settings.",
+						},
+						h(Kv, {
+							items: [
+								["Broker server", b.account ? b.account.server || "-" : "-"],
+								[
+									"Login",
+									b.account && b.account.login ? String(b.account.login) : "-",
+								],
+								[
+									"Equity",
+									b.account
+										? num(b.account.equity, 2) +
+											" " +
+											String(b.account.currency || "")
+										: "-",
+								],
+								[
+									"Configured standard offset",
+									offsetLabel(settings.tz_offset_seconds),
+								],
+								[
+									"Effective offset now",
+									offsetLabel(b.effective_offset_seconds),
+								],
+								[
+									"Detected broker offset",
+									b.detected_offset_seconds === null ||
+									b.detected_offset_seconds === undefined
+										? "unavailable"
+										: offsetLabel(b.detected_offset_seconds),
+								],
+								["DST zone", settings.tz_dst_zone || "fixed offset"],
+								["Trading mode", settings.trading_mode || "-"],
+							],
+						}),
+						h(
+							"div",
+							{ className: "q-small q-muted q-wrap" },
+							"Time zone settings convert broker bar/tick/deal timestamps to UTC. FundedNext uses standard offset +2 hours with DST zone America/New_York (GMT+2 winter, GMT+3 during US DST).",
+						),
+					),
+					h(
+						Card,
+						{
+							title: "Broker settings",
+							sub: "Saved in the control plane and sent with every bridge request. No env restart needed.",
+						},
+						h(
+							"div",
+							{ className: "q-form-grid" },
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Trading mode"),
+								h(
+									"select",
+									{
+										className: "q-input",
+										value: form.trading_mode,
+										onChange: function (e) {
+											setField("trading_mode", e.target.value);
+										},
+									},
+									h(
+										"option",
+										{ value: "NORMAL" },
+										"NORMAL (MT5 API order_send)",
+									),
+									h(
+										"option",
+										{ value: "HERETIC" },
+										"HERETIC (manual MT5 GUI path)",
+									),
+								),
+							),
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Standard UTC offset (hours)"),
+								h("input", {
+									className: "q-input",
+									type: "number",
+									step: "0.25",
+									min: "-12",
+									max: "14",
+									value: form.tz_offset_hours,
+									onChange: function (e) {
+										setField("tz_offset_hours", e.target.value);
+									},
+								}),
+							),
+							h(
+								"label",
+								{ className: "q-field q-field-wide" },
+								h("span", null, "DST zone (IANA name, blank for fixed offset)"),
+								h("input", {
+									className: "q-input",
+									type: "text",
+									placeholder: "America/New_York",
+									value: form.tz_dst_zone,
+									onChange: function (e) {
+										setField("tz_dst_zone", e.target.value);
+									},
+								}),
+							),
+						),
+						h(
+							"div",
+							{ className: "q-row-tight" },
+							h(
+								"button",
+								{ className: "q-button q-button-primary", onClick: save },
+								"Save broker settings",
+							),
+							h(
+								"button",
+								{ className: "q-button", onClick: useDetected },
+								"Use detected offset",
+							),
+							h(
+								"button",
+								{ className: "q-button q-button-ghost", onClick: props.reload },
+								"Re-probe broker",
+							),
+						),
+						h(
+							"div",
+							{ className: "q-small q-muted q-wrap" },
+							"HERETIC uses the MT5 GUI dialog path so orders are recorded as manual. Changing this setting affects the next order/close/modify call immediately.",
+						),
+					),
+				),
+			);
+		}
+
 		function SymbolsView(props) {
 			var symbols = useJson("/canonical-symbols", props.rev);
 			var cursors = useJson("/cursors", props.rev);
 			var list = (symbols.data && symbols.data.symbols) || [];
 			var cursorList = (cursors.data && cursors.data.cursors) || [];
+			var [edits, setEdits] = React.useState({});
+			function saveOverride(canonicalName) {
+				var value = String(edits[canonicalName] || "").trim();
+				if (!value) {
+					props.notify("Enter a broker symbol or use Restore auto.", "error");
+					return;
+				}
+				post("/canonical-symbols/" + canonicalName, { broker_symbol: value })
+					.then(function () {
+						props.notify(
+							"Manual symbol override saved for " + canonicalName + ".",
+							"ok",
+						);
+						setEdits(function (prev) {
+							return Object.assign({}, prev, { [canonicalName]: "" });
+						});
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Symbol override failed: " + String(err), "error");
+					});
+			}
+			function restoreAuto(canonicalName) {
+				post("/canonical-symbols/" + canonicalName, { broker_symbol: "" })
+					.then(function () {
+						props.notify(
+							"Auto-detection restored for " + canonicalName + ".",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Restore auto failed: " + String(err), "error");
+					});
+			}
 			return h(
 				"div",
 				{ className: "q-stack" },
@@ -1780,6 +2078,9 @@
 									},
 									info.resolved ? "resolved" : "unresolved",
 								),
+								info.manual
+									? h("span", { className: "q-badge q-badge-warn" }, "manual")
+									: null,
 							),
 							h(
 								"div",
@@ -1800,8 +2101,54 @@
 									["Volume min", num(info.volume_min, 3)],
 									["Volume step", num(info.volume_step, 3)],
 									["Updated", shortTime(info.updated_at)],
+									["Source", info.manual ? "manual override" : "auto-detected"],
 								],
 							}),
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Manual broker symbol"),
+								h("input", {
+									className: "q-input",
+									type: "text",
+									placeholder: info.broker_symbol || "e.g. XAUUSD / NDX100",
+									value: edits[canonicalName] || "",
+									onChange: function (e) {
+										var value = e.target.value;
+										setEdits(function (prev) {
+											return Object.assign({}, prev, {
+												[canonicalName]: value,
+											});
+										});
+									},
+								}),
+							),
+							h(
+								"div",
+								{ className: "q-row-tight" },
+								h(
+									"button",
+									{
+										className: "q-button q-button-sm",
+										onClick: function () {
+											saveOverride(canonicalName);
+										},
+									},
+									"Save override",
+								),
+								info.manual
+									? h(
+											"button",
+											{
+												className: "q-button q-button-ghost q-button-sm",
+												onClick: function () {
+													restoreAuto(canonicalName);
+												},
+											},
+											"Restore auto",
+										)
+									: null,
+							),
 						);
 					}),
 				),
@@ -3066,8 +3413,10 @@
 			var state = useJson("/state", rev);
 			var settings = useJson("/settings", rev);
 			var summary = useJson("/summary", rev);
+			var broker = useJson("/broker", rev);
 			var st = state.data || {};
 			var s = settings.data || {};
+			var brokerWarnings = (broker.data && broker.data.warnings) || [];
 
 			function reload() {
 				setRev(function (v) {
@@ -3146,6 +3495,8 @@
 				});
 			else if (tab === "symbols")
 				content = h(SymbolsView, { rev: rev, reload: reload, notify: notify });
+			else if (tab === "broker")
+				content = h(BrokerView, { rev: rev, reload: reload, notify: notify });
 			else if (tab === "execution")
 				content = h(ExecutionView, {
 					rev: rev,
@@ -3177,6 +3528,15 @@
 					label: "Orders",
 					value: s.allow_live ? "Enabled" : "Locked",
 					tone: s.allow_live ? "q-pos" : "q-warn",
+				},
+				{
+					label: "Trading mode",
+					value:
+						(broker.data &&
+							broker.data.settings &&
+							broker.data.settings.trading_mode) ||
+						"-",
+					tone: "q-muted",
 				},
 				{ label: "Equity", value: num(st.equity, 2), tone: "" },
 				{
@@ -3285,6 +3645,13 @@
 							setNotice({ text: "", kind: "" });
 						},
 					}),
+					brokerWarnings.length
+						? h(
+								"div",
+								{ className: "q-stack q-broker-warnings" },
+								h(BrokerWarnings, { warnings: brokerWarnings }),
+							)
+						: null,
 					state.error
 						? h(ErrorLine, {
 								error: "Control plane unavailable: " + state.error,

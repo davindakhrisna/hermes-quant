@@ -333,6 +333,16 @@
   background: color-mix(in srgb, var(--q-pos) 7%, var(--q-surface));
 }
 
+.q-banner-warn {
+  border-color: color-mix(in srgb, var(--q-warn) 45%, var(--q-border));
+  color: var(--q-warn);
+  background: color-mix(in srgb, var(--q-warn) 8%, var(--q-surface));
+}
+
+.q-broker-warnings {
+  margin-bottom: 12px;
+}
+
 .q-kpi-grid {
   display: grid;
   grid-auto-flow: column;
