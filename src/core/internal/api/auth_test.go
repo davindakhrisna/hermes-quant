@@ -24,6 +24,7 @@ func TestAdminTokenEnforcedOnHumanOnlyRoutes(t *testing.T) {
 		{http.MethodPost, "/api/positions/close-all", `{}`},
 		{http.MethodPost, "/api/resume", `{}`},
 		{http.MethodPost, "/api/broker/settings", `{"trading_mode":"NORMAL"}`},
+		{http.MethodPost, "/api/canonical-symbols/refresh", `{}`},
 		{http.MethodPost, "/api/canonical-symbols/XAUUSD", `{"broker_symbol":"XAUUSD"}`},
 	}
 	for _, rt := range routes {
