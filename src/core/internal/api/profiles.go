@@ -367,11 +367,12 @@ func (s *Server) accountViability(w http.ResponseWriter, r *http.Request) {
 	timeframe := "M15"
 	stopATRMult := 1.5
 	if symbol == "" {
+		var instrument, storedSymbol string
 		var rawParams []byte
 		err := s.pool.QueryRow(r.Context(), `
-			SELECT c.broker_symbol, c.timeframe, c.params
+			SELECT c.instrument, c.broker_symbol, c.timeframe, c.params
 			FROM workspaces w JOIN workspace_configs c ON c.workspace_id = w.id
-			WHERE w.status = 'live' LIMIT 1`).Scan(&symbol, &timeframe, &rawParams)
+			WHERE w.status = 'live' LIMIT 1`).Scan(&instrument, &storedSymbol, &timeframe, &rawParams)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				writeJSON(w, http.StatusOK, map[string]any{
@@ -384,6 +385,7 @@ func (s *Server) accountViability(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, storedSymbol)
 		var pm map[string]any
 		if json.Unmarshal(rawParams, &pm) == nil {
 			if v, ok := pm["stop_atr"].(float64); ok && v > 0 {
@@ -391,6 +393,12 @@ func (s *Server) accountViability(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	resolved, err := s.resolveSymbol(r.Context(), symbol)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	symbol = resolved
 	if s.market == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"viable": false, "status": "no_broker",

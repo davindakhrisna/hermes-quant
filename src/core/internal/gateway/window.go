@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"hermes-quant/core/internal/canonical"
 )
 
 // UpdateTradeWindow edits only the UTC trading session window in place.
@@ -59,6 +61,7 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 	oldStart, oldEnd := cfg.SessionStartUTC, cfg.SessionEndUTC
 	cfg.SessionStartUTC = start
 	cfg.SessionEndUTC = end
+	effectiveSymbol := canonical.WorkspaceBrokerSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
 	if err := cfg.Validate(); err != nil {
 		return WorkspaceConfig{}, err
 	}
@@ -90,7 +93,7 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 			FROM replay_tests rt
 			WHERE rc.symbol = $1 AND rc.timeframe = $2
 			  AND rt.workspace_id = $4 AND rt.status = 'running'
-			  AND rc.active_replay_test_id = rt.id`, cfg.BrokerSymbol, cfg.Timeframe, now, id); err != nil {
+			  AND rc.active_replay_test_id = rt.id`, effectiveSymbol, cfg.Timeframe, now, id); err != nil {
 			return WorkspaceConfig{}, err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -99,11 +102,11 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 			WHERE workspace_id = $1 AND status IN ('running', 'passed')`, id, now); err != nil {
 			return WorkspaceConfig{}, err
 		}
-		if _, err := prepareReplayTestTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
+		if _, err := prepareReplayTestTx(ctx, tx, id, effectiveSymbol, cfg.Timeframe, now); err != nil {
 			return WorkspaceConfig{}, err
 		}
 		if status == "paper" {
-			if err := startPaperTrackTx(ctx, tx, id, cfg.BrokerSymbol, cfg.Timeframe, now); err != nil {
+			if err := startPaperTrackTx(ctx, tx, id, effectiveSymbol, cfg.Timeframe, now); err != nil {
 				return WorkspaceConfig{}, err
 			}
 		}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/gate"
 	"hermes-quant/core/internal/gateway"
 )
@@ -227,6 +228,7 @@ func (s *Server) listReplayTests(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, symbol)
 		item := map[string]any{
 			"id": id, "workspace_id": workspaceID, "status": status,
 			"created_at":    createdAt.UTC().Format(time.RFC3339),
@@ -322,14 +324,14 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 	var status string
 	var workspaceID int64
 	var profileSnapshot []byte
-	var symbol, timeframe string
+	var instrument, symbol, timeframe string
 	err = tx.QueryRow(r.Context(), `
 		SELECT rt.status, rt.workspace_id, rt.profile_snapshot,
-		       c.broker_symbol, c.timeframe
+		       c.instrument, c.broker_symbol, c.timeframe
 		FROM replay_tests rt
 		JOIN workspace_configs c ON c.workspace_id = rt.workspace_id
 		WHERE rt.id = $1 FOR UPDATE OF rt`, testID).Scan(
-		&status, &workspaceID, &profileSnapshot, &symbol, &timeframe)
+		&status, &workspaceID, &profileSnapshot, &instrument, &symbol, &timeframe)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: replay test not found"))
@@ -342,6 +344,7 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusConflict, errors.New("api: replay test is not running"))
 		return
 	}
+	symbol = canonical.WorkspaceBrokerSymbol(r.Context(), tx, instrument, symbol)
 	rs := make([]float64, 0, len(body.Trades))
 	for _, tr := range body.Trades {
 		rs = append(rs, tr.RMultiple)
@@ -356,7 +359,7 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 				(replay_test_id, seq, symbol, side, volume, open_price, close_price,
 				 pnl, r_multiple, gross_r_multiple, exit_reason, opened_at, closed_at)
 			VALUES ($1, $2, $3, $4, 1, $5, $6, 0, $7, $8, $9, to_timestamp($10), to_timestamp($11))`,
-			testID, seq, tr.Symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
+			testID, seq, symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
 			tr.RMultiple, tr.GrossRMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
@@ -481,6 +484,7 @@ func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, symbol)
 		item := map[string]any{
 			"id": id, "workspace_id": workspaceID, "status": status,
 			"start_bar_ts":   startBarTs.UTC().Format(time.RFC3339),
@@ -537,14 +541,14 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
-	var symbol, timeframe string
+	var instrument, symbol, timeframe string
 	var initialEquity float64
 	err = tx.QueryRow(r.Context(), `
-		SELECT c.broker_symbol, c.timeframe, pt.initial_equity
+		SELECT c.instrument, c.broker_symbol, c.timeframe, pt.initial_equity
 		FROM paper_tracks pt
 		JOIN workspace_configs c ON c.workspace_id = pt.workspace_id
 		WHERE pt.id = $1 AND pt.status = 'running'
-		FOR UPDATE OF pt`, trackID).Scan(&symbol, &timeframe, &initialEquity)
+		FOR UPDATE OF pt`, trackID).Scan(&instrument, &symbol, &timeframe, &initialEquity)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: running paper track not found"))
@@ -553,6 +557,7 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
+	symbol = canonical.WorkspaceBrokerSymbol(r.Context(), tx, instrument, symbol)
 	rs := make([]float64, 0, len(body.Trades))
 	for _, tr := range body.Trades {
 		rs = append(rs, tr.RMultiple)
@@ -567,7 +572,7 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 				(track_id, seq, symbol, side, open_price, close_price, r_multiple,
 				 gross_r_multiple, exit_reason, opened_at, closed_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10), to_timestamp($11))`,
-			trackID, seq, tr.Symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
+			trackID, seq, symbol, tr.Side, tr.OpenPrice, tr.ClosePrice,
 			tr.RMultiple, tr.GrossRMultiple, tr.ExitReason, tr.OpenedAt, tr.ClosedAt); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return

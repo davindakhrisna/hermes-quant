@@ -334,6 +334,27 @@ func ResolveWorkspaceSymbol(
 	return resolved, true
 }
 
+// WorkspaceBrokerSymbol returns the current canonical broker mapping for a
+// workspace, falling back to the stored symbol when the mapping is unresolved.
+// Callers that have a broker client and must preserve an explicitly selectable
+// symbol (for example USTEC.c on a cent account) should use
+// ResolveWorkspaceSymbol instead.
+func WorkspaceBrokerSymbol(ctx context.Context, q Querier, instrument, stored string) string {
+	stored = strings.TrimSpace(stored)
+	if q == nil {
+		return stored
+	}
+	resolved, err := BrokerSymbol(ctx, q, instrument)
+	if err != nil {
+		return stored
+	}
+	resolved = strings.TrimSpace(resolved)
+	if resolved == "" {
+		return stored
+	}
+	return resolved
+}
+
 func List(ctx context.Context, q Querier) ([]Info, error) {
 	rows, err := q.Query(ctx, `
 		SELECT canonical, broker_symbol, description, contract_size, tick_size, tick_value,

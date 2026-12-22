@@ -7,14 +7,14 @@ import (
 
 func (s *Server) equityCurve(w http.ResponseWriter, r *http.Request) {
 	var workspaceID int64
-	var symbol, timeframe string
+	var instrument, symbol, timeframe string
 	var equity float64
 	if err := s.pool.QueryRow(r.Context(), `
-		SELECT w.id, c.broker_symbol, c.timeframe, a.equity
+		SELECT w.id, c.instrument, c.broker_symbol, c.timeframe, a.equity
 		FROM workspaces w
 		JOIN workspace_configs c ON c.workspace_id = w.id
 		JOIN accounts a ON a.id = 1
-		WHERE w.status = 'live'`).Scan(&workspaceID, &symbol, &timeframe, &equity); err != nil {
+		WHERE w.status = 'live'`).Scan(&workspaceID, &instrument, &symbol, &timeframe, &equity); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"workspace_id": 0,
 			"symbol":       "",
@@ -23,6 +23,7 @@ func (s *Server) equityCurve(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, symbol)
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT closed_at, pnl, r_multiple
 		FROM trades WHERE workspace_id = $1

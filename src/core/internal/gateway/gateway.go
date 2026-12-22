@@ -320,6 +320,7 @@ func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg Workspac
 	if name == "" || createdBy == "" {
 		return 0, errors.New("gateway: name and created_by are required")
 	}
+	cfg.BrokerSymbol = canonical.WorkspaceBrokerSymbol(ctx, g.pool, cfg.Instrument, cfg.BrokerSymbol)
 	if err := cfg.Validate(); err != nil {
 		return 0, err
 	}
@@ -847,6 +848,7 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID int64)
 	); err != nil {
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
+	cfg.BrokerSymbol = canonical.WorkspaceBrokerSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
 	if err := tx.QueryRow(ctx, `
 		SELECT max_risk_pct, daily_dd_pct, max_positions, max_consec_losses, allow_live, no_weekend_holding, no_overnight_holding FROM account_guardrails WHERE account_id = 1`).
 		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &limits.MaxConsecLosses, &allowLive, &limits.NoWeekendHolding, &limits.NoOvernightHolding); err != nil {

@@ -2,7 +2,10 @@ package canonical
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"hermes-quant/core/internal/market"
 )
@@ -104,5 +107,60 @@ func TestManualOverrideValidation(t *testing.T) {
 	name, err := normalizeCanonicalName("  xauusd ")
 	if err != nil || name != "XAUUSD" {
 		t.Fatalf("normalizeCanonicalName = %q/%v, want XAUUSD", name, err)
+	}
+}
+
+type stubQuerier struct {
+	broker *string
+	err    error
+}
+
+func (s stubQuerier) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.New("unexpected Query")
+}
+
+func (s stubQuerier) QueryRow(context.Context, string, ...any) pgx.Row {
+	return stubRow{broker: s.broker, err: s.err}
+}
+
+type stubRow struct {
+	broker *string
+	err    error
+}
+
+func (r stubRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	target, ok := dest[0].(**string)
+	if !ok || len(dest) != 1 {
+		return errors.New("unexpected Scan destination")
+	}
+	*target = r.broker
+	return nil
+}
+
+func TestWorkspaceBrokerSymbolPrefersResolvedCanonicalMapping(t *testing.T) {
+	ctx := context.Background()
+	canonicalBroker := "NDX100"
+	q := stubQuerier{broker: &canonicalBroker}
+	if got := WorkspaceBrokerSymbol(ctx, q, "USTEC", "USTECm"); got != "NDX100" {
+		t.Fatalf("WorkspaceBrokerSymbol = %q, want NDX100", got)
+	}
+	if got := WorkspaceBrokerSymbol(ctx, q, "USTEC", " USTECm "); got != "NDX100" {
+		t.Fatalf("WorkspaceBrokerSymbol trimmed fallback = %q, want NDX100", got)
+	}
+}
+
+func TestWorkspaceBrokerSymbolFallsBackToStoredSymbol(t *testing.T) {
+	ctx := context.Background()
+	if got := WorkspaceBrokerSymbol(ctx, stubQuerier{err: pgx.ErrNoRows}, "USTEC", " USTEC.c "); got != "USTEC.c" {
+		t.Fatalf("WorkspaceBrokerSymbol fallback = %q, want USTEC.c", got)
+	}
+	if got := WorkspaceBrokerSymbol(ctx, stubQuerier{broker: nil}, "USTEC", "USTEC.c"); got != "USTEC.c" {
+		t.Fatalf("WorkspaceBrokerSymbol unresolved = %q, want USTEC.c", got)
+	}
+	if got := WorkspaceBrokerSymbol(ctx, nil, "XAUUSD", " XAUUSDm "); got != "XAUUSDm" {
+		t.Fatalf("WorkspaceBrokerSymbol nil querier = %q, want XAUUSDm", got)
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/gate"
 )
 
@@ -262,7 +263,7 @@ func startPaperTrackTx(
 // fresh ones with the updated profile snapshot.
 func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
 	rows, err := tx.Query(ctx, `
-		SELECT w.id, c.broker_symbol, c.timeframe
+		SELECT w.id, c.instrument, c.broker_symbol, c.timeframe
 		FROM workspaces w
 		JOIN workspace_configs c ON c.workspace_id = w.id
 		WHERE w.status IN ('draft', 'paper')
@@ -271,13 +272,14 @@ func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) er
 		return err
 	}
 	type draft struct {
-		id         int64
-		symbol, tf string
+		id                 int64
+		instrument, symbol string
+		tf                 string
 	}
 	var drafts []draft
 	for rows.Next() {
 		var d draft
-		if err := rows.Scan(&d.id, &d.symbol, &d.tf); err != nil {
+		if err := rows.Scan(&d.id, &d.instrument, &d.symbol, &d.tf); err != nil {
 			rows.Close()
 			return err
 		}
@@ -288,6 +290,9 @@ func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) er
 		return err
 	}
 	rows.Close()
+	for i := range drafts {
+		drafts[i].symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, drafts[i].instrument, drafts[i].symbol)
+	}
 	for _, d := range drafts {
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_cursors rc
@@ -344,7 +349,7 @@ func (g *Gateway) EnsureActiveSlotHistoricalPaper(ctx context.Context, now time.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `
-		SELECT w.id, c.broker_symbol, c.timeframe
+		SELECT w.id, c.instrument, c.broker_symbol, c.timeframe
 		FROM workspaces w
 		JOIN workspace_configs c ON c.workspace_id = w.id
 		WHERE w.status IN ('paper', 'live')
@@ -358,13 +363,13 @@ func (g *Gateway) EnsureActiveSlotHistoricalPaper(ctx context.Context, now time.
 		return err
 	}
 	type slot struct {
-		id         int64
-		symbol, tf string
+		id                     int64
+		instrument, symbol, tf string
 	}
 	var slots []slot
 	for rows.Next() {
 		var s slot
-		if err := rows.Scan(&s.id, &s.symbol, &s.tf); err != nil {
+		if err := rows.Scan(&s.id, &s.instrument, &s.symbol, &s.tf); err != nil {
 			rows.Close()
 			return err
 		}
@@ -377,6 +382,9 @@ func (g *Gateway) EnsureActiveSlotHistoricalPaper(ctx context.Context, now time.
 	rows.Close()
 	if len(slots) == 0 {
 		return nil
+	}
+	for i := range slots {
+		slots[i].symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, slots[i].instrument, slots[i].symbol)
 	}
 	for _, s := range slots {
 		if _, err := prepareReplayTestTx(ctx, tx, s.id, s.symbol, s.tf, now); err != nil {

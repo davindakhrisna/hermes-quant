@@ -1091,6 +1091,7 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		symbol = s.effectiveWorkspaceSymbol(r.Context(), instrument, symbol)
 		out = append(out, map[string]any{
 			"id": id, "name": name, "status": status, "instrument": instrument,
 			"symbol": symbol, "timeframe": timeframe, "strategy_family": family,

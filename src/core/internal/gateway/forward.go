@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/gate"
 )
 
@@ -63,6 +64,7 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 		}
 		return err
 	}
+	symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, instrument, symbol)
 
 	rows, err := tx.Query(ctx, `SELECT r_multiple FROM trades WHERE workspace_id = $1 ORDER BY closed_at ASC`, id)
 	if err != nil {
@@ -189,6 +191,7 @@ func RecordReplayExecutionLearningTx(ctx context.Context, tx pgx.Tx, workspaceID
 		}
 		return err
 	}
+	symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, instrument, symbol)
 	rows, err := tx.Query(ctx, `
 		SELECT r_multiple, gross_r_multiple, side FROM replay_trades
 		WHERE replay_test_id = $1 ORDER BY seq ASC`, replayTestID)
@@ -563,6 +566,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, instrument, symbol)
 
 	rows, err := tx.Query(ctx, `SELECT r_multiple FROM replay_trades WHERE replay_test_id = $1 ORDER BY seq ASC`, testID)
 	if err != nil {
