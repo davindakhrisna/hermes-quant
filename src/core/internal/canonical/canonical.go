@@ -344,6 +344,9 @@ func WorkspaceBrokerSymbol(ctx context.Context, q Querier, instrument, stored st
 	if q == nil {
 		return stored
 	}
+	if _, ok := CanonicalOf(instrument); !ok {
+		return stored
+	}
 	resolved, err := BrokerSymbol(ctx, q, instrument)
 	if err != nil {
 		return stored

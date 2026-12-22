@@ -163,4 +163,8 @@ func TestWorkspaceBrokerSymbolFallsBackToStoredSymbol(t *testing.T) {
 	if got := WorkspaceBrokerSymbol(ctx, nil, "XAUUSD", " XAUUSDm "); got != "XAUUSDm" {
 		t.Fatalf("WorkspaceBrokerSymbol nil querier = %q, want XAUUSDm", got)
 	}
+	otherBroker := "EURUSD"
+	if got := WorkspaceBrokerSymbol(ctx, stubQuerier{broker: &otherBroker}, "EURUSD", "EURUSDm"); got != "EURUSDm" {
+		t.Fatalf("WorkspaceBrokerSymbol non-canonical instrument = %q, want EURUSDm", got)
+	}
 }
