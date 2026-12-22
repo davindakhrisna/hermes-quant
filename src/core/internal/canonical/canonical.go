@@ -40,13 +40,13 @@ type Querier interface {
 
 var aliases = map[string][]string{
 	"XAUUSD": {"XAUUSD", "GOLDUSD", "GOLD", "XAU"},
-	"USTEC":  {"USTEC", "USTECH", "USTEC100", "NAS100", "NASDAQ100", "US100", "USATEC"},
+	"USTEC":  {"USTEC", "USTECH", "USTEC100", "NAS100", "NASDAQ100", "US100", "USATEC", "NDX", "NDX100", "NASDAQ", "TECH100", "USTECH100"},
 	"BTCUSD": {"BTCUSD", "BTCUSDT", "XBTUSD", "BITCOIN"},
 }
 
 var descriptionKeywords = map[string][]string{
 	"XAUUSD": {"gold"},
-	"USTEC":  {"nasdaq", "us tech", "tech 100", "us100"},
+	"USTEC":  {"nasdaq", "us tech", "tech 100", "tech100", "us100", "ndx"},
 	"BTCUSD": {"bitcoin", "btc"},
 }
 
@@ -211,6 +211,13 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 				updated_at = now()`,
 			canonicalName, info.Name, info.Description, info.ContractSize, info.TickSize,
 			info.TickValue, info.VolumeMin, info.VolumeMax, info.VolumeStep, info.Digits); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, `
+			UPDATE workspaces
+			SET paused_at = NULL, pause_reason = ''
+			WHERE instrument = $1 AND status IN ('paper', 'live')
+			  AND pause_reason = 'canonical symbol unresolved on broker'`, canonicalName); err != nil {
 			return err
 		}
 	}

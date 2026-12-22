@@ -11,11 +11,12 @@ func TestResolveCanonicalBrokerAliases(t *testing.T) {
 		{Name: "XAUUSDm", Description: "Gold vs US Dollar"},
 		{Name: "USTECm", Description: "US Tech 100 Index"},
 		{Name: "BTCUSDm", Description: "Bitcoin vs US Dollar"},
+		{Name: "NDX100", Description: "NAS100"},
 		{Name: "EURUSDm", Description: "Euro vs US Dollar"},
 	}
 	for canonicalName, want := range map[string]string{
 		"XAUUSD": "XAUUSDm",
-		"USTEC":  "USTECm",
+		"USTEC":  "NDX100",
 		"BTCUSD": "BTCUSDm",
 	} {
 		got, ok := resolve(canonicalName, symbols)
@@ -56,5 +57,31 @@ func TestCanonicalOfNormalizesCaseAndPunctuation(t *testing.T) {
 		if !ok || got != want {
 			t.Fatalf("CanonicalOf(%q) = %q/%v, want %q", input, got, ok, want)
 		}
+	}
+}
+
+func TestCanonicalOfNDXAliases(t *testing.T) {
+	for input, want := range map[string]string{
+		"NDX100":    "USTEC",
+		"ndx100":    "USTEC",
+		"NDX":       "USTEC",
+		"NDX100.c":  "USTEC",
+		"NDX100m":   "USTEC",
+		"NASDAQ":    "USTEC",
+		"TECH100":   "USTEC",
+		"USTECH100": "USTEC",
+	} {
+		got, ok := CanonicalOf(input)
+		if !ok || got != want {
+			t.Fatalf("CanonicalOf(%q) = %q/%v, want %q", input, got, ok, want)
+		}
+	}
+}
+
+func TestResolveNDX100BrokerSymbol(t *testing.T) {
+	symbols := []market.SymbolSummary{{Name: "NDX100", Description: "NAS100"}}
+	got, ok := resolve("USTEC", symbols)
+	if !ok || got.Name != "NDX100" {
+		t.Fatalf("resolve(USTEC) = %q/%v, want NDX100", got.Name, ok)
 	}
 }
