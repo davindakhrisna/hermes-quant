@@ -26,6 +26,7 @@ BRAIN_URL = os.environ.get("BRAIN_URL", "http://brain:8081")
 CORE_ADMIN_TOKEN = os.environ.get("CORE_ADMIN_TOKEN", "")
 HERMES_HOME = os.environ.get("HERMES_HOME", "/opt/data")
 HERMES_BIN = os.environ.get("HERMES_SEND_BIN", "/opt/hermes/.venv/bin/hermes")
+HERMES_SEND_TIMEOUT = float(os.environ.get("HERMES_SEND_TIMEOUT_SECONDS", "120"))
 
 
 def _hermes_send_whatsapp(text: str, chat_id: str = "") -> tuple[bool, str]:
@@ -40,7 +41,7 @@ def _hermes_send_whatsapp(text: str, chat_id: str = "") -> tuple[bool, str]:
             [HERMES_BIN, "send", "--to", target, "--json", text],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=HERMES_SEND_TIMEOUT,
             env=env,
             check=False,
         )
