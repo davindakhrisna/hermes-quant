@@ -32,21 +32,11 @@ func chooseWorkspaceSymbol(canonicalSymbol, stored string, storedSelectable bool
 }
 
 func (s *Server) effectiveWorkspaceSymbol(ctx context.Context, instrument, stored string) string {
-	resolved, err := canonical.BrokerSymbol(ctx, s.pool, instrument)
-	if err != nil {
-		return stored
+	symbol, ok := canonical.ResolveWorkspaceSymbol(ctx, s.pool, s.market, instrument, stored)
+	if ok && symbol != "" {
+		return symbol
 	}
-	if strings.TrimSpace(resolved) == strings.TrimSpace(stored) {
-		return stored
-	}
-	selectable := false
-	if s.market != nil {
-		info, err := s.market.Symbol(ctx, stored)
-		if err == nil && strings.EqualFold(strings.TrimSpace(info.Name), strings.TrimSpace(stored)) {
-			selectable = true
-		}
-	}
-	return chooseWorkspaceSymbol(resolved, stored, selectable)
+	return stored
 }
 
 func (s *Server) canonicalSymbols(w http.ResponseWriter, r *http.Request) {

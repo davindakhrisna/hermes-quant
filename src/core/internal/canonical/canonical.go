@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -172,6 +173,19 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 		}
 		if !found {
 			failures = append(failures, canonicalName)
+			if _, err := pool.Exec(ctx, `
+				UPDATE canonical_symbols
+				SET broker_symbol = NULL, updated_at = now()
+				WHERE canonical = $1`, canonicalName); err != nil {
+				return err
+			}
+			if _, err := pool.Exec(ctx, `
+				UPDATE workspaces
+				SET paused_at = COALESCE(paused_at, now()),
+				    pause_reason = COALESCE(NULLIF(pause_reason, ''), 'canonical symbol unresolved on broker')
+				WHERE instrument = $1 AND status IN ('paper', 'live')`, canonicalName); err != nil {
+				return err
+			}
 			continue
 		}
 		info, err := client.Symbol(ctx, chosen.Name)
@@ -201,9 +215,42 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 		}
 	}
 	if len(failures) > 0 {
-		return fmt.Errorf("canonical: unresolved broker symbols: %s", strings.Join(failures, ", "))
+		log.Printf("canonical: unresolved broker symbols: %s", strings.Join(failures, ", "))
 	}
 	return nil
+}
+
+// ResolveWorkspaceSymbol returns the broker symbol to use for a workspace,
+// preserving an explicitly configured selectable symbol (for example USTEC.c
+// on a cent account) and falling back to the current canonical mapping only
+// when the configured symbol is no longer selectable at the broker.
+func ResolveWorkspaceSymbol(
+	ctx context.Context,
+	q Querier,
+	client *market.Client,
+	instrument string,
+	stored string,
+) (string, bool) {
+	stored = strings.TrimSpace(stored)
+	selectable := false
+	if stored != "" && client != nil {
+		info, err := client.Symbol(ctx, stored)
+		if err == nil && strings.EqualFold(strings.TrimSpace(info.Name), stored) {
+			selectable = true
+		}
+	}
+	resolved, err := BrokerSymbol(ctx, q, instrument)
+	if err != nil {
+		return stored, selectable
+	}
+	resolved = strings.TrimSpace(resolved)
+	if resolved == "" || resolved == stored {
+		return stored, stored != ""
+	}
+	if selectable {
+		return stored, true
+	}
+	return resolved, true
 }
 
 func List(ctx context.Context, q Querier) ([]Info, error) {

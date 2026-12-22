@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/market"
 )
 
@@ -110,7 +111,7 @@ func (r *Recorder) sync(ctx context.Context) error {
 	// Also record bars for active draft forward tests so shadow evaluation sees
 	// fresh bars even for symbols/timeframes different from the live workspace.
 	rows, err := r.pool.Query(ctx, `
-		SELECT c.broker_symbol, c.timeframe
+		SELECT c.instrument, c.broker_symbol, c.timeframe
 		FROM workspace_configs c
 		JOIN workspaces w ON w.id = c.workspace_id
 		JOIN paper_tracks pt ON pt.workspace_id = w.id
@@ -129,10 +130,16 @@ func (r *Recorder) sync(ctx context.Context) error {
 	var targets []target
 	includeResearch := time.Since(r.lastResearchSync) >= 5*time.Minute
 	for rows.Next() {
-		var sym, tf string
-		if err := rows.Scan(&sym, &tf); err != nil {
+		var instrument, sym, tf string
+		if err := rows.Scan(&instrument, &sym, &tf); err != nil {
 			return err
 		}
+		effective, ok := canonical.ResolveWorkspaceSymbol(ctx, r.pool, r.client, instrument, sym)
+		if !ok || effective == "" {
+			log.Printf("recorder: skipping unresolved workspace symbol %s (%s)", instrument, sym)
+			continue
+		}
+		sym = effective
 		key := sym + "|" + tf
 		if !seen[key] {
 			seen[key] = true

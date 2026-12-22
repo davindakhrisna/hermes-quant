@@ -115,7 +115,8 @@ func EnsureCanonical(ctx context.Context, pool *pgxpool.Pool, client *market.Cli
 	}
 	for _, info := range infos {
 		if !info.Resolved {
-			return fmt.Errorf("history: canonical symbol %s is unresolved", info.Canonical)
+			log.Printf("history: canonical symbol %s is unresolved at broker; skipping", info.Canonical)
+			continue
 		}
 		var barCount int
 		var cursorCount int
