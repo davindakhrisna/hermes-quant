@@ -33,7 +33,48 @@ var (
 	ErrDuplicateConfig  = errors.New("gateway: a workspace with this config already exists")
 	ErrWorkspaceStatus  = errors.New("gateway: workspace status does not allow this action")
 	ErrGateNotPassed    = errors.New("gateway: workspace gate is not passed")
+	ErrIntentNotUnknown = errors.New("gateway: intent state is not unknown")
 )
+
+// ResolveUnknownIntent is an explicit human-confirmed reconciliation for an
+// intent whose broker call timed out. It only clears intents with no fills and
+// requires a note for auditability.
+func (g *Gateway) ResolveUnknownIntent(ctx context.Context, id int64, note string) error {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return errors.New("gateway: resolution note is required")
+	}
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var state string
+	if err := tx.QueryRow(ctx, `SELECT state FROM intents WHERE id = $1 FOR UPDATE`, id).Scan(&state); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if state != "unknown" {
+		return fmt.Errorf("%w: %s", ErrIntentNotUnknown, state)
+	}
+	var fills int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM fills WHERE intent_id = $1`, id).Scan(&fills); err != nil {
+		return err
+	}
+	if fills > 0 {
+		return errors.New("gateway: intent has fills; manual reconciliation required")
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE intents
+		SET state = 'rejected',
+		    payload = payload || jsonb_build_object('resolution_note', $2, 'resolved_at', now())
+		WHERE id = $1`, id, note); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
 // GateTargetTrades is the sample window from the evaluation gate.
 const GateTargetTrades = 200

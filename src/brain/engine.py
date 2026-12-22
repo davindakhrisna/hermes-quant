@@ -205,15 +205,10 @@ def _signal_series(bars: Sequence[Bar], strategy) -> list[int]:
 
 
 def _in_utc_session(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
+    start_m = _session_start_minutes(start_hhmm) if start_hhmm else 0
+    end_m = _session_start_minutes(end_hhmm) if end_hhmm else 0
     if not start_hhmm or not end_hhmm:
         return True
-    try:
-        sh, sm = (int(x) for x in start_hhmm.split(":"))
-        eh, em = (int(x) for x in end_hhmm.split(":"))
-    except ValueError:
-        return True
-    start_m = sh * 60 + sm
-    end_m = eh * 60 + em
     if start_m == end_m:
         return True
     minute_of_day = (int(ts) % 86400) // 60
@@ -293,12 +288,17 @@ def _session_start_minutes(session_start_utc: str) -> int:
     text = str(session_start_utc or "").strip()
     if not text:
         return 0
+    parts = text.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"engine: invalid session_start_utc {session_start_utc!r}")
     try:
-        hours, minutes = (int(part) for part in text.split(":", 1))
-    except (TypeError, ValueError):
-        return 0
+        hours, minutes = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(
+            f"engine: invalid session_start_utc {session_start_utc!r}"
+        ) from exc
     if not (0 <= hours < 24 and 0 <= minutes < 60):
-        return 0
+        raise ValueError(f"engine: invalid session_start_utc {session_start_utc!r}")
     return hours * 60 + minutes
 
 
@@ -339,6 +339,8 @@ def run(
         raise ValueError("engine: need at least 3 bars")
     if initial_equity <= 0 or risk_pct <= 0:
         raise ValueError("engine: initial_equity and risk_pct must be positive")
+    if isinstance(max_trades_per_day, bool) or not isinstance(max_trades_per_day, int):
+        raise TypeError("engine: max_trades_per_day must be a non-negative integer")
     if max_trades_per_day < 0:
         raise ValueError("engine: max_trades_per_day must be >= 0")
     signals = _signal_series(bars, strategy)

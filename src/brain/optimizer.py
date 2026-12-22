@@ -323,8 +323,8 @@ def _profile(settings: dict) -> dict:
         "max_consec_losses": int(settings.get("max_consec_losses") or 0),
         "dd_mode": settings.get("dd_mode", "trailing"),
         "profit_target_pct": 0.0,
-        "no_weekend_holding": False,
-        "no_overnight_holding": False,
+        "no_weekend_holding": bool(settings.get("no_weekend_holding")),
+        "no_overnight_holding": bool(settings.get("no_overnight_holding")),
         "gate_target_trades": int(settings.get("gate_target_trades") or 200),
         "gate_min_expectancy_r": _thresholds(settings)["exp"],
         "gate_min_profit_factor": _thresholds(settings)["pf"],
@@ -554,8 +554,6 @@ def _evaluate_candidate(
             max_trades=effective_th["n"],
             news_windows=win["news"],
             initial_equity=10_000.0,
-            ignore_weekend_holding=True,
-            ignore_overnight_holding=True,
         )
         trades = [t for t in res.trades if t.entry_ts > win["start"]]
         metrics = _metrics([t.r_multiple for t in trades])

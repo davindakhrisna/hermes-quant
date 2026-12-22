@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -304,6 +305,55 @@ func thresholdsFromRawProfile(raw []byte) gate.Thresholds {
 	return t
 }
 
+func validateTradeInputs(trades []tradeInput) error {
+	for _, tr := range trades {
+		if math.IsNaN(tr.RMultiple) || math.IsInf(tr.RMultiple, 0) ||
+			math.IsNaN(tr.GrossRMultiple) || math.IsInf(tr.GrossRMultiple, 0) {
+			return errors.New("api: trade r_multiple must be finite")
+		}
+		if tr.OpenedAt <= 0 || tr.ClosedAt <= 0 || tr.ClosedAt < tr.OpenedAt {
+			return errors.New("api: trade timestamps must be positive and ordered")
+		}
+		if tr.Side != "buy" && tr.Side != "sell" {
+			return errors.New("api: trade side must be buy or sell")
+		}
+	}
+	return nil
+}
+
+func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: invalid intent id"))
+		return
+	}
+	var body struct {
+		ConfirmNoFill bool   `json:"confirm_no_fill"`
+		Note          string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if !body.ConfirmNoFill {
+		writeErr(w, http.StatusBadRequest, errors.New("api: confirm_no_fill must be true after broker verification"))
+		return
+	}
+	if strings.TrimSpace(body.Note) == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: resolution note is required"))
+		return
+	}
+	if err := s.gw.ResolveUnknownIntent(r.Context(), id, body.Note); err != nil {
+		code := statusFor(err)
+		if errors.Is(err, gateway.ErrIntentNotUnknown) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"intent_id": id, "state": "rejected"})
+}
+
 func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) {
 	testID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || testID <= 0 {
@@ -322,6 +372,10 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(body.Trades) > 5000 {
 		writeErr(w, http.StatusBadRequest, errors.New("api: too many replay trades"))
+		return
+	}
+	if err := validateTradeInputs(body.Trades); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	tx, err := s.pool.Begin(r.Context())
@@ -543,6 +597,10 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(body.Trades) > 5000 {
 		writeErr(w, http.StatusBadRequest, errors.New("api: too many paper trades"))
+		return
+	}
+	if err := validateTradeInputs(body.Trades); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	tx, err := s.pool.Begin(r.Context())

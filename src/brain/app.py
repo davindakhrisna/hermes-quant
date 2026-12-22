@@ -84,6 +84,8 @@ def backtest(payload: dict) -> dict:
         bars,
         make_strategy(params, family),
         Costs(spread=spread),
+        session_start_utc=str(payload.get("session_start_utc") or ""),
+        session_end_utc=str(payload.get("session_end_utc") or ""),
         max_trades_per_day=cap,
     )
     split = max(50, int(len(bars) * 0.7))
@@ -91,12 +93,16 @@ def backtest(payload: dict) -> dict:
         bars[:split],
         make_strategy(params, family),
         Costs(spread=spread),
+        session_start_utc=str(payload.get("session_start_utc") or ""),
+        session_end_utc=str(payload.get("session_end_utc") or ""),
         max_trades_per_day=cap,
     )
     test = run(
         bars[split:],
         make_strategy(params, family),
         Costs(spread=spread),
+        session_start_utc=str(payload.get("session_start_utc") or ""),
+        session_end_utc=str(payload.get("session_end_utc") or ""),
         max_trades_per_day=cap,
     )
     return {

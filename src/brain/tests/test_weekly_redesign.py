@@ -85,9 +85,32 @@ class DailyCapEngineTests(unittest.TestCase):
     def test_negative_daily_cap_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             run(instant_stop_bars(0, 4), AlwaysLong(), Costs(), max_trades_per_day=-1)
+        for bad in (True, 1.5, "1"):
+            with self.subTest(value=bad), self.assertRaises(TypeError):
+                run(
+                    instant_stop_bars(0, 4),
+                    AlwaysLong(),
+                    Costs(),
+                    max_trades_per_day=bad,
+                )
+
+    def test_invalid_session_window_fails_loudly(self) -> None:
+        with self.assertRaises(ValueError):
+            run(
+                instant_stop_bars(0, 4),
+                AlwaysLong(),
+                Costs(),
+                session_start_utc="25:99",
+            )
+        with self.assertRaises(ValueError):
+            run(
+                instant_stop_bars(0, 4),
+                AlwaysLong(),
+                Costs(),
+                session_end_utc="bad",
+            )
 
     def test_zero_length_session_means_24_7(self) -> None:
-        bars = instant_stop_bars(0, 6)
         day = int(datetime(2026, 1, 5, 0, 0, tzinfo=UTC).timestamp())
         bars = instant_stop_bars(day, 6)
         result = run(

@@ -174,6 +174,7 @@ def walk_forward(
             max_trades_per_day=parse_strategy_spec(
                 params or {}, family
             ).max_trades_per_day,
+            trade_start_ts=oos_start_ts,
         )
         oos_trades = [t for t in res.trades if t.entry_ts >= oos_start_ts]
         rs = [t.r_multiple for t in oos_trades]

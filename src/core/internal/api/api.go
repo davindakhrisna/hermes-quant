@@ -104,6 +104,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("GET /api/rsi/cycles", s.rsiCycles)
 	mux.HandleFunc("POST /api/rsi/cycles", s.recordRsiCycle)
 	mux.HandleFunc("POST /api/intents", s.intent)
+	mux.HandleFunc("POST /api/intents/{id}/resolve-unknown", s.adminOnly(s.resolveUnknownIntent))
 	mux.HandleFunc("POST /api/positions/{ticket}/close", s.closePosition)
 	mux.HandleFunc("POST /api/positions/{ticket}/modify", s.modifyPosition)
 	mux.HandleFunc("POST /api/positions/close-all", s.adminOnly(s.closeAllPositions))

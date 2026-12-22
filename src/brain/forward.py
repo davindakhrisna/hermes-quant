@@ -209,8 +209,6 @@ def _run_replay_test(test: dict, core) -> str | None:
         news_windows=news_windows,
         macro_series=macro_series,
         initial_equity=10_000.0,
-        ignore_weekend_holding=True,
-        ignore_overnight_holding=True,
     )
     trades = simulation.trade_payload(result, symbol, start, "replay")
     range_bars = [b for b in bars if start < b.ts <= end]
@@ -253,7 +251,10 @@ def _run_paper_track(track: dict, core) -> str | None:
     end_probe = int(time.time())
     events = core.news_events(max(0, start - 7200), end_probe + 7200)
     news_windows = simulation.news_blackout_windows(events, bars)
-    macro_series, _ = _macro_series(core, workspace, bars)
+    macro_series, macro_err = _macro_series(core, workspace, bars)
+    if macro_err:
+        print(f"forward: paper #{track_id} skipped ({macro_err})", flush=True)
+        return None
     costs = simulation.live_costs(core, symbol)
     initial_equity = float(track.get("initial_equity") or 10_000.0)
     result = simulation.simulate(
