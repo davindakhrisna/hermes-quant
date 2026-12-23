@@ -641,3 +641,41 @@ func TestGatewayIntegrationTimeoutForwardTestsArchivesStalledDraft(t *testing.T)
 		t.Fatalf("active replay cursor not cleared: %d", *active)
 	}
 }
+
+func TestGatewayIntegrationPostFillGuardUsesFreshDBContextAfterSlowClose(t *testing.T) {
+	st := testpg.Open(t)
+	ctx := context.Background()
+	oldTimeout := postFillDBTimeout
+	postFillDBTimeout = 200 * time.Millisecond
+	defer func() { postFillDBTimeout = oldTimeout }()
+	b := &testBroker{
+		place: func(context.Context, broker.Order) (broker.Fill, error) {
+			mustExec(t, st.Pool, `UPDATE account_guardrails SET allow_live = false WHERE account_id = 1`)
+			return broker.Fill{Ticket: "888", Price: 100}, nil
+		},
+		close: func(context.Context, string) (float64, error) {
+			time.Sleep(300 * time.Millisecond)
+			return 99, nil
+		},
+	}
+	gw := resetGW(t, st, b)
+	wsID := setupLiveWorkspace(t, st.Pool, "XAUUSD", "XAUUSDm")
+	res, err := gw.PlaceIntent(ctx, IntentRequest{
+		WorkspaceID: wsID, IdemKey: "idem-slow-close", Symbol: "XAUUSDm",
+		Side: "buy", Volume: 0.01, RiskPct: 0.5, SL: 90, TP: 110,
+		ContractSize: 100, TickSize: 0.01, TickValue: 1,
+	})
+	if err != nil || res.State != "rejected" || res.Reason != "live trading disabled after fill" {
+		t.Fatalf("post-fill slow close result = %+v err=%v", res, err)
+	}
+	var positions, trades int
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&positions); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM trades WHERE ticket = '888' AND exit_reason = 'post_fill_guard'`).Scan(&trades); err != nil {
+		t.Fatal(err)
+	}
+	if positions != 0 || trades != 1 {
+		t.Fatalf("slow close reconciliation positions=%d trades=%d, want 0/1", positions, trades)
+	}
+}

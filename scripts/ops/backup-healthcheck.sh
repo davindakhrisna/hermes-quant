@@ -4,23 +4,26 @@
 set -eu
 
 DEST="${BACKUP_DIR:-/backups}"
+DUMP_TIMEOUT="${BACKUP_DUMP_TIMEOUT:-3600}"
 
+case "$DUMP_TIMEOUT" in
+'' | *[!0-9]*)
+	echo "backup: BACKUP_DUMP_TIMEOUT must be a positive integer" >&2
+	exit 1
+	;;
+esac
+if [ "$DUMP_TIMEOUT" -le 0 ]; then
+	echo "backup: BACKUP_DUMP_TIMEOUT must be greater than zero" >&2
+	exit 1
+fi
 if [ ! -d "$DEST" ]; then
 	echo "backup: missing $DEST" >&2
 	exit 1
 fi
-if [ -f "$DEST/.backup-in-progress" ]; then
-	dump_pid=$(cat "$DEST/.backup-in-progress" 2>/dev/null || true)
-	case "$dump_pid" in
-	'' | *[!0-9]*) ;;
-	*)
-		if kill -0 "$dump_pid" 2>/dev/null &&
-			[ -r "/proc/$dump_pid/cmdline" ] &&
-			tr '\0' ' ' <"/proc/$dump_pid/cmdline" 2>/dev/null | grep -q 'pg_dump'; then
-			exit 0
-		fi
-		;;
-	esac
+max_in_progress_min=$(( (DUMP_TIMEOUT + 59) / 60 + 5 ))
+if [ -f "$DEST/.backup-in-progress" ] &&
+	find "$DEST" -maxdepth 1 -type f -name '.backup-in-progress' -mmin -"$max_in_progress_min" 2>/dev/null | grep -q .; then
+	exit 0
 fi
 if [ -e "$DEST/.backup-failed" ]; then
 	echo "backup: last dump attempt failed" >&2

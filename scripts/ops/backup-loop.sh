@@ -11,6 +11,7 @@ RETRY_SECONDS="${BACKUP_RETRY_SECONDS:-300}"
 MAX_RETRIES="${BACKUP_MAX_RETRIES:-5}"
 RETRY_MAX="${BACKUP_RETRY_MAX_SECONDS:-900}"
 ONCE="${BACKUP_ONCE:-0}"
+DUMP_TIMEOUT="${BACKUP_DUMP_TIMEOUT:-3600}"
 FAIL_MARKER="$DEST/.backup-failed"
 IN_PROGRESS_MARKER="$DEST/.backup-in-progress"
 TMP_SQL=""
@@ -55,6 +56,7 @@ validate_uint INTERVAL "$INTERVAL"
 validate_uint RETRY_SECONDS "$RETRY_SECONDS"
 validate_uint MAX_RETRIES "$MAX_RETRIES"
 validate_uint RETRY_MAX "$RETRY_MAX"
+validate_uint DUMP_TIMEOUT "$DUMP_TIMEOUT"
 
 mkdir -p "$DEST"
 if ! touch "$DEST/.write-test.$$" 2>/dev/null; then
@@ -80,23 +82,22 @@ attempt_dump() {
 	out="$DEST/hermes-quant-$stamp.sql.gz"
 	# Dump to an uncompressed temp file first so pg_dump failures are never
 	# masked by a missing pipefail in POSIX /bin/sh.
-	pg_dump >"$sql_tmp" &
+	timeout "$DUMP_TIMEOUT" pg_dump >"$sql_tmp" &
 	dump_pid=$!
 	DUMP_PID="$dump_pid"
 	printf '%s\n' "$dump_pid" >"$IN_PROGRESS_MARKER"
 	if wait "$dump_pid" && [ -s "$sql_tmp" ] && gzip -c "$sql_tmp" >"$tmp" && gzip -t "$tmp"; then
 		DUMP_PID=""
-		rm -f "$IN_PROGRESS_MARKER"
 		rm -f "$sql_tmp"
 		TMP_SQL=""
 		if ! mv "$tmp" "$out"; then
-			rm -f "$tmp"
+			rm -f "$tmp" "$IN_PROGRESS_MARKER"
 			TMP_GZ=""
 			echo "backup: could not publish $out" >&2
 			return 1
 		fi
 		TMP_GZ=""
-		rm -f "$FAIL_MARKER"
+		rm -f "$FAIL_MARKER" "$IN_PROGRESS_MARKER"
 		echo "backup: wrote $out"
 		return 0
 	fi

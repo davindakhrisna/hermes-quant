@@ -96,6 +96,7 @@ DEFINITE_REJECT_RETCODES = frozenset(
         10043,
         10044,
         10045,
+        10046,
     }
 )
 EXIT_DEAL_ENTRIES = (1, 2, 3)

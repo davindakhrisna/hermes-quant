@@ -607,7 +607,7 @@ def _order_body(**overrides):
 
 class RetcodeContractTests(unittest.TestCase):
     def test_order_non_done_retcodes_reject_or_ambiguous(self) -> None:
-        for retcode in (10014, 10016, 10018, 10006):
+        for retcode in (10014, 10016, 10018, 10006, 10046):
             with self.subTest(retcode=retcode):
                 client = FakeClient()
                 client.order_send = lambda request, rc=retcode: SimpleNamespace(
@@ -665,7 +665,7 @@ class RetcodeContractTests(unittest.TestCase):
         self.assertIn("volume evidence mismatch", str(ctx.exception))
 
     def test_close_non_done_retcodes_reject_or_ambiguous(self) -> None:
-        for retcode in (10014, 10016, 10018, 10006):
+        for retcode in (10014, 10016, 10018, 10006, 10046):
             with self.subTest(retcode=retcode):
                 client = FakeClient()
                 client.order_send = lambda request, rc=retcode: SimpleNamespace(
@@ -699,7 +699,7 @@ class RetcodeContractTests(unittest.TestCase):
                 self.assertNotIsInstance(ctx.exception, bridge.BrokerRejected)
 
     def test_modify_non_done_retcodes_reject_or_ambiguous(self) -> None:
-        for retcode in (10014, 10016, 10018, 10006):
+        for retcode in (10014, 10016, 10018, 10006, 10046):
             with self.subTest(retcode=retcode):
                 client = FakeClient()
                 client.order_send = lambda request, rc=retcode: SimpleNamespace(

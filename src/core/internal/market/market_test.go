@@ -156,3 +156,12 @@ func TestAggregatePositionCostsUsesClosingAndEntryDeals(t *testing.T) {
 		t.Fatalf("missing position reported exit: %+v", missing)
 	}
 }
+
+func TestRetcodeDefinitelyRejectedIncludesHedgeProhibited(t *testing.T) {
+	if !RetcodeDefinitelyRejected(10046) {
+		t.Fatal("10046 hedge prohibited must be a definite rejection")
+	}
+	if RetcodeDefinitelyRejected(10012) || RetcodeDefinitelyRejected(10011) || RetcodeDefinitelyRejected(10031) {
+		t.Fatal("timeout/error/connection retcodes must remain ambiguous")
+	}
+}

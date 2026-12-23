@@ -29,6 +29,8 @@ env_value() {
 [[ -n "$MAX_BAR_AGE" ]] || MAX_BAR_AGE="$(env_value MAX_BAR_AGE)"
 [[ -n "${MARKET_HOLIDAYS:-}" ]] || MARKET_HOLIDAYS="$(env_value MARKET_HOLIDAYS)"
 [[ -n "${MARKET_MONDAY_OPEN_UTC:-}" ]] || MARKET_MONDAY_OPEN_UTC="$(env_value MARKET_MONDAY_OPEN_UTC)"
+[[ -n "${MARKET_FRIDAY_CLOSE_UTC:-}" ]] || MARKET_FRIDAY_CLOSE_UTC="$(env_value MARKET_FRIDAY_CLOSE_UTC)"
+[[ -n "${MARKET_SUNDAY_OPEN_UTC:-}" ]] || MARKET_SUNDAY_OPEN_UTC="$(env_value MARKET_SUNDAY_OPEN_UTC)"
 
 service_count=0
 for name in $EXPECTED_SERVICES; do
@@ -118,10 +120,21 @@ else
 fi
 
 today=$(date -u +%F)
+case "$tf" in
+M1) bar_interval=1; history_limit=20000 ;;
+M5) bar_interval=5; history_limit=5000 ;;
+M15) bar_interval=15; history_limit=5000 ;;
+M30) bar_interval=30; history_limit=5000 ;;
+H1) bar_interval=60; history_limit=5000 ;;
+H4) bar_interval=240; history_limit=5000 ;;
+D1) bar_interval=1440; history_limit=5000 ;;
+W1) bar_interval=10080; history_limit=5000 ;;
+*) bar_interval=15; history_limit=5000 ;;
+esac
 history_json=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 --get \
-	--data-urlencode "symbol=$sym" --data-urlencode "timeframe=$tf" --data-urlencode "limit=5000" \
+	--data-urlencode "symbol=$sym" --data-urlencode "timeframe=$tf" --data-urlencode "limit=$history_limit" \
 	http://127.0.0.1:8080/api/bars 2>/dev/null) || fail "bars_history: unreachable"
-history_stats=$(jq -r --arg today "$today" '
+history_stats=$(jq -r --arg today "$today" --argjson interval "$bar_interval" '
 	[.bars[] | {
 		ts: .ts,
 		day: (.ts | strftime("%F")),
@@ -130,6 +143,7 @@ history_stats=$(jq -r --arg today "$today" '
 	}] as $bars
 	| ($bars | map(select(.weekday == 7))) as $sundays
 	| ($bars | map(select(.weekday == 5 and .day < $today))) as $fridays
+	| ($bars | map(select(.weekday == 1 and .day < $today))) as $mondays
 	| {
 		count: ($bars | length),
 		saturday: (($bars | map(select(.weekday == 6)) | length) > 0),
@@ -144,7 +158,14 @@ history_stats=$(jq -r --arg today "$today" '
 			if ($fridays | length) == 0 then null
 			else
 				($fridays | max_by(.ts).day) as $day
-				| ($fridays | map(select(.day == $day)) | map(.minute) | max)
+				| ($fridays | map(select(.day == $day)) | map(((.minute + $interval) | if . > 1440 then 1440 else . end)) | max)
+			end
+		),
+		monday_open: (
+			if ($mondays | length) == 0 then null
+			else
+				($mondays | max_by(.ts).day) as $day
+				| ($mondays | map(select(.day == $day)) | map(.minute) | min)
 			end
 		)
 	}
@@ -159,25 +180,26 @@ true | false) ;;
 esac
 sunday_open=$(jq -r '.sunday_open // empty' <<<"$history_stats")
 friday_close=$(jq -r '.friday_close // empty' <<<"$history_stats")
-for value in "$sunday_open" "$friday_close"; do
-	if [[ -n "$value" ]] && ! [[ "$value" =~ ^[0-9]+$ && "$value" -ge 0 && "$value" -lt 1440 ]]; then
-		fail "bars_history: invalid weekly minute '$value'"
-	fi
-done
-case "$tf" in
-M1) bar_interval=1 ;;
-M5) bar_interval=5 ;;
-M15) bar_interval=15 ;;
-M30) bar_interval=30 ;;
-H1) bar_interval=60 ;;
-H4) bar_interval=240 ;;
-D1) bar_interval=1440 ;;
-W1) bar_interval=10080 ;;
-*) bar_interval=15 ;;
-esac
+monday_open_hist=$(jq -r '.monday_open // empty' <<<"$history_stats")
+if [[ -n "$sunday_open" ]] && ! [[ "$sunday_open" =~ ^[0-9]+$ && "$sunday_open" -lt 1440 ]]; then
+	fail "bars_history: invalid Sunday open minute '$sunday_open'"
+fi
+if [[ -n "$friday_close" ]] && ! [[ "$friday_close" =~ ^[0-9]+$ && "$friday_close" -le 1440 ]]; then
+	fail "bars_history: invalid Friday close minute '$friday_close'"
+fi
+if [[ -n "$monday_open_hist" ]] && ! [[ "$monday_open_hist" =~ ^[0-9]+$ && "$monday_open_hist" -lt 1440 ]]; then
+	fail "bars_history: invalid Monday open minute '$monday_open_hist'"
+fi
+if [[ -n "${MARKET_SUNDAY_OPEN_UTC:-}" ]]; then
+	sunday_open=$(parse_hhmm "$MARKET_SUNDAY_OPEN_UTC") || fail "config: MARKET_SUNDAY_OPEN_UTC must be HH:MM"
+fi
+if [[ -n "${MARKET_FRIDAY_CLOSE_UTC:-}" ]]; then
+	friday_close=$(parse_hhmm "$MARKET_FRIDAY_CLOSE_UTC") || fail "config: MARKET_FRIDAY_CLOSE_UTC must be HH:MM"
+fi
+
 open_grace_min=$((bar_interval * 2))
 if ((open_grace_min < 15)); then open_grace_min=15; fi
-if ((open_grace_min > 120)); then open_grace_min=120; fi
+if ((open_grace_min > 60)); then open_grace_min=60; fi
 
 holiday=0
 if [[ -n "${MARKET_HOLIDAYS:-}" ]]; then
@@ -188,8 +210,16 @@ if [[ -n "${MARKET_HOLIDAYS:-}" ]]; then
 	done
 fi
 
-monday_open="${MARKET_MONDAY_OPEN_UTC:-06:00}"
-monday_open_min=$(parse_hhmm "$monday_open") || fail "config: MARKET_MONDAY_OPEN_UTC must be HH:MM"
+if [[ -n "${MARKET_MONDAY_OPEN_UTC:-}" ]]; then
+	monday_open="$MARKET_MONDAY_OPEN_UTC"
+	monday_open_min=$(parse_hhmm "$monday_open") || fail "config: MARKET_MONDAY_OPEN_UTC must be HH:MM"
+elif [[ -n "$monday_open_hist" ]]; then
+	monday_open_min="$monday_open_hist"
+	printf -v monday_open '%02d:%02d' $((monday_open_min / 60)) $((monday_open_min % 60))
+else
+	monday_open="06:00"
+	monday_open_min=360
+fi
 
 closed_note=""
 if ((holiday == 1)); then
@@ -199,16 +229,21 @@ elif ((dow == 6)) && [[ "$saturday_open" == "false" ]]; then
 elif ((dow == 7)); then
 	if [[ -z "$sunday_open" ]]; then
 		closed_note="market closed (weekend, last bar ${age}s old)"
-	elif ((now_min < sunday_open + open_grace_min)); then
+	elif ((now_min < sunday_open)); then
 		closed_note="market closed (before Sunday open, last bar ${age}s old)"
+	elif ((now_min < sunday_open + open_grace_min)); then
+		closed_note="market opening (Sunday opening grace, last bar ${age}s old)"
 	fi
 elif ((dow == 5)) && [[ -n "$friday_close" ]] && ((now_min > friday_close)); then
 	closed_note="market closed (after Friday close, last bar ${age}s old)"
-elif ((dow == 1)) && [[ "$saturday_open" == "false" && -z "$sunday_open" ]] &&
-	((now_min < monday_open_min + open_grace_min)); then
-	closed_note="market opening (Monday before ${monday_open} UTC, last bar ${age}s old)"
-elif ((in_session == 0)); then
-	closed_note="market closed (outside session ${sess_start}-${sess_end} UTC, last bar ${age}s old)"
+fi
+if [[ -z "$closed_note" ]]; then
+	if ((dow == 1)) && [[ "$saturday_open" == "false" && -z "$sunday_open" ]] &&
+		((now_min < monday_open_min + open_grace_min)); then
+		closed_note="market opening (Monday before ${monday_open} UTC, last bar ${age}s old)"
+	elif ((in_session == 0)); then
+		closed_note="market closed (outside session ${sess_start}-${sess_end} UTC, last bar ${age}s old)"
+	fi
 fi
 if [[ -n "$closed_note" ]]; then
 	bar_note="$closed_note"

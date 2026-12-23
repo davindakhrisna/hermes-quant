@@ -337,3 +337,21 @@ func TestCanonicalClearManualReturnsPartialResultsAfterCommit(t *testing.T) {
 		t.Fatal("manual flag still true after ClearManual succeeded")
 	}
 }
+
+func TestBarsAllowsTwoWeekHistoryLimit(t *testing.T) {
+	st := testpg.Open(t)
+	testpg.Reset(t, st)
+	h := New(gateway.New(st.Pool, broker.NewFake(100)), st.Pool, nil, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/bars?symbol=OTHERX&timeframe=M1&limit=20000", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bars limit=20000 status = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/bars?symbol=OTHERX&timeframe=M1&limit=20001", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bars limit=20001 status = %d, want 400", rec.Code)
+	}
+}

@@ -248,7 +248,7 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 	limit := 500
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 0 || parsed > 5000 {
+		if err != nil || parsed <= 0 || parsed > 20000 {
 			writeErr(w, http.StatusBadRequest, errors.New("api: limit must be 1..20000"))
 			return
 		}

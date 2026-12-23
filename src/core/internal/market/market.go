@@ -92,7 +92,7 @@ var definiteRejectRetcodes = map[int64]bool{
 	10025: true, 10026: true, 10027: true, 10028: true, 10029: true,
 	10030: true, 10032: true, 10033: true, 10034: true, 10035: true,
 	10036: true, 10038: true, 10039: true, 10040: true, 10041: true,
-	10042: true, 10043: true, 10044: true, 10045: true,
+	10042: true, 10043: true, 10044: true, 10045: true, 10046: true,
 }
 
 // RetcodeDefinitelyRejected reports whether MT5 guarantees the order did not

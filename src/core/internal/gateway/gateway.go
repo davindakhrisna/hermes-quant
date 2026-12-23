@@ -41,6 +41,8 @@ var (
 
 const brokerCallTimeout = 30 * time.Second
 
+var postFillDBTimeout = 10 * time.Second
+
 // ResolveUnknownIntent is an explicit human-confirmed reconciliation for an
 // intent whose broker call timed out. It only clears intents with no fills and
 // requires a note for auditability.
@@ -800,7 +802,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	defer cancel()
 	fill, placeErr := g.broker.Place(brokerCtx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume, SL: req.SL, TP: req.TP})
 
-	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), postFillDBTimeout)
 	defer postCancel()
 	if placeErr != nil {
 		if broker.IsRejection(placeErr) {
@@ -897,13 +899,15 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			closeCancel()
 		}
 		if closeErr != nil {
+			dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), postFillDBTimeout)
+			defer dbCancel()
 			finalReason := fmt.Sprintf("%s; emergency close failed: %v", guardReason, closeErr)
-			if _, uerr := g.pool.Exec(postCtx, `
+			if _, uerr := g.pool.Exec(dbCtx, `
 				UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
 				intentID, finalReason); uerr != nil {
 				return IntentResult{}, errors.Join(closeErr, uerr)
 			}
-			if herr := account.HaltNow(postCtx, g.pool, finalReason, "post-fill-guard"); herr != nil {
+			if herr := account.HaltNow(dbCtx, g.pool, finalReason, "post-fill-guard"); herr != nil {
 				return IntentResult{}, errors.Join(closeErr, herr)
 			}
 			return IntentResult{IntentID: intentID, State: "filled", Reason: finalReason, Ticket: fill.Ticket, Price: fill.Price}, nil
@@ -913,8 +917,10 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		if g.positionCosts != nil {
 			ticketID, perr := strconv.ParseInt(fill.Ticket, 10, 64)
 			if perr != nil {
+				dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), postFillDBTimeout)
+				defer dbCancel()
 				finalReason := fmt.Sprintf("%s; emergency close at %.5f cost reconciliation pending: %v", guardReason, closePrice, perr)
-				if _, uerr := g.pool.Exec(postCtx, `
+				if _, uerr := g.pool.Exec(dbCtx, `
 					UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
 					intentID, finalReason); uerr != nil {
 					return IntentResult{}, uerr
@@ -928,8 +934,10 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 				if cerr == nil {
 					cerr = errors.New("closing deal not found")
 				}
+				dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), postFillDBTimeout)
+				defer dbCancel()
 				finalReason := fmt.Sprintf("%s; emergency close at %.5f cost reconciliation pending: %v", guardReason, closePrice, cerr)
-				if _, uerr := g.pool.Exec(postCtx, `
+				if _, uerr := g.pool.Exec(dbCtx, `
 					UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
 					intentID, finalReason); uerr != nil {
 					return IntentResult{}, uerr
@@ -939,9 +947,14 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			brokerProfit, commission, swap = costs.Profit, costs.Commission, costs.Swap
 			hasBrokerProfit = true
 		}
-		if _, cerr := g.RecordCloseWithCosts(postCtx, fill.Ticket, closePrice, "post_fill_guard", brokerProfit, commission, swap, hasBrokerProfit); cerr != nil {
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), postFillDBTimeout)
+		_, cerr := g.RecordCloseWithCosts(dbCtx, fill.Ticket, closePrice, "post_fill_guard", brokerProfit, commission, swap, hasBrokerProfit)
+		dbCancel()
+		if cerr != nil {
+			updateCtx, updateCancel := context.WithTimeout(context.WithoutCancel(ctx), postFillDBTimeout)
+			defer updateCancel()
 			finalReason := fmt.Sprintf("%s; emergency close at %.5f failed to reconcile: %v", guardReason, closePrice, cerr)
-			if _, uerr := g.pool.Exec(postCtx, `
+			if _, uerr := g.pool.Exec(updateCtx, `
 				UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
 				intentID, finalReason); uerr != nil {
 				return IntentResult{}, errors.Join(cerr, uerr)
