@@ -125,5 +125,10 @@ set +e
 wait "$START_PID"
 start_status=$?
 set -e
-printf '[entrypoint] /engine/start.sh exited with status %s; exiting container\n' "$start_status" >&2
-exit "$start_status"
+START_PID=0
+if ((start_status != 0)); then
+	printf '[entrypoint] /engine/start.sh failed with status %s; exiting container\n' "$start_status" >&2
+	exit "$start_status"
+fi
+printf '[entrypoint] /engine/start.sh bootstrap completed; supervising\n' >&2
+wait || true
