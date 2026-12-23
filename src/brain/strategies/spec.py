@@ -43,16 +43,46 @@ def _section(params: dict, key: str) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _finite_number(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"strategy: {label} must be a number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"strategy: {label} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"strategy: {label} must be finite")
+    return number
+
+
+def _validate_numeric_tree(value, label: str = "params") -> None:
+    if value is None or isinstance(value, (bool, str)):
+        return
+    if isinstance(value, (int, float)):
+        _finite_number(value, label)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_numeric_tree(item, f"{label}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_numeric_tree(item, f"{label}[{index}]")
+
+
 def _float(source: dict, fallback: dict, key: str, default: float) -> float:
     if key in source and source[key] is not None:
-        return float(source[key])
+        return _finite_number(source[key], key)
     if key in fallback and fallback[key] is not None:
-        return float(fallback[key])
+        return _finite_number(fallback[key], key)
     return default
 
 
 def _int(source: dict, fallback: dict, key: str, default: int) -> int:
-    return round(_float(source, fallback, key, float(default)))
+    number = _float(source, fallback, key, float(default))
+    if number != math.trunc(number):
+        raise ValueError(f"strategy: {key} must be an integer")
+    return int(number)
 
 
 def _bool(source: dict, fallback: dict, key: str, default: bool) -> bool:
@@ -88,10 +118,27 @@ def parse_strategy_spec(
     params: dict | None, family: str = "donchian-breakout"
 ) -> StrategySpec:
     """Normalize both v1 flat params and v2 nested specs into one StrategySpec."""
+    if params is not None and not isinstance(params, dict):
+        raise TypeError("strategy: params must be an object")
     raw = params or {}
-    schema_version = int(
-        raw.get("schema_version") or (2 if "entry" in raw or "exit" in raw else 1)
-    )
+    _validate_numeric_tree(raw)
+    for section_key in ("entry", "exit", "regime_filter"):
+        if (
+            section_key in raw
+            and raw[section_key] is not None
+            and not isinstance(raw[section_key], dict)
+        ):
+            raise TypeError(f"strategy: {section_key} must be an object")
+    raw_schema = raw.get("schema_version")
+    if raw_schema is None or raw_schema == "":
+        schema_version = 2 if "entry" in raw or "exit" in raw else 1
+    else:
+        schema_version = _finite_number(raw_schema, "schema_version")
+        if schema_version != math.trunc(schema_version):
+            raise ValueError("strategy: schema_version must be an integer")
+        schema_version = int(schema_version)
+    if schema_version not in (1, 2):
+        raise ValueError("strategy: schema_version must be 1 or 2")
     entry = dict(_section(raw, "entry")) if schema_version >= 2 else dict(raw)
     if schema_version >= 2:
         # Allow top-level overrides for convenience while keeping nested entry authoritative
@@ -114,28 +161,60 @@ def parse_strategy_spec(
     else:
         block_regimes = ("extreme_panic",)
 
+    gap_breaker_atr = _float(rf_raw, raw, "gap_breaker_atr", 3.0)
+    if gap_breaker_atr < 0:
+        raise ValueError("strategy: gap_breaker_atr must be >= 0")
+    gap_freeze_bars = _int(rf_raw, raw, "gap_freeze_bars", 3)
+    if gap_freeze_bars < 0:
+        raise ValueError("strategy: gap_freeze_bars must be >= 0")
+    macro_bias_threshold = _float(rf_raw, raw, "macro_bias_threshold", 0.45)
+    if not 0.0 <= macro_bias_threshold <= 1.0:
+        raise ValueError("strategy: macro_bias_threshold must be in [0, 1]")
+    macro_bias_mode = str(
+        rf_raw.get("macro_bias_mode", raw.get("macro_bias_mode", "none"))
+    )
+    if macro_bias_mode not in ("none", "filter_opposing"):
+        raise ValueError(
+            "strategy: macro_bias_mode must be 'none' or 'filter_opposing'"
+        )
     regime_filter = RegimeFilterSpec(
         vsi_enabled=_bool(rf_raw, raw, "vsi_enabled", family == "dv-zscore-regime"),
         block_regimes=block_regimes,
-        gap_breaker_atr=_float(rf_raw, raw, "gap_breaker_atr", 3.0),
-        gap_freeze_bars=_int(rf_raw, raw, "gap_freeze_bars", 3),
+        gap_breaker_atr=gap_breaker_atr,
+        gap_freeze_bars=gap_freeze_bars,
         panic_decel_required=_bool(
             rf_raw, raw, "panic_decel_required", family == "dv-zscore-regime"
         ),
-        macro_bias_mode=str(
-            rf_raw.get("macro_bias_mode", raw.get("macro_bias_mode", "none"))
-        ),
-        macro_bias_threshold=_float(rf_raw, raw, "macro_bias_threshold", 0.45),
+        macro_bias_mode=macro_bias_mode,
+        macro_bias_threshold=macro_bias_threshold,
     )
 
+    atr_period = _int(ex_raw, raw, "atr_period", 14)
+    if atr_period < 2:
+        raise ValueError("strategy: atr_period must be >= 2")
+    stop_atr = _float(ex_raw, raw, "stop_atr", default_stop)
+    if stop_atr < 0.1:
+        raise ValueError("strategy: stop_atr must be >= 0.1")
+    reward_ratio = _float(ex_raw, raw, "reward_ratio", default_rr)
+    if reward_ratio < 0.5:
+        raise ValueError("strategy: reward_ratio must be >= 0.5")
+    be_trigger_r = _float(ex_raw, raw, "be_trigger_r", 0.0)
+    if be_trigger_r < 0.0:
+        raise ValueError("strategy: be_trigger_r must be >= 0")
+    trail_atr = _float(ex_raw, raw, "trail_atr", 0.0)
+    if trail_atr < 0.0:
+        raise ValueError("strategy: trail_atr must be >= 0")
+    max_hold_bars = _int(ex_raw, raw, "max_hold_bars", 0)
+    if max_hold_bars < 0:
+        raise ValueError("strategy: max_hold_bars must be >= 0")
     exit_spec = ExitSpec(
-        atr_period=max(2, _int(ex_raw, raw, "atr_period", 14)),
-        stop_atr=max(0.1, _float(ex_raw, raw, "stop_atr", default_stop)),
-        reward_ratio=max(0.5, _float(ex_raw, raw, "reward_ratio", default_rr)),
-        be_trigger_r=max(0.0, _float(ex_raw, raw, "be_trigger_r", 0.0)),
-        trail_atr=max(0.0, _float(ex_raw, raw, "trail_atr", 0.0)),
+        atr_period=atr_period,
+        stop_atr=stop_atr,
+        reward_ratio=reward_ratio,
+        be_trigger_r=be_trigger_r,
+        trail_atr=trail_atr,
         exit_on_reverse=_bool(ex_raw, raw, "exit_on_reverse", True),
-        max_hold_bars=max(0, _int(ex_raw, raw, "max_hold_bars", 0)),
+        max_hold_bars=max_hold_bars,
     )
 
     return StrategySpec(

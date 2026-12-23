@@ -6,13 +6,18 @@ MT5 client stays in one place and the Go side has a typed JSON contract.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -40,11 +45,36 @@ TRADING_MODE = os.environ.get("TRADING_MODE", "NORMAL").strip().upper()
 if TRADING_MODE not in ("NORMAL", "HERETIC"):
     raise RuntimeError(f"bridge: invalid TRADING_MODE {TRADING_MODE!r}")
 GUI_AGENT_URL = os.environ.get("GUI_AGENT_URL", "http://mt5:8091").rstrip("/")
-GUI_TIMEOUT = float(os.environ.get("GUI_TIMEOUT", "20"))
+CORE_BROKER_TIMEOUT = float(os.environ.get("CORE_BROKER_TIMEOUT", "30"))
+GUI_TIMEOUT = float(os.environ.get("GUI_TIMEOUT", "15"))
 GUI_CONFIRM_TIMEOUT = float(os.environ.get("GUI_CONFIRM_TIMEOUT", "6"))
 GUI_POLL_INTERVAL = float(os.environ.get("GUI_POLL_INTERVAL", "0.05"))
-_RPYC_LOCK = threading.Lock()
-FILLED_RETCODES = (10009, 10010)
+GUI_LOCK_WAIT = float(os.environ.get("GUI_LOCK_WAIT", "2"))
+GUI_FOCUS_SAFETY_MARGIN = float(os.environ.get("GUI_FOCUS_SAFETY_MARGIN", "0.25"))
+HEALTHZ_LOCK_TIMEOUT = float(os.environ.get("HEALTHZ_LOCK_TIMEOUT", "1"))
+HEALTHZ_GUI_TIMEOUT = float(os.environ.get("HEALTHZ_GUI_TIMEOUT", "1.5"))
+_RPYC_LOCK = threading.RLock()
+_GUI_LOCK = threading.RLock()
+DEADLINE_HEADER = "X-Deadline-Ms"
+OPERATION_ID_HEADER = "X-Operation-Id"
+DONE_RETCODE = 10009
+FILLED_RETCODES = (DONE_RETCODE,)
+PENDING_RETCODES = (10008, 10010)
+EXIT_DEAL_ENTRIES = (1, 2, 3)
+MUTATION_PATHS = ("/order", "/close", "/modify")
+
+_CALL_DEADLINE_MS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "bridge_call_deadline_ms", default=None
+)
+_CALL_OPERATION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bridge_call_operation_id", default=None
+)
+_REQUEST_DEADLINE_MS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "bridge_request_deadline_ms", default=None
+)
+_REQUEST_OPERATION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bridge_request_operation_id", default=None
+)
 
 TIMEFRAMES = {
     "M1": 1,
@@ -63,6 +93,118 @@ SYMBOL_FILLING_FOK = 1
 SYMBOL_FILLING_IOC = 2
 TRADE_ACTION_DEAL = 1
 TRADE_ACTION_SLTP = 6
+
+
+def validate_timeouts() -> None:
+    if GUI_TIMEOUT <= 0:
+        raise RuntimeError(f"bridge: GUI_TIMEOUT must be > 0, got {GUI_TIMEOUT}")
+    if GUI_CONFIRM_TIMEOUT <= 0:
+        raise RuntimeError(
+            f"bridge: GUI_CONFIRM_TIMEOUT must be > 0, got {GUI_CONFIRM_TIMEOUT}"
+        )
+    if GUI_TIMEOUT + GUI_CONFIRM_TIMEOUT >= CORE_BROKER_TIMEOUT:
+        raise RuntimeError(
+            "bridge: GUI_TIMEOUT + GUI_CONFIRM_TIMEOUT "
+            f"({GUI_TIMEOUT + GUI_CONFIRM_TIMEOUT}s) must be strictly less than "
+            f"CORE_BROKER_TIMEOUT ({CORE_BROKER_TIMEOUT}s)"
+        )
+
+
+def log_event(event: str, **fields: object) -> None:
+    payload: dict[str, object] = {"ts": round(time.time(), 3), "event": event}
+    payload.update(fields)
+    print(json.dumps(payload, default=str), file=sys.stderr, flush=True)
+
+
+class BridgeError(RuntimeError):
+    http_status = 503
+    code = "bridge_error"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retcode: int | None = None,
+        comment: str = "",
+        details: dict | None = None,
+        submitted: bool = False,
+        ambiguous: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.retcode = retcode
+        self.comment = comment
+        self.details = details or {}
+        self.submitted = submitted
+        self.ambiguous = ambiguous
+        self.code = type(self).code
+
+    def as_dict(self) -> dict:
+        out: dict[str, object] = {
+            "error": str(self),
+            "code": self.code,
+            "submitted": self.submitted,
+            "ambiguous": self.ambiguous,
+        }
+        if self.retcode is not None:
+            out["retcode"] = self.retcode
+        if self.comment:
+            out["comment"] = self.comment
+        if self.details:
+            out["details"] = self.details
+        return out
+
+
+class DefiniteRejection(BridgeError):
+    http_status = 400
+    code = "rejected"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retcode: int | None = None,
+        comment: str = "",
+        details: dict | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            retcode=retcode,
+            comment=comment,
+            details=details,
+            submitted=False,
+            ambiguous=False,
+        )
+
+
+class BrokerRejected(DefiniteRejection):
+    code = "broker_rejected"
+
+
+class AmbiguousExecution(BridgeError):
+    http_status = 503
+    code = "ambiguous"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retcode: int | None = None,
+        comment: str = "",
+        details: dict | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            retcode=retcode,
+            comment=comment,
+            details=details,
+            submitted=True,
+            ambiguous=True,
+        )
+
+
+class TransientFailure(BridgeError):
+    http_status = 503
+    code = "transient_failure"
 
 
 def connect() -> MetaTrader5:
@@ -103,17 +245,61 @@ def close_rpyc(client: MetaTrader5) -> None:
             pass
 
 
+def _finite_decimal(value: object, label: str) -> Decimal:
+    try:
+        parsed = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, AttributeError) as exc:
+        raise ValueError(f"{label} must be a number") from exc
+    if not parsed.is_finite():
+        raise ValueError(f"{label} must be finite")
+    return parsed
+
+
+def _nonnegative_decimal(value: object, label: str) -> Decimal:
+    parsed = _finite_decimal(value, label)
+    if parsed < 0:
+        raise ValueError(f"{label} must be >= 0")
+    return parsed
+
+
+def _round_price_info(info, value: object) -> float:
+    parsed = _nonnegative_decimal(value, "price")
+    if parsed == 0:
+        return 0.0
+    tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+    digits = int(getattr(info, "digits", 5) or 0)
+    price = float(parsed)
+    snapped = round(price / tick_size) * tick_size if tick_size > 0 else price
+    return round(snapped, digits)
+
+
 def round_price(client: MetaTrader5, symbol: str, value: float) -> float:
     """Snap a price to the symbol's tick_size and digits (0.0 stays 0.0)."""
-    if value <= 0:
+    parsed = _nonnegative_decimal(value, "price")
+    if parsed == 0:
         return 0.0
     info = client.symbol_info(symbol)
     if info is None:
-        return value
-    tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
-    digits = int(getattr(info, "digits", 5) or 0)
-    snapped = round(value / tick_size) * tick_size if tick_size > 0 else value
-    return round(snapped, digits)
+        return float(parsed)
+    return _round_price_info(info, parsed)
+
+
+def _zone_in_dst(zone: ZoneInfo, epoch: int) -> bool:
+    dst = datetime.fromtimestamp(epoch, UTC).astimezone(zone).dst()
+    return dst is not None and dst.total_seconds() > 0
+
+
+def _clamp_gap_to_transition(zone: ZoneInfo, before_utc: int, after_utc: int) -> int:
+    target = _zone_in_dst(zone, after_utc)
+    low = before_utc
+    high = after_utc
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if _zone_in_dst(zone, mid) == target:
+            high = mid
+        else:
+            low = mid
+    return high
 
 
 def _to_utc_epoch(
@@ -121,19 +307,35 @@ def _to_utc_epoch(
     offset_seconds: int | None = None,
     dst_zone: ZoneInfo | None = None,
 ) -> int:
+    """Convert a broker wall-clock timestamp encoded as naive UTC to UTC.
+
+    The broker uses its standard offset east of UTC, plus one hour while the
+    configured DST zone observes daylight saving. Ambiguous repeated fall-back
+    times resolve to the earlier UTC instant (fold=0); nonexistent spring-forward
+    gap times saturate to the transition instant so output stays monotonic.
+    """
     ts = int(raw_ts)
     if ts <= 0:
         return 0
     if offset_seconds is None:
         offset_seconds = BROKER_TZ_OFFSET_SECONDS
-        dst_zone = _BROKER_DST_ZONE
+        if dst_zone is None:
+            dst_zone = _BROKER_DST_ZONE
     offset = int(offset_seconds)
-    if dst_zone is not None:
-        dst_utc = ts - (offset + 3600)
-        dst = datetime.fromtimestamp(dst_utc, UTC).astimezone(dst_zone).dst()
-        if dst is not None and dst.total_seconds() > 0:
-            return dst_utc
-    return ts - offset
+    if dst_zone is None:
+        return ts - offset
+    standard_utc = ts - offset
+    dst_utc = standard_utc - 3600
+    candidates = []
+    if _zone_in_dst(dst_zone, dst_utc):
+        candidates.append(dst_utc)
+    if not _zone_in_dst(dst_zone, standard_utc):
+        candidates.append(standard_utc)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) == 2:
+        return min(candidates)
+    return _clamp_gap_to_transition(dst_zone, dst_utc, standard_utc)
 
 
 def _request_broker_time(headers) -> tuple[int, ZoneInfo | None]:
@@ -340,14 +542,308 @@ def deals_payload(
     ]
 
 
+def _symbol_info(client: MetaTrader5, symbol: str):
+    info = client.symbol_info(symbol)
+    if info is None:
+        raise ValueError(f"symbol {symbol!r} not found")
+    return info
+
+
+def _decimal_places(step: object) -> int:
+    step_dec = _finite_decimal(step, "volume_step")
+    if step_dec <= 0:
+        return 8
+    exponent = step_dec.normalize().as_tuple().exponent
+    if not isinstance(exponent, int):
+        return 8
+    return max(0, -exponent)
+
+
+def _format_volume(volume: object, step: object) -> str:
+    volume_dec = _finite_decimal(volume, "volume")
+    step_dec = _finite_decimal(step, "volume_step")
+    if step_dec > 0:
+        units = volume_dec / step_dec
+        if units != units.to_integral_value():
+            raise ValueError(
+                f"volume {volume_dec} is not a multiple of volume_step {step_dec}"
+            )
+    places = _decimal_places(step_dec)
+    return format(volume_dec, f".{places}f")
+
+
+def _validate_volume(volume: object, info) -> Decimal:
+    volume_dec = _finite_decimal(volume, "volume")
+    if volume_dec <= 0:
+        raise ValueError("volume must be > 0")
+    min_volume = _finite_decimal(getattr(info, "volume_min", 0) or 0, "volume_min")
+    max_volume = _finite_decimal(getattr(info, "volume_max", 0) or 0, "volume_max")
+    step = _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
+    if min_volume > 0 and volume_dec < min_volume:
+        raise ValueError(f"volume {volume_dec} below volume_min {min_volume}")
+    if max_volume > 0 and volume_dec > max_volume:
+        raise ValueError(f"volume {volume_dec} above volume_max {max_volume}")
+    if step > 0:
+        units = volume_dec / step
+        if units != units.to_integral_value():
+            raise ValueError(
+                f"volume {volume_dec} is not a multiple of volume_step {step}"
+            )
+    return volume_dec
+
+
+def _volume_tolerance(step: object) -> Decimal:
+    step_dec = _finite_decimal(step, "volume_step")
+    if step_dec <= 0:
+        return Decimal("1e-9")
+    return step_dec / Decimal(1000)
+
+
+def _volumes_equal(actual: object, expected: object, step: object) -> bool:
+    actual_dec = _finite_decimal(actual, "actual_volume")
+    expected_dec = _finite_decimal(expected, "expected_volume")
+    return abs(actual_dec - expected_dec) <= _volume_tolerance(step)
+
+
+def _price_tolerance(info, digits: int | None = None) -> Decimal:
+    tick_size = _finite_decimal(
+        getattr(info, "trade_tick_size", 0.0) or 0.0, "tick_size"
+    )
+    symbol_digits = int(getattr(info, "digits", 2) or 2)
+    if digits is not None:
+        symbol_digits = int(digits)
+    if tick_size <= 0:
+        tick_size = Decimal(1).scaleb(-symbol_digits)
+    return tick_size / Decimal(2)
+
+
+def _price_matches(actual: object, expected: object, info) -> bool:
+    actual_dec = _finite_decimal(actual, "actual_price")
+    expected_dec = _finite_decimal(expected, "expected_price")
+    if expected_dec < 0 or actual_dec < 0:
+        return False
+    return abs(actual_dec - expected_dec) <= _price_tolerance(info)
+
+
+def _tick_tolerance(info, digits: int) -> float:
+    return float(_price_tolerance(info, digits))
+
+
+def _locked_call(client, fn, *, timeout: float | None = None, ambiguous: bool = False):
+    wait = 2.0 if timeout is None else max(0.01, timeout)
+    if not _RPYC_LOCK.acquire(timeout=wait):
+        message = f"rpyc lock busy for {wait:.2f}s"
+        if ambiguous:
+            raise AmbiguousExecution(message)
+        raise TransientFailure(message)
+    try:
+        return fn()
+    finally:
+        _RPYC_LOCK.release()
+
+
+class _ClientSession:
+    def __init__(self) -> None:
+        self._client = None
+        with _RPYC_LOCK:
+            self._client = connect()
+
+    def close(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            with _RPYC_LOCK:
+                close_rpyc(client)
+
+    def call_fn(
+        self,
+        label: str,
+        fn,
+        *,
+        timeout: float | None = None,
+        ambiguous: bool = False,
+        retry: bool = True,
+    ):
+        wait = 2.0 if timeout is None else max(0.01, timeout)
+        transport_error: Exception | None = None
+        attempts = (0, 1) if retry else (0,)
+        for attempt in attempts:
+            if not _RPYC_LOCK.acquire(timeout=wait):
+                message = f"rpyc lock busy for {wait:.2f}s"
+                if ambiguous:
+                    raise AmbiguousExecution(message)
+                raise TransientFailure(message)
+            try:
+                if self._client is None:
+                    try:
+                        self._client = connect()
+                    except (OSError, RuntimeError, EOFError) as exc:
+                        transport_error = exc
+                        self._client = None
+                if self._client is not None:
+                    try:
+                        return fn(self._client)
+                    except (EOFError, OSError, ConnectionError) as exc:
+                        transport_error = exc
+                        broken = self._client
+                        self._client = None
+                        try:
+                            close_rpyc(broken)
+                        except (OSError, EOFError, RuntimeError) as close_exc:
+                            log_event(
+                                "rpyc_close_failed",
+                                method=label,
+                                error=str(close_exc),
+                            )
+            finally:
+                _RPYC_LOCK.release()
+            if attempt == 0 and retry:
+                log_event(
+                    "rpyc_reconnect",
+                    method=label,
+                    error=str(transport_error),
+                )
+                continue
+            if transport_error is not None:
+                if ambiguous:
+                    raise AmbiguousExecution(
+                        f"rpyc {label} transport error: {transport_error}"
+                    ) from transport_error
+                raise TransientFailure(
+                    f"rpyc {label} transport error: {transport_error}"
+                ) from transport_error
+        raise RuntimeError(f"rpyc {label} failed without an error")
+
+    def call(
+        self,
+        method: str,
+        *args,
+        timeout: float | None = None,
+        ambiguous: bool = False,
+    ):
+        retry = method != "order_send"
+        if method == "order_send":
+            ambiguous = True
+
+        def invoke(client):
+            return getattr(client, method)(*args)
+
+        return self.call_fn(
+            method,
+            invoke,
+            timeout=timeout,
+            ambiguous=ambiguous,
+            retry=retry,
+        )
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def method(*args):
+            return self.call(name, *args)
+
+        return method
+
+    def deals(
+        self,
+        days: int,
+        tz_offset_seconds: int | None,
+        dst_zone: ZoneInfo | None,
+        *,
+        timeout: float | None = None,
+        ambiguous: bool = False,
+    ):
+        def invoke(client):
+            return deals_payload(client, days, tz_offset_seconds, dst_zone)
+
+        return self.call_fn("deals", invoke, timeout=timeout, ambiguous=ambiguous)
+
+
+def _client_call(
+    client,
+    method: str,
+    *args,
+    timeout: float | None = None,
+    ambiguous: bool = False,
+):
+    if isinstance(client, _ClientSession):
+        return client.call(method, *args, timeout=timeout, ambiguous=ambiguous)
+
+    def invoke():
+        return getattr(client, method)(*args)
+
+    return _locked_call(client, invoke, timeout=timeout, ambiguous=ambiguous)
+
+
+def _client_deals(
+    client,
+    days: int,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+    *,
+    timeout: float | None = None,
+    ambiguous: bool = False,
+):
+    if isinstance(client, _ClientSession):
+        return client.deals(
+            days,
+            tz_offset_seconds,
+            dst_zone,
+            timeout=timeout,
+            ambiguous=ambiguous,
+        )
+
+    def invoke():
+        return deals_payload(client, days, tz_offset_seconds, dst_zone)
+
+    return _locked_call(client, invoke, timeout=timeout, ambiguous=ambiguous)
+
+
+def _client_symbol_info(client, symbol: str):
+    info = _client_call(client, "symbol_info", symbol)
+    if info is None:
+        raise ValueError(f"symbol {symbol!r} not found")
+    return info
+
+
+def _order_result_volume(
+    result, requested_volume: Decimal, step: Decimal
+) -> Decimal | None:
+    volume_attr = getattr(result, "volume", None)
+    if volume_attr is None:
+        return None
+    try:
+        filled = _finite_decimal(volume_attr, "filled_volume")
+    except ValueError as exc:
+        raise AmbiguousExecution(
+            f"order volume evidence invalid: {exc}",
+            retcode=int(getattr(result, "retcode", 0) or 0),
+            comment=str(getattr(result, "comment", "") or ""),
+        ) from exc
+    if filled <= 0 or not _volumes_equal(filled, requested_volume, step):
+        raise AmbiguousExecution(
+            "order volume evidence mismatch: "
+            f"requested={requested_volume} filled={filled}",
+            retcode=int(getattr(result, "retcode", 0) or 0),
+            comment=str(getattr(result, "comment", "") or ""),
+        )
+    return filled
+
+
 def order_payload(client: MetaTrader5, body: dict) -> dict:
-    symbol = body["symbol"]
+    symbol = str(body["symbol"]).strip()
+    if not symbol:
+        raise ValueError("symbol is required")
     if not client.symbol_select(symbol, True):
         raise ValueError(f"symbol {symbol!r} is not selectable")
+    info = _symbol_info(client, symbol)
     side_str = body["side"]
     if side_str not in ("buy", "sell"):
         raise ValueError(f"invalid side {side_str!r}")
     side = 0 if side_str == "buy" else 1
+    volume_dec = _validate_volume(body["volume"], info)
+    step = _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
     tick = client.symbol_info_tick(symbol)
     if tick is None:
         raise ValueError(f"no tick for {symbol!r}")
@@ -357,7 +853,7 @@ def order_payload(client: MetaTrader5, body: dict) -> dict:
     request = {
         "action": TRADE_ACTION_DEAL,
         "symbol": symbol,
-        "volume": float(body["volume"]),
+        "volume": float(volume_dec),
         "type": side,
         "price": round_price(client, symbol, price),
         "deviation": int(body.get("deviation", 20)),
@@ -365,23 +861,146 @@ def order_payload(client: MetaTrader5, body: dict) -> dict:
         "magic": int(body.get("magic", 0)),
         "comment": body.get("comment", "hermes-quant"),
     }
-    if body.get("sl"):
-        request["sl"] = round_price(client, symbol, float(body["sl"]))
-    if body.get("tp"):
-        request["tp"] = round_price(client, symbol, float(body["tp"]))
+    if body.get("sl") is not None:
+        sl_dec = _nonnegative_decimal(body["sl"], "sl")
+        request["sl"] = round_price(client, symbol, float(sl_dec))
+    if body.get("tp") is not None:
+        tp_dec = _nonnegative_decimal(body["tp"], "tp")
+        request["tp"] = round_price(client, symbol, float(tp_dec))
     result = client.order_send(request)
     if result is None:
-        raise RuntimeError(f"order_send returned None: {client.last_error()}")
-    return {
-        "retcode": int(result.retcode),
-        "ticket": int(result.order),
-        "price": float(result.price),
-        "comment": result.comment,
+        raise AmbiguousExecution(
+            f"order_send returned None; order state unknown: {client.last_error()}"
+        )
+    try:
+        retcode = int(result.retcode)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise AmbiguousExecution(
+            f"order_send returned malformed result: {exc}"
+        ) from exc
+    comment = str(getattr(result, "comment", "") or "")
+    if retcode in PENDING_RETCODES:
+        raise AmbiguousExecution(
+            f"order pending retcode={retcode} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    if retcode != DONE_RETCODE:
+        raise BrokerRejected(
+            f"order rejected retcode={retcode} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    try:
+        ticket = int(getattr(result, "order", 0) or 0)
+        fill_price_dec = _finite_decimal(
+            getattr(result, "price", 0.0) or 0.0, "fill_price"
+        )
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise AmbiguousExecution(
+            f"order retcode=10009 with malformed evidence: {exc}",
+            retcode=retcode,
+            comment=comment,
+        ) from exc
+    fill_price = float(fill_price_dec)
+    if ticket <= 0 or fill_price <= 0:
+        raise AmbiguousExecution(
+            "order retcode=10009 without fill evidence "
+            f"ticket={ticket} price={fill_price} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    out = {
+        "retcode": retcode,
+        "ticket": ticket,
+        "price": fill_price,
+        "comment": comment,
     }
+    filled = _order_result_volume(result, volume_dec, step)
+    if filled is not None:
+        out["volume"] = float(filled)
+    return out
+
+
+def _close_deal_price(
+    client: MetaTrader5,
+    ticket: int,
+    tz_offset_seconds: int | None = None,
+    dst_zone: ZoneInfo | None = None,
+    *,
+    expected_volume: object | None = None,
+    info=None,
+    deadline: float | None = None,
+    start_error: str = "",
+) -> float:
+    if deadline is None:
+        deadline = time.monotonic() + max(0.01, float(GUI_CONFIRM_TIMEOUT))
+    step = (
+        _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
+        if info is not None
+        else Decimal(0)
+    )
+    last_error = start_error
+    while time.monotonic() < deadline:
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            deals = _client_deals(
+                client,
+                1,
+                tz_offset_seconds,
+                dst_zone,
+                timeout=remaining,
+                ambiguous=True,
+            )
+        except (BridgeError, RuntimeError, OSError, EOFError) as exc:
+            last_error = str(exc)
+            time.sleep(min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+            continue
+        matching = []
+        for deal in deals:
+            try:
+                position_id = int(deal.get("position", 0))
+                entry = int(deal.get("entry", 0))
+                deal_price = float(deal.get("price", 0.0) or 0.0)
+                deal_volume = deal.get("volume")
+                if position_id != ticket or entry not in EXIT_DEAL_ENTRIES:
+                    continue
+                if not deal_price > 0 or deal_volume is None:
+                    continue
+                volume_dec = _finite_decimal(deal_volume, "deal_volume")
+                if volume_dec <= 0:
+                    continue
+                if expected_volume is not None and not _volumes_equal(
+                    volume_dec, expected_volume, step
+                ):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            matching.append(deal)
+        if matching:
+            latest = max(
+                matching,
+                key=lambda deal: (
+                    int(deal.get("time", 0) or 0),
+                    int(deal.get("ticket", 0) or 0),
+                ),
+            )
+            return float(latest["price"])
+        last_error = "no matching closing deal/volume observed"
+        time.sleep(min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+    detail = f" ({last_error})" if last_error else ""
+    raise AmbiguousExecution(
+        f"gui close filled but closing deal for ticket {ticket} "
+        f"volume={expected_volume} entry in {EXIT_DEAL_ENTRIES} was not found"
+        f" within the confirmation deadline{detail}",
+        details={"ticket": ticket},
+    )
 
 
 def close_payload(client: MetaTrader5, body: dict) -> dict:
     ticket = int(body["ticket"])
+    if ticket <= 0:
+        raise ValueError("ticket must be > 0")
     all_positions = client.positions_get()
     if all_positions is None:
         raise RuntimeError(f"positions_get returned None: {client.last_error()}")
@@ -391,6 +1010,8 @@ def close_payload(client: MetaTrader5, body: dict) -> dict:
     position = rows[0]
     if not client.symbol_select(position.symbol, True):
         raise ValueError(f"symbol {position.symbol!r} is not selectable")
+    info = _symbol_info(client, position.symbol)
+    volume_dec = _validate_volume(position.volume, info)
     tick = client.symbol_info_tick(position.symbol)
     if tick is None:
         raise ValueError(f"no tick for {position.symbol!r}")
@@ -402,7 +1023,7 @@ def close_payload(client: MetaTrader5, body: dict) -> dict:
         "action": TRADE_ACTION_DEAL,
         "position": ticket,
         "symbol": position.symbol,
-        "volume": float(position.volume),
+        "volume": float(volume_dec),
         "type": close_side,
         "price": round_price(client, position.symbol, price),
         "deviation": int(body.get("deviation", 20)),
@@ -411,20 +1032,82 @@ def close_payload(client: MetaTrader5, body: dict) -> dict:
     }
     result = client.order_send(request)
     if result is None:
-        raise RuntimeError(f"close failed: {client.last_error()}")
-    retcode = int(result.retcode)
-    if retcode not in FILLED_RETCODES:
-        raise RuntimeError(
-            f"close rejected: retcode={retcode} comment={getattr(result, 'comment', '')}"
+        raise AmbiguousExecution(
+            f"close order_send returned None; close state unknown: "
+            f"{client.last_error()}"
         )
-    fill_price = float(result.price)
-    if fill_price <= 0:
-        fill_price = request["price"]
-    return {"retcode": retcode, "price": fill_price}
+    try:
+        retcode = int(result.retcode)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise AmbiguousExecution(
+            f"close order_send returned malformed result: {exc}"
+        ) from exc
+    comment = str(getattr(result, "comment", "") or "")
+    if retcode in PENDING_RETCODES:
+        raise AmbiguousExecution(
+            f"close pending retcode={retcode} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    if retcode != DONE_RETCODE:
+        raise BrokerRejected(
+            f"close rejected retcode={retcode} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    try:
+        deadline = time.monotonic() + max(0.01, float(GUI_CONFIRM_TIMEOUT))
+        last_error = ""
+        while time.monotonic() < deadline:
+            try:
+                current = client.positions_get()
+            except (RuntimeError, OSError, EOFError) as exc:
+                last_error = str(exc)
+                time.sleep(
+                    min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))
+                )
+                continue
+            if current is None:
+                last_error = f"positions_get returned None: {client.last_error()}"
+                time.sleep(
+                    min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))
+                )
+                continue
+            if not any(int(p.ticket) == ticket for p in current):
+                deal_price = _close_deal_price(
+                    client,
+                    ticket,
+                    expected_volume=volume_dec,
+                    info=info,
+                    deadline=deadline,
+                    start_error=last_error,
+                )
+                return {
+                    "retcode": retcode,
+                    "price": deal_price,
+                    "volume": float(volume_dec),
+                    "comment": comment,
+                }
+            time.sleep(min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+        detail = f" ({last_error})" if last_error else ""
+        raise AmbiguousExecution(
+            f"close not confirmed within {float(GUI_CONFIRM_TIMEOUT)}s for "
+            f"ticket {ticket}: position still open{detail}",
+            details={"ticket": ticket},
+        )
+    except (DefiniteRejection, AmbiguousExecution):
+        raise
+    except (RuntimeError, OSError, EOFError, ValueError, TypeError, KeyError) as exc:
+        raise AmbiguousExecution(
+            f"close confirmation failed after submission: {exc}",
+            details={"ticket": ticket},
+        ) from exc
 
 
 def modify_payload(client: MetaTrader5, body: dict) -> dict:
     ticket = int(body["ticket"])
+    if ticket <= 0:
+        raise ValueError("ticket must be > 0")
     all_positions = client.positions_get()
     if all_positions is None:
         raise RuntimeError(f"positions_get returned None: {client.last_error()}")
@@ -434,16 +1117,23 @@ def modify_payload(client: MetaTrader5, body: dict) -> dict:
     position = rows[0]
     if "sl" not in body and "tp" not in body:
         raise ValueError("sl or tp required")
-    sl = (
-        round_price(client, position.symbol, float(body["sl"]))
-        if body.get("sl") is not None
-        else float(getattr(position, "sl", 0.0) or 0.0)
-    )
-    tp = (
-        round_price(client, position.symbol, float(body["tp"]))
-        if body.get("tp") is not None
-        else float(getattr(position, "tp", 0.0) or 0.0)
-    )
+    if not client.symbol_select(position.symbol, True):
+        raise ValueError(f"symbol {position.symbol!r} is not selectable")
+    info = _symbol_info(client, position.symbol)
+    current_sl = float(getattr(position, "sl", 0.0) or 0.0)
+    current_tp = float(getattr(position, "tp", 0.0) or 0.0)
+    if "sl" in body and body.get("sl") is not None:
+        sl = round_price(
+            client, position.symbol, float(_nonnegative_decimal(body["sl"], "sl"))
+        )
+    else:
+        sl = current_sl
+    if "tp" in body and body.get("tp") is not None:
+        tp = round_price(
+            client, position.symbol, float(_nonnegative_decimal(body["tp"], "tp"))
+        )
+    else:
+        tp = current_tp
     request = {
         "action": TRADE_ACTION_SLTP,
         "position": ticket,
@@ -453,13 +1143,164 @@ def modify_payload(client: MetaTrader5, body: dict) -> dict:
     }
     result = client.order_send(request)
     if result is None:
-        raise RuntimeError(f"modify failed: {client.last_error()}")
-    return {
-        "retcode": int(result.retcode),
-        "sl": sl,
-        "tp": tp,
-        "comment": getattr(result, "comment", ""),
-    }
+        raise AmbiguousExecution(
+            f"modify order_send returned None; modify state unknown: "
+            f"{client.last_error()}"
+        )
+    try:
+        retcode = int(result.retcode)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise AmbiguousExecution(
+            f"modify order_send returned malformed result: {exc}"
+        ) from exc
+    comment = str(getattr(result, "comment", "") or "")
+    if retcode in PENDING_RETCODES:
+        raise AmbiguousExecution(
+            f"modify pending retcode={retcode} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    if retcode != DONE_RETCODE:
+        raise BrokerRejected(
+            f"modify rejected retcode={retcode} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    try:
+        result_price = float(
+            _finite_decimal(getattr(result, "price", 0.0) or 0.0, "price")
+        )
+        result_order = int(getattr(result, "order", 0) or 0)
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise AmbiguousExecution(
+            f"modify retcode=10009 with malformed evidence: {exc}",
+            retcode=retcode,
+            comment=comment,
+        ) from exc
+    if result_price < 0 or result_order not in (0, ticket):
+        raise AmbiguousExecution(
+            "modify retcode=10009 with invalid evidence "
+            f"ticket={result_order} price={result_price} comment={comment}",
+            retcode=retcode,
+            comment=comment,
+        )
+    try:
+        deadline = time.monotonic() + max(0.01, float(GUI_CONFIRM_TIMEOUT))
+        last_state = ""
+        while time.monotonic() < deadline:
+            try:
+                current = client.positions_get()
+            except (RuntimeError, OSError, EOFError) as exc:
+                last_state = str(exc)
+                time.sleep(
+                    min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))
+                )
+                continue
+            if current is None:
+                last_state = f"positions_get returned None: {client.last_error()}"
+                time.sleep(
+                    min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))
+                )
+                continue
+            updated = next((p for p in current if int(p.ticket) == ticket), None)
+            if updated is None:
+                raise AmbiguousExecution(
+                    f"modify position {ticket} disappeared before confirmation",
+                    retcode=retcode,
+                    comment=comment,
+                    details={"ticket": ticket},
+                )
+            if _price_matches(getattr(updated, "sl", 0.0), sl, info) and _price_matches(
+                getattr(updated, "tp", 0.0), tp, info
+            ):
+                return {
+                    "retcode": retcode,
+                    "sl": sl,
+                    "tp": tp,
+                    "comment": comment,
+                }
+            last_state = (
+                f"sl={getattr(updated, 'sl', 0.0)} tp={getattr(updated, 'tp', 0.0)}"
+            )
+            time.sleep(min(GUI_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+        raise AmbiguousExecution(
+            f"modify not confirmed within {float(GUI_CONFIRM_TIMEOUT)}s for "
+            f"ticket {ticket}: {last_state}",
+            retcode=retcode,
+            comment=comment,
+            details={"ticket": ticket},
+        )
+    except (DefiniteRejection, AmbiguousExecution):
+        raise
+    except (RuntimeError, OSError, EOFError, ValueError, TypeError, KeyError) as exc:
+        raise AmbiguousExecution(
+            f"modify confirmation failed after submission: {exc}",
+            retcode=retcode,
+            comment=comment,
+            details={"ticket": ticket},
+        ) from exc
+
+
+@dataclass(frozen=True)
+class _GuiBudgets:
+    op_deadline: float
+    gui_http_timeout: float
+    gui_deadline_ms: int
+
+
+def _parse_deadline_header(headers) -> int | None:
+    raw = headers.get(DEADLINE_HEADER)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid {DEADLINE_HEADER} {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"invalid {DEADLINE_HEADER} {raw!r}")
+    return value
+
+
+def _gui_budgets() -> _GuiBudgets:
+    now_mono = time.monotonic()
+    gui_timeout = max(0.05, float(GUI_TIMEOUT))
+    confirm_timeout = max(0.01, float(GUI_CONFIRM_TIMEOUT))
+    budget = gui_timeout + confirm_timeout
+    incoming = _REQUEST_DEADLINE_MS.get()
+    if incoming is not None:
+        remaining = incoming / 1000.0 - time.time()
+        if remaining <= 0:
+            raise DefiniteRejection("deadline expired before submission")
+        budget = min(budget, remaining)
+    op_deadline = now_mono + budget
+    header_seconds = max(
+        0.0,
+        min(gui_timeout - GUI_FOCUS_SAFETY_MARGIN, budget - GUI_FOCUS_SAFETY_MARGIN),
+    )
+    gui_deadline_ms = int((time.time() + header_seconds) * 1000.0)
+    if incoming is not None:
+        gui_deadline_ms = min(gui_deadline_ms, incoming)
+    gui_http_timeout = max(0.05, min(gui_timeout, budget))
+    return _GuiBudgets(
+        op_deadline=op_deadline,
+        gui_http_timeout=gui_http_timeout,
+        gui_deadline_ms=gui_deadline_ms,
+    )
+
+
+def _acquire_gui_lock(deadline_mono: float, what: str) -> None:
+    remaining = deadline_mono - time.monotonic()
+    if remaining <= 0:
+        raise TransientFailure(f"deadline expired waiting for GUI lock ({what})")
+    if not _GUI_LOCK.acquire(timeout=min(remaining, max(0.05, GUI_LOCK_WAIT))):
+        raise TransientFailure(f"GUI operation lock busy for {GUI_LOCK_WAIT}s ({what})")
+
+
+def _current_operation_id() -> str:
+    existing = _REQUEST_OPERATION_ID.get()
+    if existing:
+        return existing
+    return uuid.uuid4().hex
 
 
 def _gui_call(
@@ -467,57 +1308,123 @@ def _gui_call(
 ) -> dict:
     url = f"{GUI_AGENT_URL}{path}"
     data = None if payload is None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    call_deadline = _CALL_DEADLINE_MS.get()
+    if call_deadline is not None:
+        headers[DEADLINE_HEADER] = str(int(call_deadline))
+    operation_id = _CALL_OPERATION_ID.get() or _REQUEST_OPERATION_ID.get()
+    if operation_id:
+        headers[OPERATION_ID_HEADER] = operation_id
     req = urllib.request.Request(
         url,
         data=data,
         method="GET" if payload is None else "POST",
-        headers={"Content-Type": "application/json"} if data is not None else {},
+        headers=headers,
     )
+    mutation = path in MUTATION_PATHS
+    request_timeout = timeout or GUI_TIMEOUT
     try:
-        with urllib.request.urlopen(req, timeout=timeout or GUI_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=request_timeout) as resp:
             body = resp.read()
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace").strip()
-        raise RuntimeError(f"gui agent {path}: HTTP {exc.code}: {detail}") from exc
+        try:
+            detail = exc.read().decode(errors="replace").strip()
+        finally:
+            try:
+                exc.close()
+            except OSError as close_exc:
+                log_event("http_error_close_failed", error=str(close_exc))
+        try:
+            parsed = json.loads(detail) if detail else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        out = parsed if isinstance(parsed, dict) else {}
+        message = out.get("error") or detail or f"HTTP {exc.code}"
+        details = out or {"raw": detail}
+        if 400 <= exc.code < 500:
+            if out.get("ambiguous") is True or (
+                out.get("submitted") is True and not out.get("rejected")
+            ):
+                raise AmbiguousExecution(
+                    f"gui agent {path}: HTTP {exc.code}: {message}",
+                    details=details,
+                ) from exc
+            raise DefiniteRejection(
+                f"gui agent {path}: HTTP {exc.code}: {message}",
+                details=details,
+            ) from exc
+        if mutation:
+            raise AmbiguousExecution(
+                f"gui agent {path}: HTTP {exc.code}: {message}",
+                details=details,
+            ) from exc
+        raise TransientFailure(
+            f"gui agent {path}: HTTP {exc.code}: {message}", details=details
+        ) from exc
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise RuntimeError(f"gui agent {path}: {exc}") from exc
+        if mutation:
+            raise AmbiguousExecution(
+                f"gui agent {path}: {exc}; submission state unknown",
+                details={"path": path},
+            ) from exc
+        raise TransientFailure(f"gui agent {path}: {exc}") from exc
     try:
         out = json.loads(body or b"{}")
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"gui agent {path}: invalid JSON response") from exc
+        if mutation:
+            raise AmbiguousExecution(
+                f"gui agent {path}: invalid JSON response after submission request"
+            ) from exc
+        raise TransientFailure(f"gui agent {path}: invalid JSON response") from exc
+    if not isinstance(out, dict):
+        if mutation:
+            raise AmbiguousExecution(f"gui agent {path}: non-object JSON response")
+        raise TransientFailure(f"gui agent {path}: non-object JSON response")
     if out.get("ok") is not True:
-        raise RuntimeError(f"gui agent {path}: {out.get('error', 'request failed')}")
+        message = str(out.get("error", "request failed"))
+        if out.get("rejected") is True or (
+            out.get("submitted") is False and out.get("ambiguous") is not True
+        ):
+            raise DefiniteRejection(f"gui agent {path}: {message}", details=out)
+        if mutation:
+            raise AmbiguousExecution(f"gui agent {path}: {message}", details=out)
+        raise TransientFailure(f"gui agent {path}: {message}", details=out)
     return out
 
 
-def _decimal_places(step: float) -> int:
-    if step <= 0:
-        return 8
-    text = f"{step:.10f}".rstrip("0")
-    if text.endswith("."):
-        return 0
-    return len(text.split(".", 1)[1])
-
-
-def _format_volume(volume: float, step: float) -> str:
-    if step > 0 and abs(volume / step - round(volume / step)) > 1e-6:
-        raise ValueError(f"volume {volume} is not a multiple of volume_step {step}")
-    places = _decimal_places(step)
-    return f"{volume:.{places}f}"
-
-
-def _symbol_info(client: MetaTrader5, symbol: str):
-    info = client.symbol_info(symbol)
-    if info is None:
-        raise ValueError(f"symbol {symbol!r} not found")
-    return info
-
-
-def _tick_tolerance(info, digits: int) -> float:
-    tick = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
-    if tick <= 0:
-        tick = 10 ** (-digits)
-    return tick * 1.01
+def _check_gui_rejection(deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    try:
+        out = _gui_call("/status", timeout=max(0.05, min(0.5, remaining)))
+    except (BridgeError, RuntimeError, OSError, EOFError):
+        return
+    dialogs = out.get("dialogs")
+    if not isinstance(dialogs, list):
+        return
+    blocking_categories = {
+        "error",
+        "login",
+        "connection",
+        "confirmation",
+    }
+    blockers = [
+        dialog
+        for dialog in dialogs
+        if isinstance(dialog, dict)
+        and str(dialog.get("category", "")).casefold() in blocking_categories
+    ]
+    if not blockers:
+        return
+    first = blockers[0]
+    category = first.get("category", "error")
+    title = first.get("title", "")
+    text = first.get("text", "")
+    raise DefiniteRejection(
+        f"broker GUI dialog blocked/rejected request: [{category}] {title}: {text}",
+        details={"dialogs": dialogs, "dialog": first},
+    )
 
 
 def _wait_for_position(
@@ -529,118 +1436,239 @@ def _wait_for_position(
     sl: float,
     tp: float,
     info,
+    *,
+    deadline: float | None = None,
+    status_poll=None,
 ) -> object:
-    digits = int(getattr(info, "digits", 2) or 2)
-    step = float(getattr(info, "volume_step", 0.0) or 0.0)
-    vol_tol = (step * 1.01) if step > 0 else 1e-8
-    price_tol = _tick_tolerance(info, digits)
+    step = _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
+    expected_volume = _finite_decimal(volume, "volume")
     expected_type = 0 if side == "buy" else 1
-    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
+    configured_timeout = max(0.01, float(GUI_CONFIRM_TIMEOUT))
+    if deadline is None:
+        deadline = time.monotonic() + configured_timeout
+    last_state = ""
     while time.monotonic() < deadline:
-        rows = client.positions_get()
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            rows = _client_call(
+                client,
+                "positions_get",
+                timeout=min(1.0, remaining),
+                ambiguous=True,
+            )
+        except BridgeError as exc:
+            last_state = str(exc)
+            rows = None
         if rows is None:
-            raise RuntimeError(f"positions_get returned None: {client.last_error()}")
-        current = {int(p.ticket): p for p in rows}
-        for ticket, position in current.items():
-            if str(position.symbol) != symbol:
-                continue
-            if int(getattr(position, "type", -1)) != expected_type:
-                continue
-            magic = getattr(position, "magic", None)
-            if magic is not None and int(magic) != 0:
-                continue
-            if ticket in before:
-                expected_volume = float(before[ticket].volume) + volume
+            if not last_state:
+                last_state = "positions_get returned None"
+        else:
+            current = {int(p.ticket): p for p in rows}
+            new_positions = [
+                position for ticket, position in current.items() if ticket not in before
+            ]
+            if len(new_positions) > 1:
+                raise AmbiguousExecution(
+                    "multiple new positions opened during GUI order: "
+                    f"{[int(p.ticket) for p in new_positions]}"
+                )
+            if len(new_positions) == 1:
+                candidate = new_positions[0]
+                if str(candidate.symbol) != symbol:
+                    raise AmbiguousExecution(
+                        f"unexpected new position opened for {candidate.symbol!r} "
+                        f"while ordering {symbol!r}"
+                    )
+                if int(getattr(candidate, "type", -1)) != expected_type:
+                    raise AmbiguousExecution(
+                        f"new position for {symbol} has wrong side "
+                        f"type={getattr(candidate, 'type', None)} expected={expected_type}"
+                    )
+                if int(getattr(candidate, "magic", 0) or 0) != 0:
+                    raise AmbiguousExecution(
+                        f"new position for {symbol} has non-manual magic "
+                        f"{getattr(candidate, 'magic', None)}"
+                    )
+                if not _volumes_equal(candidate.volume, expected_volume, step):
+                    raise AmbiguousExecution(
+                        f"position volume mismatch for {symbol}: "
+                        f"requested={expected_volume} actual={candidate.volume} "
+                        "(partial fill or wrong volume is ambiguous)",
+                        details={
+                            "ticket": int(candidate.ticket),
+                            "requested_volume": float(expected_volume),
+                            "actual_volume": float(candidate.volume),
+                        },
+                    )
+                price_open = float(getattr(candidate, "price_open", 0.0) or 0.0)
+                if price_open <= 0:
+                    last_state = f"position price_open invalid: {price_open}"
+                elif not _price_matches(getattr(candidate, "sl", 0.0), sl, info):
+                    last_state = (
+                        f"sl mismatch: actual={getattr(candidate, 'sl', 0.0)} "
+                        f"expected={sl}"
+                    )
+                elif not _price_matches(getattr(candidate, "tp", 0.0), tp, info):
+                    last_state = (
+                        f"tp mismatch: actual={getattr(candidate, 'tp', 0.0)} "
+                        f"expected={tp}"
+                    )
+                else:
+                    return candidate
             else:
-                expected_volume = volume
-            if abs(float(position.volume) - expected_volume) > vol_tol:
-                continue
-            if abs(float(getattr(position, "sl", 0.0) or 0.0) - sl) > price_tol:
-                continue
-            if abs(float(getattr(position, "tp", 0.0) or 0.0) - tp) > price_tol:
-                continue
-            return position
-        time.sleep(GUI_POLL_INTERVAL)
-    raise RuntimeError(
-        "gui order not confirmed within "
-        f"{GUI_CONFIRM_TIMEOUT}s: symbol={symbol} side={side} volume={volume} sl={sl} tp={tp}"
+                for ticket, position in current.items():
+                    if ticket not in before:
+                        continue
+                    if str(position.symbol) != symbol:
+                        continue
+                    if int(getattr(position, "type", -1)) != expected_type:
+                        continue
+                    prior_volume = _finite_decimal(
+                        before[ticket].volume, "before_volume"
+                    )
+                    expected_increased = prior_volume + expected_volume
+                    actual_volume = _finite_decimal(position.volume, "position_volume")
+                    if not _volumes_equal(actual_volume, prior_volume, step) and (
+                        not _volumes_equal(actual_volume, expected_increased, step)
+                    ):
+                        raise AmbiguousExecution(
+                            f"existing position volume changed unexpectedly for "
+                            f"{symbol}: prior={prior_volume} actual={actual_volume} "
+                            f"expected_increase={expected_increased}",
+                            details={"ticket": ticket},
+                        )
+                    if _volumes_equal(actual_volume, expected_increased, step):
+                        if _price_matches(
+                            getattr(position, "sl", 0.0), sl, info
+                        ) and _price_matches(getattr(position, "tp", 0.0), tp, info):
+                            return position
+                        last_state = "existing position stops not updated"
+        if time.monotonic() >= deadline:
+            break
+        if status_poll is not None:
+            status_poll(deadline)
+        time.sleep(min(float(GUI_POLL_INTERVAL), max(0.0, deadline - time.monotonic())))
+    raise AmbiguousExecution(
+        f"gui order not confirmed within {configured_timeout}s: "
+        f"symbol={symbol} side={side} volume={volume} sl={sl} tp={tp}"
+        + (f" ({last_state})" if last_state else ""),
+        details={"symbol": symbol, "side": side, "volume": volume},
     )
 
 
 def order_payload_gui(client: MetaTrader5, body: dict) -> dict:
-    symbol = str(body["symbol"])
-    side_str = body["side"]
+    symbol = str(body["symbol"]).strip()
+    if not symbol:
+        raise ValueError("symbol is required")
+    side_str = str(body["side"]).strip().lower()
     if side_str not in ("buy", "sell"):
         raise ValueError(f"invalid side {side_str!r}")
-    volume = float(body["volume"])
-    if volume <= 0:
-        raise ValueError("volume must be > 0")
-    if not client.symbol_select(symbol, True):
-        raise ValueError(f"symbol {symbol!r} is not selectable")
-    info = _symbol_info(client, symbol)
-    digits = int(getattr(info, "digits", 2) or 2)
-    step = float(getattr(info, "volume_step", 0.0) or 0.0)
-    sl = round_price(client, symbol, float(body.get("sl") or 0.0))
-    tp = round_price(client, symbol, float(body.get("tp") or 0.0))
-    rows = client.positions_get()
-    if rows is None:
-        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
-    before = {int(p.ticket): p for p in rows}
-    gui = _gui_call(
-        "/order",
-        {
+    budgets = _gui_budgets()
+    _acquire_gui_lock(budgets.op_deadline, "order")
+    try:
+        if not _client_call(client, "symbol_select", symbol, True, ambiguous=False):
+            raise ValueError(f"symbol {symbol!r} is not selectable")
+        info = _client_symbol_info(client, symbol)
+        volume_dec = _validate_volume(body["volume"], info)
+        step = _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
+        digits = int(getattr(info, "digits", 2) or 2)
+        sl = _round_price_info(
+            info, body.get("sl") if body.get("sl") is not None else 0.0
+        )
+        tp = _round_price_info(
+            info, body.get("tp") if body.get("tp") is not None else 0.0
+        )
+        rows = _client_call(client, "positions_get", ambiguous=False)
+        if rows is None:
+            raise TransientFailure(
+                f"positions_get returned None before GUI order: {client.last_error()}"
+            )
+        before = {int(p.ticket): p for p in rows}
+        payload = {
             "symbol": symbol,
             "side": side_str,
-            "volume": _format_volume(volume, step),
+            "volume": _format_volume(volume_dec, step),
             "sl": f"{sl:.{digits}f}",
             "tp": f"{tp:.{digits}f}",
-            "expected_volume": volume,
+            "expected_volume": float(volume_dec),
             "expected_sl": sl,
             "expected_tp": tp,
-        },
-    )
-    position = _wait_for_position(
-        client, before, symbol, side_str, volume, sl, tp, info
-    )
-    print(
-        f"bridge: heretic order {symbol} {side_str} gui_ms={gui.get('latency_ms')}",
-        flush=True,
-    )
-    return {
-        "retcode": 10009,
-        "ticket": int(position.ticket),
-        "price": float(position.price_open),
-        "comment": "gui",
-    }
-
-
-def _close_deal_price(
-    client: MetaTrader5,
-    ticket: int,
-    tz_offset_seconds: int | None = None,
-    dst_zone: ZoneInfo | None = None,
-) -> float:
-    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
-    while True:
-        deals = deals_payload(client, 1, tz_offset_seconds, dst_zone)
-        matching = [
-            deal
-            for deal in deals
-            if int(deal.get("position", 0)) == ticket
-            and int(deal.get("entry", 0)) == 1
-            and float(deal.get("price", 0.0)) > 0
-        ]
-        if matching:
-            latest = max(
-                matching,
-                key=lambda deal: (int(deal.get("time", 0)), int(deal.get("ticket", 0))),
-            )
-            return float(latest["price"])
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                f"gui close filled but closing deal for ticket {ticket} was not found"
-            )
-        time.sleep(GUI_POLL_INTERVAL)
+            "digits": digits,
+            "volume_step": float(step),
+        }
+        operation_id = _current_operation_id()
+        request_token = _REQUEST_OPERATION_ID.set(operation_id)
+        try:
+            deadline_token = _CALL_DEADLINE_MS.set(budgets.gui_deadline_ms)
+            operation_token = _CALL_OPERATION_ID.set(operation_id)
+            try:
+                gui = _gui_call("/order", payload, timeout=budgets.gui_http_timeout)
+            finally:
+                _CALL_DEADLINE_MS.reset(deadline_token)
+                _CALL_OPERATION_ID.reset(operation_token)
+            try:
+                confirm_deadline = min(
+                    budgets.op_deadline,
+                    time.monotonic() + max(0.01, float(GUI_CONFIRM_TIMEOUT)),
+                )
+                position = _wait_for_position(
+                    client,
+                    before,
+                    symbol,
+                    side_str,
+                    float(volume_dec),
+                    sl,
+                    tp,
+                    info,
+                    deadline=confirm_deadline,
+                    status_poll=_check_gui_rejection,
+                )
+                ticket = int(position.ticket)
+                pos_price = float(position.price_open)
+                pos_volume = float(position.volume)
+                if ticket <= 0 or pos_price <= 0 or pos_volume <= 0:
+                    raise AmbiguousExecution(
+                        f"gui order returned invalid position evidence: "
+                        f"ticket={ticket} price={pos_price} volume={pos_volume}"
+                    )
+                if not _volumes_equal(pos_volume, volume_dec, step):
+                    raise AmbiguousExecution(
+                        f"gui order volume differs from requested: "
+                        f"requested={volume_dec} actual={pos_volume}"
+                    )
+                log_event(
+                    "heretic_order",
+                    operation_id=operation_id,
+                    symbol=symbol,
+                    side=side_str,
+                    ticket=ticket,
+                    volume=pos_volume,
+                    gui_ms=gui.get("latency_ms"),
+                )
+                return {
+                    "retcode": DONE_RETCODE,
+                    "ticket": ticket,
+                    "price": pos_price,
+                    "volume": pos_volume,
+                    "comment": "gui",
+                }
+            except (DefiniteRejection, AmbiguousExecution):
+                raise
+            except (
+                RuntimeError,
+                OSError,
+                EOFError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
+                raise AmbiguousExecution(
+                    f"gui order confirmation failed after submission: {exc}"
+                ) from exc
+        finally:
+            _REQUEST_OPERATION_ID.reset(request_token)
+    finally:
+        _GUI_LOCK.release()
 
 
 def close_payload_gui(
@@ -650,75 +1678,153 @@ def close_payload_gui(
     dst_zone: ZoneInfo | None = None,
 ) -> dict:
     ticket = int(body["ticket"])
-    rows = client.positions_get()
-    if rows is None:
-        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
-    matches = [p for p in rows if int(p.ticket) == ticket]
-    if not matches:
-        raise ValueError(f"position {ticket} not found")
-    position = matches[0]
-    volume = float(position.volume)
-    info = client.symbol_info(position.symbol)
-    if info is None:
-        raise ValueError(f"symbol {position.symbol!r} not found")
-    step = float(getattr(info, "volume_step", 0.0) or 0.0)
-    gui = _gui_call(
-        "/close",
-        {
-            "ticket": ticket,
-            "volume": _format_volume(volume, step),
-            "expected_volume": volume,
-        },
-    )
-    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
-    while time.monotonic() < deadline:
-        current = client.positions_get()
-        if current is None:
-            raise RuntimeError(f"positions_get returned None: {client.last_error()}")
-        if not any(int(p.ticket) == ticket for p in current):
-            price = _close_deal_price(client, ticket, tz_offset_seconds, dst_zone)
-            print(
-                f"bridge: heretic close {ticket} gui_ms={gui.get('latency_ms')}",
-                flush=True,
+    if ticket <= 0:
+        raise ValueError("ticket must be > 0")
+    budgets = _gui_budgets()
+    _acquire_gui_lock(budgets.op_deadline, "close")
+    try:
+        rows = _client_call(client, "positions_get", ambiguous=False)
+        if rows is None:
+            raise TransientFailure(
+                f"positions_get returned None before GUI close: {client.last_error()}"
             )
-            return {"retcode": 10009, "price": price}
-        time.sleep(GUI_POLL_INTERVAL)
-    raise RuntimeError(
-        f"gui close not confirmed within {GUI_CONFIRM_TIMEOUT}s for ticket {ticket}"
-    )
+        matches = [p for p in rows if int(p.ticket) == ticket]
+        if not matches:
+            raise ValueError(f"position {ticket} not found")
+        position = matches[0]
+        info = _client_symbol_info(client, position.symbol)
+        volume_dec = _validate_volume(position.volume, info)
+        step = _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
+        payload = {
+            "ticket": ticket,
+            "volume": _format_volume(volume_dec, step),
+            "expected_volume": float(volume_dec),
+            "volume_step": float(step),
+        }
+        operation_id = _current_operation_id()
+        request_token = _REQUEST_OPERATION_ID.set(operation_id)
+        try:
+            deadline_token = _CALL_DEADLINE_MS.set(budgets.gui_deadline_ms)
+            operation_token = _CALL_OPERATION_ID.set(operation_id)
+            try:
+                _gui_call("/close", payload, timeout=budgets.gui_http_timeout)
+            finally:
+                _CALL_DEADLINE_MS.reset(deadline_token)
+                _CALL_OPERATION_ID.reset(operation_token)
+            try:
+                confirm_deadline = min(
+                    budgets.op_deadline,
+                    time.monotonic() + max(0.01, float(GUI_CONFIRM_TIMEOUT)),
+                )
+                last_error = ""
+                while time.monotonic() < confirm_deadline:
+                    remaining = max(0.05, confirm_deadline - time.monotonic())
+                    try:
+                        current = _client_call(
+                            client,
+                            "positions_get",
+                            timeout=min(1.0, remaining),
+                            ambiguous=True,
+                        )
+                    except BridgeError as exc:
+                        last_error = str(exc)
+                        current = None
+                    if current is not None and not any(
+                        int(p.ticket) == ticket for p in current
+                    ):
+                        deal_price = _close_deal_price(
+                            client,
+                            ticket,
+                            tz_offset_seconds,
+                            dst_zone,
+                            expected_volume=volume_dec,
+                            info=info,
+                            deadline=confirm_deadline,
+                            start_error=last_error,
+                        )
+                        log_event(
+                            "heretic_close",
+                            operation_id=operation_id,
+                            ticket=ticket,
+                            volume=float(volume_dec),
+                        )
+                        return {
+                            "retcode": DONE_RETCODE,
+                            "price": deal_price,
+                            "volume": float(volume_dec),
+                        }
+                    if current is None and not last_error:
+                        last_error = "positions_get returned None"
+                    if time.monotonic() >= confirm_deadline:
+                        break
+                    _check_gui_rejection(confirm_deadline)
+                    time.sleep(
+                        min(
+                            float(GUI_POLL_INTERVAL),
+                            max(0.0, confirm_deadline - time.monotonic()),
+                        )
+                    )
+                detail = f" ({last_error})" if last_error else ""
+                raise AmbiguousExecution(
+                    f"gui close not confirmed within {float(GUI_CONFIRM_TIMEOUT)}s "
+                    f"for ticket {ticket}{detail}",
+                    details={"ticket": ticket},
+                )
+            except (DefiniteRejection, AmbiguousExecution):
+                raise
+            except (
+                RuntimeError,
+                OSError,
+                EOFError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
+                raise AmbiguousExecution(
+                    f"gui close confirmation failed after submission: {exc}",
+                    details={"ticket": ticket},
+                ) from exc
+        finally:
+            _REQUEST_OPERATION_ID.reset(request_token)
+    finally:
+        _GUI_LOCK.release()
 
 
 def modify_payload_gui(client: MetaTrader5, body: dict) -> dict:
     ticket = int(body["ticket"])
+    if ticket <= 0:
+        raise ValueError("ticket must be > 0")
     if "sl" not in body and "tp" not in body:
         raise ValueError("sl or tp required")
-    rows = client.positions_get()
-    if rows is None:
-        raise RuntimeError(f"positions_get returned None: {client.last_error()}")
-    matches = [p for p in rows if int(p.ticket) == ticket]
-    if not matches:
-        raise ValueError(f"position {ticket} not found")
-    position = matches[0]
-    symbol = position.symbol
-    info = client.symbol_info(symbol)
-    if info is None:
-        raise ValueError(f"symbol {symbol!r} not found")
-    digits = int(getattr(info, "digits", 2) or 2)
-    current_sl = float(getattr(position, "sl", 0.0) or 0.0)
-    current_tp = float(getattr(position, "tp", 0.0) or 0.0)
-    sl = (
-        round_price(client, symbol, float(body["sl"]))
-        if body.get("sl") is not None
-        else current_sl
-    )
-    tp = (
-        round_price(client, symbol, float(body["tp"]))
-        if body.get("tp") is not None
-        else current_tp
-    )
-    gui = _gui_call(
-        "/modify",
-        {
+    budgets = _gui_budgets()
+    _acquire_gui_lock(budgets.op_deadline, "modify")
+    try:
+        rows = _client_call(client, "positions_get", ambiguous=False)
+        if rows is None:
+            raise TransientFailure(
+                f"positions_get returned None before GUI modify: {client.last_error()}"
+            )
+        matches = [p for p in rows if int(p.ticket) == ticket]
+        if not matches:
+            raise ValueError(f"position {ticket} not found")
+        position = matches[0]
+        symbol = position.symbol
+        info = _client_symbol_info(client, symbol)
+        digits = int(getattr(info, "digits", 2) or 2)
+        step = _finite_decimal(getattr(info, "volume_step", 0) or 0, "volume_step")
+        current_sl = float(getattr(position, "sl", 0.0) or 0.0)
+        current_tp = float(getattr(position, "tp", 0.0) or 0.0)
+        sl = (
+            _round_price_info(info, body["sl"])
+            if "sl" in body and body.get("sl") is not None
+            else current_sl
+        )
+        tp = (
+            _round_price_info(info, body["tp"])
+            if "tp" in body and body.get("tp") is not None
+            else current_tp
+        )
+        payload = {
             "ticket": ticket,
             "sl": f"{sl:.{digits}f}",
             "tp": f"{tp:.{digits}f}",
@@ -728,32 +1834,149 @@ def modify_payload_gui(client: MetaTrader5, body: dict) -> dict:
             "current_tp": round(current_tp, digits),
             "current_sl_text": f"{round(current_sl, digits):.{digits}f}",
             "current_tp_text": f"{round(current_tp, digits):.{digits}f}",
-        },
-    )
-    price_tol = _tick_tolerance(info, digits)
-    deadline = time.monotonic() + GUI_CONFIRM_TIMEOUT
-    while time.monotonic() < deadline:
-        current = client.positions_get()
-        if current is None:
-            raise RuntimeError(f"positions_get returned None: {client.last_error()}")
-        updated = next((p for p in current if int(p.ticket) == ticket), None)
-        if updated is not None:
-            sl_ok = abs(float(getattr(updated, "sl", 0.0) or 0.0) - sl) <= price_tol
-            tp_ok = abs(float(getattr(updated, "tp", 0.0) or 0.0) - tp) <= price_tol
-            if sl_ok and tp_ok:
-                print(
-                    f"bridge: heretic modify {ticket} gui_ms={gui.get('latency_ms')}",
-                    flush=True,
+            "digits": digits,
+            "volume_step": float(step),
+        }
+        operation_id = _current_operation_id()
+        request_token = _REQUEST_OPERATION_ID.set(operation_id)
+        try:
+            deadline_token = _CALL_DEADLINE_MS.set(budgets.gui_deadline_ms)
+            operation_token = _CALL_OPERATION_ID.set(operation_id)
+            try:
+                _gui_call("/modify", payload, timeout=budgets.gui_http_timeout)
+            finally:
+                _CALL_DEADLINE_MS.reset(deadline_token)
+                _CALL_OPERATION_ID.reset(operation_token)
+            try:
+                confirm_deadline = min(
+                    budgets.op_deadline,
+                    time.monotonic() + max(0.01, float(GUI_CONFIRM_TIMEOUT)),
                 )
-                return {"retcode": 10009, "sl": sl, "tp": tp, "comment": "gui"}
-        time.sleep(GUI_POLL_INTERVAL)
-    raise RuntimeError(
-        f"gui modify not confirmed within {GUI_CONFIRM_TIMEOUT}s for ticket {ticket}"
-    )
+                last_state = ""
+                while time.monotonic() < confirm_deadline:
+                    remaining = max(0.05, confirm_deadline - time.monotonic())
+                    try:
+                        current = _client_call(
+                            client,
+                            "positions_get",
+                            timeout=min(1.0, remaining),
+                            ambiguous=True,
+                        )
+                    except BridgeError as exc:
+                        last_state = str(exc)
+                        current = None
+                    if current is not None:
+                        updated = next(
+                            (p for p in current if int(p.ticket) == ticket), None
+                        )
+                        if updated is None:
+                            raise AmbiguousExecution(
+                                f"gui modify position {ticket} disappeared before "
+                                "confirmation",
+                                details={"ticket": ticket},
+                            )
+                        if _price_matches(
+                            getattr(updated, "sl", 0.0), sl, info
+                        ) and _price_matches(getattr(updated, "tp", 0.0), tp, info):
+                            log_event(
+                                "heretic_modify",
+                                operation_id=operation_id,
+                                ticket=ticket,
+                                sl=sl,
+                                tp=tp,
+                            )
+                            return {
+                                "retcode": DONE_RETCODE,
+                                "sl": sl,
+                                "tp": tp,
+                                "comment": "gui",
+                            }
+                        last_state = (
+                            f"sl={getattr(updated, 'sl', 0.0)} "
+                            f"tp={getattr(updated, 'tp', 0.0)}"
+                        )
+                    if time.monotonic() >= confirm_deadline:
+                        break
+                    _check_gui_rejection(confirm_deadline)
+                    time.sleep(
+                        min(
+                            float(GUI_POLL_INTERVAL),
+                            max(0.0, confirm_deadline - time.monotonic()),
+                        )
+                    )
+                raise AmbiguousExecution(
+                    f"gui modify not confirmed within {float(GUI_CONFIRM_TIMEOUT)}s "
+                    f"for ticket {ticket}" + (f" ({last_state})" if last_state else ""),
+                    details={"ticket": ticket},
+                )
+            except (DefiniteRejection, AmbiguousExecution):
+                raise
+            except (
+                RuntimeError,
+                OSError,
+                EOFError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
+                raise AmbiguousExecution(
+                    f"gui modify confirmation failed after submission: {exc}",
+                    details={"ticket": ticket},
+                ) from exc
+        finally:
+            _REQUEST_OPERATION_ID.reset(request_token)
+    finally:
+        _GUI_LOCK.release()
+
+
+def _probe_terminal(client: MetaTrader5) -> dict:
+    info = client.account_info()
+    if info is None:
+        raise RuntimeError("account_info returned None (no login?)")
+    terminal_fn = getattr(client, "terminal_info", None)
+    if not callable(terminal_fn):
+        raise TypeError("terminal_info unavailable")
+    terminal = terminal_fn()
+    if terminal is None:
+        raise RuntimeError(f"terminal_info returned None: {client.last_error()}")
+    if getattr(terminal, "connected", True) is False:
+        raise RuntimeError("terminal not connected")
+    return {"login": getattr(info, "login", None)}
+
+
+def health_probe() -> dict:
+    try:
+        _gui_call(
+            "/healthz",
+            timeout=max(0.1, min(HEALTHZ_GUI_TIMEOUT, GUI_TIMEOUT)),
+        )
+    except (BridgeError, RuntimeError, OSError, EOFError) as exc:
+        raise TransientFailure(f"gui agent health failed: {exc}") from exc
+    wait = max(0.05, float(HEALTHZ_LOCK_TIMEOUT))
+    if not _RPYC_LOCK.acquire(timeout=wait):
+        raise TransientFailure(f"rpyc lock busy for {wait:.2f}s")
+    client = None
+    try:
+        try:
+            client = connect()
+            _probe_terminal(client)
+        except (RuntimeError, ValueError, TypeError, OSError, EOFError) as exc:
+            raise TransientFailure(f"mt5 health probe failed: {exc}") from exc
+        return {
+            "status": "ok",
+            "service": "bridge",
+            "trading_mode": TRADING_MODE,
+        }
+    finally:
+        try:
+            if client is not None:
+                close_rpyc(client)
+        finally:
+            _RPYC_LOCK.release()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hermes-quant-bridge/0.1.0"
+    server_version = "hermes-quant-bridge/0.2.0"
 
     def _json(self, status: int, payload) -> None:
         body = json.dumps(payload).encode()
@@ -768,162 +1991,240 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(length) or b"{}")
+        if length < 0 or length > 1024 * 1024:
+            raise ValueError("invalid request body length")
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(payload, dict):
+            raise TypeError("request body must be a JSON object")
+        return payload
+
+    def _header_deadline(self) -> int | None:
+        return _parse_deadline_header(self.headers)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         if parsed.path == "/healthz":
             try:
-                if TRADING_MODE == "HERETIC":
-                    _gui_call("/healthz", timeout=3.0)
-                    acquired = _RPYC_LOCK.acquire(timeout=0.5)
-                else:
-                    acquired = _RPYC_LOCK.acquire()
-                if acquired:
-                    client = None
-                    try:
-                        client = connect()
-                    finally:
-                        if client is not None:
-                            close_rpyc(client)
-                        _RPYC_LOCK.release()
+                payload = health_probe()
+                self._json(200, payload)
+            except (BridgeError, RuntimeError, OSError, EOFError) as exc:
+                log_event(
+                    "health_failed",
+                    error=str(exc),
+                    code=getattr(exc, "code", "health_error"),
+                )
                 self._json(
-                    200,
+                    503,
                     {
-                        "status": "ok",
-                        "service": "bridge",
-                        "trading_mode": TRADING_MODE,
+                        "status": "error",
+                        "error": str(exc),
+                        "code": getattr(exc, "code", "health_error"),
                     },
                 )
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                RuntimeError,
-                OSError,
-                EOFError,
-            ) as exc:
-                self._json(503, {"status": "error", "error": str(exc)})
             return
-        with _RPYC_LOCK:
-            client = None
-            try:
+        try:
+            with _RPYC_LOCK:
                 tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
-                client = connect()
-                if parsed.path == "/account":
-                    self._json(200, account_payload(client))
-                elif parsed.path == "/bars":
-                    include_forming = query.get("include_forming", "0").lower() in (
-                        "1",
-                        "true",
-                        "yes",
-                    )
-                    raw_start_pos = query.get("start_pos", "")
-                    start_pos = int(raw_start_pos) if raw_start_pos != "" else None
-                    self._json(
-                        200,
-                        {
-                            "bars": bars_payload(
-                                client,
-                                query.get("symbol", ""),
-                                query.get("timeframe", "M15"),
-                                int(query.get("count", "500")),
-                                include_forming=include_forming,
-                                start_pos=start_pos,
-                                tz_offset_seconds=tz_offset_seconds,
-                                dst_zone=dst_zone,
-                            )
-                        },
-                    )
-                elif parsed.path == "/positions":
-                    self._json(200, {"positions": positions_payload(client)})
-                elif parsed.path == "/tick":
-                    self._json(
-                        200,
-                        tick_payload(
-                            client,
-                            query.get("name", ""),
-                            tz_offset_seconds,
-                            dst_zone,
-                        ),
-                    )
-                elif parsed.path == "/broker-clock":
-                    self._json(
-                        200, broker_clock_payload(client, query.get("symbol", ""))
-                    )
-                elif parsed.path == "/symbol":
-                    self._json(200, symbol_payload(client, query.get("name", "")))
-                elif parsed.path == "/symbols":
-                    self._json(200, {"symbols": symbols_payload(client)})
-                elif parsed.path == "/deals":
-                    days = int(query.get("days", "7"))
-                    self._json(
-                        200,
-                        {
-                            "deals": deals_payload(
-                                client, days, tz_offset_seconds, dst_zone
-                            )
-                        },
-                    )
-                else:
-                    self._json(404, {"error": "not found"})
-            except (ValueError, KeyError, TypeError) as exc:
-                self._json(400, {"error": str(exc)})
-            except (RuntimeError, OSError, EOFError) as exc:
-                self._json(503, {"error": str(exc)})
-            finally:
-                if client is not None:
-                    close_rpyc(client)
-
-    def do_POST(self) -> None:
-        with _RPYC_LOCK:
-            client = None
-            try:
-                body = self._body()
-                tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
-                trading_mode = _request_trading_mode(self.headers)
-                client = connect()
-                if self.path == "/order":
-                    if trading_mode == "HERETIC":
-                        self._json(200, order_payload_gui(client, body))
-                    else:
-                        self._json(200, order_payload(client, body))
-                elif self.path == "/close":
-                    if trading_mode == "HERETIC":
+                client = None
+                try:
+                    client = connect()
+                    if parsed.path == "/account":
+                        self._json(200, account_payload(client))
+                    elif parsed.path == "/bars":
+                        include_forming = query.get("include_forming", "0").lower() in (
+                            "1",
+                            "true",
+                            "yes",
+                        )
+                        raw_start_pos = query.get("start_pos", "")
+                        start_pos = int(raw_start_pos) if raw_start_pos != "" else None
                         self._json(
                             200,
-                            close_payload_gui(
-                                client, body, tz_offset_seconds, dst_zone
+                            {
+                                "bars": bars_payload(
+                                    client,
+                                    query.get("symbol", ""),
+                                    query.get("timeframe", "M15"),
+                                    int(query.get("count", "500")),
+                                    include_forming=include_forming,
+                                    start_pos=start_pos,
+                                    tz_offset_seconds=tz_offset_seconds,
+                                    dst_zone=dst_zone,
+                                )
+                            },
+                        )
+                    elif parsed.path == "/positions":
+                        self._json(200, {"positions": positions_payload(client)})
+                    elif parsed.path == "/tick":
+                        self._json(
+                            200,
+                            tick_payload(
+                                client,
+                                query.get("name", ""),
+                                tz_offset_seconds,
+                                dst_zone,
                             ),
                         )
+                    elif parsed.path == "/broker-clock":
+                        self._json(
+                            200,
+                            broker_clock_payload(client, query.get("symbol", "")),
+                        )
+                    elif parsed.path == "/symbol":
+                        self._json(200, symbol_payload(client, query.get("name", "")))
+                    elif parsed.path == "/symbols":
+                        self._json(200, {"symbols": symbols_payload(client)})
+                    elif parsed.path == "/deals":
+                        days = int(query.get("days", "7"))
+                        self._json(
+                            200,
+                            {
+                                "deals": deals_payload(
+                                    client,
+                                    days,
+                                    tz_offset_seconds,
+                                    dst_zone,
+                                )
+                            },
+                        )
                     else:
-                        self._json(200, close_payload(client, body))
-                elif self.path == "/modify":
-                    if trading_mode == "HERETIC":
-                        self._json(200, modify_payload_gui(client, body))
-                    else:
-                        self._json(200, modify_payload(client, body))
-                else:
-                    self._json(404, {"error": "not found"})
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                json.JSONDecodeError,
-            ) as exc:
-                self._json(400, {"error": str(exc)})
-            except (RuntimeError, OSError, EOFError) as exc:
-                self._json(503, {"error": str(exc)})
-            finally:
-                if client is not None:
-                    close_rpyc(client)
+                        self._json(404, {"error": "not found"})
+                finally:
+                    if client is not None:
+                        close_rpyc(client)
+        except (ValueError, KeyError, TypeError) as exc:
+            log_event("request_invalid", path=parsed.path, error=str(exc))
+            self._json(
+                400,
+                {
+                    "error": str(exc),
+                    "code": "validation_error",
+                    "submitted": False,
+                },
+            )
+        except BridgeError as exc:
+            log_event(
+                "request_failed",
+                path=parsed.path,
+                status=exc.http_status,
+                error=str(exc),
+                code=exc.code,
+            )
+            self._json(exc.http_status, exc.as_dict())
+        except (RuntimeError, OSError, EOFError) as exc:
+            log_event("request_failed", path=parsed.path, error=str(exc))
+            self._json(
+                503,
+                {
+                    "error": str(exc),
+                    "code": "broker_unavailable",
+                    "submitted": False,
+                    "ambiguous": False,
+                },
+            )
 
-    def log_message(self, *args: object) -> None:
-        return
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        deadline_token = None
+        operation_token = None
+        try:
+            body = self._body()
+            tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
+            trading_mode = _request_trading_mode(self.headers)
+            deadline_ms = self._header_deadline()
+            operation_id = self.headers.get(OPERATION_ID_HEADER) or uuid.uuid4().hex
+            if path not in MUTATION_PATHS:
+                self._json(404, {"error": "not found"})
+                return
+            deadline_token = _REQUEST_DEADLINE_MS.set(deadline_ms)
+            operation_token = _REQUEST_OPERATION_ID.set(operation_id)
+            if trading_mode == "HERETIC":
+                session = _ClientSession()
+                try:
+                    if path == "/order":
+                        result = order_payload_gui(session, body)
+                    elif path == "/close":
+                        result = close_payload_gui(
+                            session, body, tz_offset_seconds, dst_zone
+                        )
+                    else:
+                        result = modify_payload_gui(session, body)
+                finally:
+                    session.close()
+                self._json(200, result)
+                return
+            lock_wait = max(0.05, float(GUI_LOCK_WAIT))
+            if deadline_ms is not None:
+                remaining = deadline_ms / 1000.0 - time.time()
+                if remaining <= 0:
+                    raise DefiniteRejection("deadline expired before submission")
+                lock_wait = min(lock_wait, remaining)
+            if not _GUI_LOCK.acquire(timeout=max(0.01, lock_wait)):
+                raise TransientFailure(
+                    f"bridge mutation lock busy for {lock_wait:.2f}s"
+                )
+            session = None
+            try:
+                session = _ClientSession()
+                if path == "/order":
+                    result = order_payload(session, body)
+                elif path == "/close":
+                    result = close_payload(session, body)
+                else:
+                    result = modify_payload(session, body)
+                self._json(200, result)
+            finally:
+                if session is not None:
+                    session.close()
+                _GUI_LOCK.release()
+        except (ValueError, KeyError, TypeError) as exc:
+            log_event("request_invalid", path=path, error=str(exc))
+            self._json(
+                400,
+                {
+                    "error": str(exc),
+                    "code": "validation_error",
+                    "submitted": False,
+                },
+            )
+        except BridgeError as exc:
+            log_event(
+                "request_failed",
+                path=path,
+                status=exc.http_status,
+                error=str(exc),
+                code=exc.code,
+                retcode=exc.retcode,
+                comment=exc.comment,
+                submitted=exc.submitted,
+                ambiguous=exc.ambiguous,
+            )
+            self._json(exc.http_status, exc.as_dict())
+        except (RuntimeError, OSError, EOFError) as exc:
+            log_event("request_failed", path=path, error=str(exc))
+            self._json(
+                503,
+                {
+                    "error": str(exc),
+                    "code": "broker_unavailable",
+                    "submitted": False,
+                    "ambiguous": False,
+                },
+            )
+        finally:
+            if deadline_token is not None:
+                _REQUEST_DEADLINE_MS.reset(deadline_token)
+            if operation_token is not None:
+                _REQUEST_OPERATION_ID.reset(operation_token)
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        print(f"bridge: {fmt % args}", file=sys.stderr, flush=True)
 
 
 def main() -> int:
+    validate_timeouts()
     if TRADING_MODE not in ("NORMAL", "HERETIC"):
         raise SystemExit(f"bridge: invalid TRADING_MODE {TRADING_MODE!r}")
     port = int(os.environ.get("PORT", "8090"))

@@ -19,8 +19,9 @@ from collections import Counter
 from dataclasses import asdict
 from datetime import UTC, datetime
 
-from backtest.wfo import evaluate_wfo_gate, walk_forward
-from engine import Bar, Costs
+import simulation
+from backtest.wfo import evaluate_wfo_gate, first_oos_index, walk_forward
+from engine import Bar
 from evaluator import (
     MIN_PROFIT_FACTOR,
     REVIEW_DRAWDOWN_PCT,
@@ -28,7 +29,7 @@ from evaluator import (
     from_rs,
 )
 from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
-from macro.bias import align_macro_to_bars
+from macro.bias import macro_series_for_bars
 from rsi.market_snapshot import build_market_snapshot
 from strategies.families import ALL_FAMILIES
 from strategies.spec import parse_strategy_spec
@@ -40,6 +41,36 @@ CONVERGENCE_SAMPLE = 35  # Phased RSI Ladder Phase 2 (R-gate + WR/RR convergence
 SAMPLING_MILESTONES = (15, 35, 75, 120, 160, 200)
 COOLDOWN_NEW_TRADES = 10
 POST_GATE_COOLDOWN_TRADES = 25
+MIN_WFO_FOLDS = 4
+MAX_WFO_FOLDS = 20
+MIN_OOS_TRADES_FLOOR = 10
+MAX_OOS_TRADES = 100_000
+MAX_N_TRIALS = 100_000
+
+
+def _bounded_int(
+    value,
+    label: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"rsi: {label} must be an integer")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"rsi: {label} must be finite") from exc
+    if (
+        not math.isfinite(number)
+        or number != math.trunc(number)
+        or number < minimum
+        or number > maximum
+    ):
+        raise ValueError(f"rsi: {label} must be an integer {minimum}..{maximum}")
+    return int(number)
 
 
 def _live_trades(client, limit: int = 500) -> list[dict]:
@@ -522,9 +553,17 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     anchors = list(payload.get("evidence_anchors") or [])
     audit_verdict = str(payload.get("risk_audit_verdict") or "").upper()
     audit_notes = str(payload.get("risk_audit_notes") or "").strip()
-    folds = int(payload.get("folds") or 4)
-    min_oos_trades = int(payload.get("min_oos_trades") or 10)
-    limit = min(int(payload.get("limit") or 30000), 60000)
+    folds = _bounded_int(
+        payload.get("folds"), "folds", MIN_WFO_FOLDS, MIN_WFO_FOLDS, MAX_WFO_FOLDS
+    )
+    min_oos_trades = _bounded_int(
+        payload.get("min_oos_trades"),
+        "min_oos_trades",
+        MIN_OOS_TRADES_FLOOR,
+        MIN_OOS_TRADES_FLOOR,
+        MAX_OOS_TRADES,
+    )
+    limit = min(_bounded_int(payload.get("limit"), "limit", 30000, 1, 60_000), 60_000)
 
     if family not in ALL_FAMILIES:
         raise ValueError(f"rsi: unknown strategy family {family!r}")
@@ -627,6 +666,47 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     workspace.setdefault("strategy_family", "mean-reversion")
     workspace.setdefault("params", {})
     live_id = int(workspace.get("id") or payload.get("workspace_id") or 0)
+    try:
+        cycles = client.rsi_cycles()
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ):
+        cycles = []
+    dataset_trials = sum(
+        1
+        for c in cycles
+        if str(c.get("instrument") or "").upper() == instrument
+        and str(c.get("timeframe") or "") == timeframe
+    )
+    if dataset_trials == 0:
+        dataset_trials = sum(
+            1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
+        )
+    base_trials = max(1, dataset_trials + 1)
+    requested_trials = payload.get("n_trials")
+    if (
+        requested_trials is None
+        or requested_trials == ""
+        or (
+            isinstance(requested_trials, (int, float))
+            and not isinstance(requested_trials, bool)
+            and requested_trials == 0
+        )
+    ):
+        n_trials = base_trials
+    else:
+        n_trials = _bounded_int(
+            requested_trials,
+            "n_trials",
+            base_trials,
+            base_trials,
+            max(MAX_N_TRIALS, base_trials),
+        )
 
     research_getter = getattr(client, "research_bars", None)
     if callable(research_getter):
@@ -650,91 +730,203 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         for r in rows
     ]
 
-    spread = 0.0
-    tick_size = 0.0
-    tick_value = 0.0
-    swap_est = 0.0
     try:
-        tick = client.price(symbol)
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        spread = 0.0
-    try:
-        sym_info = client.symbol(symbol)
-        tick_size = float(sym_info.get("tick_size") or 0.0)
-        tick_value = float(sym_info.get("tick_value") or 0.0)
-        raw_swap = max(
-            abs(float(sym_info.get("swap_long") or 0.0)),
-            abs(float(sym_info.get("swap_short") or 0.0)),
-        )
-        if raw_swap > 0 and tick_value > 0:
-            swap_est = round(0.25 * raw_swap * tick_value, 4)
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
-    costs = Costs(
-        spread=spread,
-        swap=swap_est,
-        tick_size=tick_size,
-        tick_value=tick_value,
-    )
+        costs = simulation.live_costs(client, symbol)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"costs_unavailable_for_gate: {exc}"],
+        }
 
     cand_spec = parse_strategy_spec(params, family)
-    macro_series = None
-    if cand_spec.regime_filter.macro_bias_mode == "filter_opposing" and hasattr(
-        client, "macro_history"
-    ):
-        try:
-            snaps = client.macro_history(instrument, limit=1000)
-            if snaps:
-                macro_series = align_macro_to_bars(bars, snaps)
-        except (OSError, ValueError, KeyError, RuntimeError):
-            macro_series = None
+    live_family = workspace.get("strategy_family") or "donchian-breakout"
+    live_params = workspace.get("params") or {}
+    live_spec = parse_strategy_spec(live_params, live_family)
 
+    settings_getter = getattr(client, "settings", None)
+    if not callable(settings_getter):
+        return {
+            "promoted": False,
+            "reasons": ["settings_unavailable_for_gate"],
+        }
+    try:
+        live_settings = settings_getter()
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"settings_unavailable_for_gate: {exc}"],
+        }
+    if not isinstance(live_settings, dict):
+        return {
+            "promoted": False,
+            "reasons": ["settings_unavailable_for_gate"],
+        }
+    try:
+        profile = simulation.profile_from_settings(live_settings)
+    except (TypeError, ValueError, OverflowError) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"guardrails_unavailable_for_gate: {exc}"],
+        }
+    cand_risk_pct = simulation.effective_risk_pct({"params": params}, profile)
+    live_risk_pct = simulation.effective_risk_pct({"params": live_params}, profile)
+    if cand_risk_pct <= 0 or live_risk_pct <= 0:
+        return {
+            "promoted": False,
+            "reasons": ["risk_budget_unavailable_for_gate"],
+        }
+
+    first_ts = int(bars[0].ts)
+    last_ts = int(bars[-1].ts)
+    coverage_getter = getattr(client, "news_coverage", None)
+    if not callable(coverage_getter):
+        return {
+            "promoted": False,
+            "reasons": ["news_coverage_unavailable_for_gate"],
+        }
+    try:
+        covered = bool(coverage_getter(first_ts, last_ts))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"news_coverage_unavailable_for_gate: {exc}"],
+        }
+    if not covered:
+        return {
+            "promoted": False,
+            "reasons": ["news_calendar_coverage_missing"],
+        }
+    events_getter = getattr(client, "news_events", None)
+    if not callable(events_getter):
+        return {
+            "promoted": False,
+            "reasons": ["news_events_unavailable_for_gate"],
+        }
+    try:
+        events = events_getter(max(0, first_ts - 7200), last_ts + 7200)
+        news_windows = simulation.news_blackout_windows(events, bars)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"news_events_unavailable_for_gate: {exc}"],
+        }
+
+    def gate_macro_series(spec) -> tuple[list[dict | None] | None, str]:
+        mode = spec.regime_filter.macro_bias_mode
+        if mode != "filter_opposing":
+            return None, ""
+        history = getattr(client, "macro_history", None)
+        if not callable(history):
+            return None, "macro_history_unavailable_for_filter_opposing"
+        try:
+            snaps = history(instrument, limit=1000)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return None, f"macro_history_unavailable_for_filter_opposing: {exc}"
+        oos_at = min(first_oos_index(len(bars), folds), max(0, len(bars) - 1))
+        return macro_series_for_bars(
+            bars, snaps, mode, required_start_ts=int(bars[oos_at].ts) - 1
+        )
+
+    macro_series, macro_err = gate_macro_series(cand_spec)
+    if macro_err:
+        return {"promoted": False, "reasons": [macro_err]}
+    live_macro_series, live_macro_err = gate_macro_series(live_spec)
+    if live_macro_err:
+        return {
+            "promoted": False,
+            "reasons": [f"live_{live_macro_err}"],
+        }
+
+    block_entry_fn, force_exit_fn = simulation.schedule_callbacks(profile)
     sess_start = str(workspace.get("session_start_utc") or "")
     sess_end = str(workspace.get("session_end_utc") or "")
 
     # Stage 4b: Walk-Forward + live parity + multiple-testing hurdle
-    cand_wfo = walk_forward(
-        bars,
-        lambda: make_strategy(params, family),
-        costs,
-        family=family,
-        params=params,
-        folds=folds,
-        session_start_utc=sess_start,
-        session_end_utc=sess_end,
-        macro_bias_series=macro_series,
-        macro_bias_mode=cand_spec.regime_filter.macro_bias_mode,
-        macro_bias_threshold=cand_spec.regime_filter.macro_bias_threshold,
-    )
-    live_family = workspace.get("strategy_family") or "donchian-breakout"
-    live_params = workspace.get("params") or {}
-    live_wfo = walk_forward(
-        bars,
-        lambda: make_strategy(live_params, live_family),
-        costs,
-        family=live_family,
-        params=live_params,
-        folds=folds,
-        session_start_utc=sess_start,
-        session_end_utc=sess_end,
-    )
-
     try:
-        cycles = client.rsi_cycles()
-    except (OSError, ValueError, KeyError, RuntimeError):
-        cycles = []
-    dataset_trials = sum(
-        1
-        for c in cycles
-        if str(c.get("instrument") or "").upper() == instrument
-        and str(c.get("timeframe") or "") == timeframe
-    )
-    if dataset_trials == 0:
-        dataset_trials = sum(
-            1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
+        cand_wfo = walk_forward(
+            bars,
+            lambda: make_strategy(params, family),
+            costs,
+            family=family,
+            params=params,
+            folds=folds,
+            risk_pct=cand_risk_pct,
+            session_start_utc=sess_start,
+            session_end_utc=sess_end,
+            macro_bias_series=macro_series,
+            macro_bias_mode=cand_spec.regime_filter.macro_bias_mode,
+            macro_bias_threshold=cand_spec.regime_filter.macro_bias_threshold,
+            guardrails=profile,
+            news_windows=news_windows,
+            block_entry_fn=block_entry_fn,
+            force_exit_fn=force_exit_fn,
         )
-    n_trials = max(1, int(payload.get("n_trials") or 0) or (dataset_trials + 1))
+        live_wfo = walk_forward(
+            bars,
+            lambda: make_strategy(live_params, live_family),
+            costs,
+            family=live_family,
+            params=live_params,
+            folds=folds,
+            risk_pct=live_risk_pct,
+            session_start_utc=sess_start,
+            session_end_utc=sess_end,
+            macro_bias_series=live_macro_series,
+            macro_bias_mode=live_spec.regime_filter.macro_bias_mode,
+            macro_bias_threshold=live_spec.regime_filter.macro_bias_threshold,
+            guardrails=profile,
+            news_windows=news_windows,
+            block_entry_fn=block_entry_fn,
+            force_exit_fn=force_exit_fn,
+        )
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"wfo_failed: {exc}"],
+        }
+
     cand_config_hash = str(getattr(cand_wfo, "config_hash", "") or "")
 
     passed, reasons = evaluate_wfo_gate(
@@ -750,13 +942,30 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
-    settings_getter = getattr(client, "settings", None)
     try:
-        live_settings = settings_getter() if callable(settings_getter) else {}
-    except (OSError, ValueError, KeyError, RuntimeError):
-        live_settings = {}
-    daily_ceiling = float(live_settings.get("daily_dd_pct") or 3.0)
-    want_daily = float(workspace.get("daily_dd_pct") or daily_ceiling)
+        daily_ceiling = float(live_settings.get("daily_dd_pct") or 3.0)
+    except (TypeError, ValueError, OverflowError):
+        return {
+            "promoted": False,
+            "reasons": ["daily_dd_invalid_for_gate"],
+        }
+    if not math.isfinite(daily_ceiling) or daily_ceiling <= 0:
+        return {
+            "promoted": False,
+            "reasons": ["daily_dd_invalid_for_gate"],
+        }
+    try:
+        want_daily = float(workspace.get("daily_dd_pct") or daily_ceiling)
+    except (TypeError, ValueError, OverflowError):
+        return {
+            "promoted": False,
+            "reasons": ["daily_dd_invalid_for_gate"],
+        }
+    if not math.isfinite(want_daily) or want_daily <= 0:
+        return {
+            "promoted": False,
+            "reasons": ["daily_dd_invalid_for_gate"],
+        }
     draft_cfg = {
         "instrument": workspace["instrument"],
         "broker_symbol": symbol,

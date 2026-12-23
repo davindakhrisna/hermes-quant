@@ -6,12 +6,15 @@ package monitor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hermes-quant/core/internal/account"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/risk"
@@ -57,6 +60,10 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		return err
 	}
 	flattenErr := m.flattenForSchedule(ctx, brokerPositions)
+	brokerPositions, err = m.market.Positions(ctx)
+	if err != nil {
+		return errors.Join(flattenErr, err)
+	}
 
 	open := make(map[string]bool, len(brokerPositions))
 	for _, position := range brokerPositions {
@@ -91,6 +98,17 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 	}
 	rows.Close()
 
+	var reconcileErr error
+	if untracked := account.UntrackedBrokerTickets(brokerPositions, tracked); len(untracked) > 0 {
+		reason := fmt.Sprintf("broker position(s) absent from ledger: %s", strings.Join(untracked, ", "))
+		log.Printf("monitor: %s", reason)
+		if herr := account.HaltNow(ctx, m.pool, reason, "monitor-reconcile"); herr != nil {
+			reconcileErr = errors.Join(errors.New("monitor: "+reason), herr)
+		} else {
+			reconcileErr = errors.New("monitor: " + reason)
+		}
+	}
+
 	missing := make([]string, 0)
 	for _, ticket := range tracked {
 		if !open[ticket] {
@@ -98,15 +116,12 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 		}
 	}
 	if len(missing) == 0 {
-		return flattenErr
+		return errors.Join(flattenErr, reconcileErr)
 	}
 
 	deals, err := m.market.Deals(ctx, 30)
 	if err != nil {
-		if flattenErr != nil {
-			return flattenErr
-		}
-		return err
+		return errors.Join(flattenErr, reconcileErr, err)
 	}
 	type aggregatedExit struct {
 		hasExit    bool
@@ -166,7 +181,7 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 	if flattenErr != nil && firstErr == nil {
 		firstErr = flattenErr
 	}
-	return firstErr
+	return errors.Join(firstErr, reconcileErr)
 }
 
 // flattenForSchedule closes open broker positions during active daily pre-close
@@ -206,16 +221,24 @@ func (m *Monitor) flattenForSchedule(ctx context.Context, brokerPositions []mark
 	}
 
 	openedByTicket := make(map[string]time.Time, len(brokerPositions))
-	if rows, err := m.pool.Query(ctx, "SELECT ticket, opened_at FROM positions"); err == nil {
-		for rows.Next() {
-			var t string
-			var openedAt time.Time
-			if rows.Scan(&t, &openedAt) == nil {
-				openedByTicket[t] = openedAt.UTC()
-			}
-		}
-		rows.Close()
+	rows, err := m.pool.Query(ctx, "SELECT ticket, opened_at FROM positions")
+	if err != nil {
+		return err
 	}
+	for rows.Next() {
+		var t string
+		var openedAt time.Time
+		if err := rows.Scan(&t, &openedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		openedByTicket[t] = openedAt.UTC()
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
 
 	var firstErr error
 	for _, pos := range brokerPositions {
@@ -237,14 +260,28 @@ func (m *Monitor) flattenForSchedule(ctx context.Context, brokerPositions []mark
 			}
 			continue
 		}
-		if _, rerr := m.gw.RecordClose(ctx, ticketStr, price, reason); rerr != nil && !errors.Is(rerr, gateway.ErrNotFound) {
+		costs, cerr := m.market.PositionCosts(ctx, pos.Ticket, 7)
+		if cerr != nil || !costs.HasExit {
+			err := cerr
+			if err == nil {
+				err = errors.New("closing deal not found")
+			}
+			log.Printf("monitor: %s closing costs for %s unavailable: %v", reason, ticketStr, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("closing costs %s: %w", ticketStr, err)
+			}
+			continue
+		}
+		if _, rerr := m.gw.RecordCloseWithCosts(ctx, ticketStr, price, reason,
+			costs.Profit, costs.Commission, costs.Swap, true); rerr != nil {
 			log.Printf("monitor: %s record close %s failed: %v", reason, ticketStr, rerr)
 			if firstErr == nil {
 				firstErr = rerr
 			}
 			continue
 		}
-		log.Printf("monitor: %s closed %s (%s) at %v", reason, ticketStr, pos.Symbol, price)
+		log.Printf("monitor: %s closed %s (%s) at %v (profit=%.2f comm=%.2f swap=%.2f)",
+			reason, ticketStr, pos.Symbol, price, costs.Profit, costs.Commission, costs.Swap)
 	}
 	return firstErr
 }

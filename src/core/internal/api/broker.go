@@ -58,9 +58,11 @@ func (s *Server) brokerStatusPayload(r *http.Request) (map[string]any, error) {
 	var login *int64
 	var server, currency string
 	var equity float64
-	_ = s.pool.QueryRow(r.Context(), `
+	if err := s.pool.QueryRow(r.Context(), `
 		SELECT broker_login, broker_server, equity, currency FROM accounts WHERE id = 1`).
-		Scan(&login, &server, &equity, &currency)
+		Scan(&login, &server, &equity, &currency); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
 
 	infos, err := canonical.List(r.Context(), s.pool)
 	if err != nil {
@@ -110,10 +112,11 @@ func (s *Server) brokerStatusPayload(r *http.Request) (map[string]any, error) {
 		WHERE symbol IN (
 			SELECT broker_symbol FROM canonical_symbols
 			WHERE broker_symbol IS NOT NULL AND broker_symbol <> ''
-		)`).Scan(&maxBar); err == nil {
-		if warning := barTimestampWarning(maxBar, now); warning != nil {
-			addWarning(warning.Code, warning.Severity, warning.Message)
-		}
+		)`).Scan(&maxBar); err != nil {
+		return nil, err
+	}
+	if warning := barTimestampWarning(maxBar, now); warning != nil {
+		addWarning(warning.Code, warning.Severity, warning.Message)
 	}
 
 	account := map[string]any{"server": server, "equity": equity, "currency": currency}

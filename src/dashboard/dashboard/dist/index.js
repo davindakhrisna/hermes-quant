@@ -41,15 +41,80 @@
 		}
 
 		function signed(value, digits) {
+			if (value === null || value === undefined || value === "") return "-";
 			var n = Number(value);
 			if (!isFinite(n)) return "-";
 			return (n > 0 ? "+" : "") + num(n, digits === undefined ? 2 : digits);
 		}
 
 		function pct(value, digits) {
+			if (value === null || value === undefined || value === "") return "-";
 			var n = Number(value);
 			if (!isFinite(n)) return "-";
 			return num(n, digits === undefined ? 1 : digits) + "%";
+		}
+
+		function withUnit(value, unit) {
+			return value === "-" ? "-" : value + unit;
+		}
+
+		function finiteNumber(value) {
+			if (value === null || value === undefined || value === "") return null;
+			var n = Number(value);
+			return isFinite(n) ? n : null;
+		}
+
+		function toneFor(value) {
+			var n = finiteNumber(value);
+			if (n === null) return "";
+			return n >= 0 ? "q-pos" : "q-neg";
+		}
+
+		function orDash(value) {
+			if (value === null || value === undefined || value === "") return "-";
+			return String(value);
+		}
+
+		function errorMessage(err) {
+			var raw;
+			var start;
+			var parsed;
+			var detail;
+			var nested;
+			if (err === null || err === undefined) return "unknown error";
+			raw = err && err.message ? String(err.message) : String(err);
+			raw = raw.replace(/^Error:\s*/, "");
+			start = raw.indexOf("{");
+			if (start >= 0) {
+				try {
+					parsed = JSON.parse(raw.slice(start));
+					detail =
+						parsed &&
+						(parsed.detail !== undefined ? parsed.detail : parsed.error);
+					if (detail !== undefined && detail !== null) {
+						if (typeof detail === "string") {
+							raw = detail.replace(/^Error:\s*/, "");
+							try {
+								nested = JSON.parse(raw);
+								if (nested && nested.error) raw = String(nested.error);
+							} catch (nestedErr) {
+								raw = detail;
+							}
+						} else {
+							raw = textOf(detail);
+						}
+					}
+				} catch (parseErr) {
+					raw = raw.replace(/^Error:\s*/, "");
+				}
+			}
+			return raw || "unknown error";
+		}
+
+		function confirmAction(message) {
+			if (typeof window === "undefined" || typeof window.confirm !== "function")
+				return false;
+			return window.confirm(message);
 		}
 
 		function shortTime(value) {
@@ -97,37 +162,195 @@
 		}
 
 		function useJson(path, rev, interval) {
-			var state = React.useState({ data: null, error: null, loading: true });
+			var initial = {
+				path: path,
+				data: null,
+				error: null,
+				loading: !!path,
+				stale: false,
+				updatedAt: 0,
+			};
+			var state = React.useState(initial);
 			var value = state[0];
 			var setValue = state[1];
 			React.useEffect(
 				function () {
 					var alive = true;
+					var inFlight = false;
+					var handle = null;
+					var period = interval || POLL_MS;
+					var requestPath = path;
 					if (!path) {
-						setValue({ data: null, error: null, loading: false });
+						setValue({
+							path: "",
+							data: null,
+							error: null,
+							loading: false,
+							stale: false,
+							updatedAt: 0,
+						});
 						return function () {};
 					}
+					setValue(function (prev) {
+						if (prev.path === requestPath) {
+							return Object.assign({}, prev, {
+								loading: prev.data === null,
+							});
+						}
+						return {
+							path: requestPath,
+							data: null,
+							error: null,
+							loading: true,
+							stale: false,
+							updatedAt: 0,
+						};
+					});
+					function hidden() {
+						return (
+							typeof document !== "undefined" &&
+							document.visibilityState === "hidden"
+						);
+					}
+					function stopTimer() {
+						if (handle !== null) {
+							clearInterval(handle);
+							handle = null;
+						}
+					}
+					function startTimer() {
+						if (handle === null && alive && !hidden()) {
+							handle = setInterval(tick, period);
+						}
+					}
+					function publishError(err, targetPath) {
+						if (!alive) return;
+						setValue(function (prev) {
+							var same = prev.path === targetPath;
+							var lastData = same ? prev.data : null;
+							return {
+								path: targetPath,
+								data: lastData,
+								error: String(err),
+								loading: false,
+								stale: lastData !== null && lastData !== undefined,
+								updatedAt: same ? prev.updatedAt : 0,
+							};
+						});
+					}
 					function tick() {
-						SDK.fetchJSON(API + path)
+						if (!alive || inFlight || hidden()) return;
+						inFlight = true;
+						var settled = false;
+						var timeoutId = setTimeout(function () {
+							if (settled) return;
+							settled = true;
+							inFlight = false;
+							publishError(new Error("request timeout"), requestPath);
+						}, 15000);
+						Promise.resolve()
+							.then(function () {
+								return SDK.fetchJSON(API + requestPath);
+							})
 							.then(function (data) {
-								if (alive)
-									setValue({ data: data, error: null, loading: false });
+								if (settled) return;
+								settled = true;
+								clearTimeout(timeoutId);
+								inFlight = false;
+								if (!alive) return;
+								setValue({
+									path: requestPath,
+									data: data,
+									error: null,
+									loading: false,
+									stale: false,
+									updatedAt: Date.now(),
+								});
 							})
 							.catch(function (err) {
-								if (alive)
-									setValue({ data: null, error: String(err), loading: false });
+								if (settled) return;
+								settled = true;
+								clearTimeout(timeoutId);
+								inFlight = false;
+								publishError(err, requestPath);
 							});
 					}
-					tick();
-					var handle = setInterval(tick, interval || POLL_MS);
+					function onVisibility() {
+						if (hidden()) {
+							stopTimer();
+						} else {
+							tick();
+							startTimer();
+						}
+					}
+					if (!hidden()) {
+						tick();
+						startTimer();
+					}
+					if (
+						typeof document !== "undefined" &&
+						typeof document.addEventListener === "function"
+					) {
+						document.addEventListener("visibilitychange", onVisibility);
+					}
 					return function () {
 						alive = false;
-						clearInterval(handle);
+						stopTimer();
+						if (
+							typeof document !== "undefined" &&
+							typeof document.removeEventListener === "function"
+						) {
+							document.removeEventListener("visibilitychange", onVisibility);
+						}
 					};
 				},
 				[path, rev, interval],
 			);
+			if (value.path !== path) {
+				if (!path)
+					return {
+						path: "",
+						data: null,
+						error: null,
+						loading: false,
+						stale: false,
+						updatedAt: 0,
+					};
+				return {
+					path: path,
+					data: null,
+					error: null,
+					loading: true,
+					stale: false,
+					updatedAt: 0,
+				};
+			}
 			return value;
+		}
+
+		function usePending() {
+			var state = React.useState("");
+			var pending = state[0];
+			var setPending = state[1];
+			var busyRef = React.useRef(false);
+			var mountedRef = React.useRef(true);
+			React.useEffect(function () {
+				mountedRef.current = true;
+				return function () {
+					mountedRef.current = false;
+				};
+			}, []);
+			function start(key) {
+				if (busyRef.current) return false;
+				busyRef.current = true;
+				if (mountedRef.current) setPending(key || "busy");
+				return true;
+			}
+			function finish() {
+				busyRef.current = false;
+				if (mountedRef.current) setPending("");
+			}
+			return { pending: pending, start: start, finish: finish };
 		}
 
 		function request(path, options) {
@@ -217,7 +440,7 @@
 			if (!props.error) return null;
 			return h(
 				"div",
-				{ className: "q-banner q-banner-danger q-wrap" },
+				{ className: "q-banner q-banner-danger q-wrap", role: "alert" },
 				props.error,
 			);
 		}
@@ -227,6 +450,60 @@
 				"div",
 				{ className: "q-empty" },
 				props.children || "No records yet.",
+			);
+		}
+
+		function DataErrors(props) {
+			var sources = props.sources || [];
+			var items = [];
+			sources.forEach(function (pair) {
+				var name = pair[0];
+				var src = pair[1];
+				if (!src || !src.error) return;
+				items.push(
+					h(ErrorLine, {
+						key: name,
+						error:
+							name +
+							(src.stale
+								? " refresh failed (showing last known snapshot): "
+								: " unavailable: ") +
+							errorMessage(src.error),
+					}),
+				);
+			});
+			if (!items.length) return null;
+			return h("div", { className: "q-stack" }, items);
+		}
+
+		function StaleBadge(props) {
+			if (!props.stale) return null;
+			return h(
+				"span",
+				{
+					className: "q-badge q-badge-warn",
+					title: "Refresh failed; showing last known data.",
+				},
+				"stale",
+			);
+		}
+
+		function EmptyState(props) {
+			var source = props.source;
+			if (source && (source.data === null || source.data === undefined)) {
+				if (source.loading)
+					return h(Empty, null, props.loadingText || "Loading...");
+				if (source.error)
+					return h(
+						Empty,
+						null,
+						props.errorText || "Unavailable — refresh failed.",
+					);
+			}
+			return h(
+				Empty,
+				null,
+				props.emptyText || props.children || "No records yet.",
 			);
 		}
 
@@ -250,11 +527,13 @@
 		}
 
 		function Progress(props) {
-			var target = Number(props.target) || 1;
-			var value = Math.max(
-				0,
-				Math.min(100, (Number(props.value) / target) * 100),
-			);
+			var valueNum = finiteNumber(props.value);
+			var targetNum = finiteNumber(props.target);
+			var value = 0;
+			if (targetNum === null || targetNum <= 0) targetNum = 1;
+			if (valueNum !== null) {
+				value = Math.max(0, Math.min(100, (valueNum / targetNum) * 100));
+			}
 			return h(
 				"div",
 				{ className: "q-progress", title: props.title || "" },
@@ -266,13 +545,45 @@
 		}
 
 		function GateSummary(props) {
-			var gate = props.gate || {};
-			var metrics = gate.metrics || {};
-			var reasons = gate.reasons || [];
-			var sources = gate.sources || {};
+			var gate = props.gate;
+			var loaded = gate !== null && gate !== undefined;
+			var data = gate || {};
+			var metrics = data.metrics || {};
+			var reasons = data.reasons || [];
+			var sources = data.sources || {};
+			var loading = props.loading;
+			var error = props.error;
+			var stale = props.stale;
+			var passed;
+			var progress;
+			var target;
+			var tone;
+			if (!loaded) {
+				if (loading) return h(Empty, null, "Loading gate verdict...");
+				if (error)
+					return h(ErrorLine, {
+						error: "Gate verdict unavailable: " + errorMessage(error),
+					});
+				return h(Empty, null, "No gate verdict available yet.");
+			}
+			passed = data.pass === true;
+			progress =
+				data.progress !== undefined && data.progress !== null
+					? data.progress
+					: metrics.n;
+			target =
+				data.target !== undefined && data.target !== null ? data.target : null;
+			tone = passed ? "q-badge-pos" : "q-badge-neg";
 			return h(
 				"div",
 				{ className: "q-stack" },
+				error
+					? h(ErrorLine, {
+							error:
+								"Gate verdict refresh failed (showing last known snapshot): " +
+								errorMessage(error),
+						})
+					: null,
 				h(
 					"div",
 					{ className: "q-row" },
@@ -281,20 +592,16 @@
 						{ className: "q-row-tight" },
 						h(
 							"span",
-							{
-								className: cls(
-									"q-badge",
-									gate.pass ? "q-badge-pos" : "q-badge-neg",
-								),
-							},
-							gate.pass ? "GATE PASS" : "GATE FAIL",
+							{ className: cls("q-badge", tone) },
+							passed ? "GATE PASS" : "GATE FAIL",
 						),
+						h(StaleBadge, { stale: stale }),
 						h(
 							"span",
 							{ className: "q-muted q-small" },
-							num(gate.progress || metrics.n || 0, 0) +
+							num(progress, 0) +
 								" / " +
-								num(gate.target || 200, 0) +
+								(target !== null ? num(target, 0) : "-") +
 								" samples",
 						),
 					),
@@ -302,40 +609,50 @@
 						"span",
 						{ className: "q-muted q-small" },
 						"sources: hist " +
-							(sources.historical_paper || 0) +
+							num(sources.historical_paper, 0) +
 							" | paper " +
-							(sources.paper || 0) +
+							num(sources.paper, 0) +
 							" | live " +
-							(sources.live || 0),
+							num(sources.live, 0),
 					),
 				),
 				h(Progress, {
-					value: gate.progress || metrics.n || 0,
-					target: gate.target || 200,
-					pass: gate.pass,
+					value: progress,
+					target: target !== null ? target : progress,
+					pass: passed,
 				}),
 				h(
 					"div",
 					{ className: "q-kpi-grid" },
 					h(Kpi, {
 						label: "Expectancy",
-						value: signed(metrics.expectancy_r, 4) + "R",
-						tone: metrics.expectancy_r > 0 ? "q-pos" : "q-neg",
+						value: withUnit(signed(metrics.expectancy_r, 4), "R"),
+						tone: toneFor(metrics.expectancy_r),
 					}),
 					h(Kpi, {
 						label: "Profit factor",
 						value: num(metrics.profit_factor, 2),
-						tone: metrics.profit_factor >= 1.15 ? "q-pos" : "q-warn",
+						tone:
+							finiteNumber(metrics.profit_factor) === null
+								? ""
+								: Number(metrics.profit_factor) >= 1.15
+									? "q-pos"
+									: "q-warn",
 					}),
 					h(Kpi, {
 						label: "Max DD",
-						value: num(metrics.max_drawdown_r, 2) + "R",
-						tone: metrics.max_drawdown_r <= 18 ? "q-pos" : "q-neg",
+						value: withUnit(num(metrics.max_drawdown_r, 2), "R"),
+						tone:
+							finiteNumber(metrics.max_drawdown_r) === null
+								? ""
+								: Number(metrics.max_drawdown_r) <= 18
+									? "q-pos"
+									: "q-neg",
 					}),
 					h(Kpi, {
 						label: "Last 50",
-						value: signed(metrics.last50_expectancy_r, 4) + "R",
-						tone: metrics.last50_expectancy_r >= 0 ? "q-pos" : "q-neg",
+						value: withUnit(signed(metrics.last50_expectancy_r, 4), "R"),
+						tone: toneFor(metrics.last50_expectancy_r),
 					}),
 				),
 				reasons.length
@@ -353,47 +670,73 @@
 					: h(
 							"div",
 							{ className: "q-muted q-small" },
-							"All deterministic gate checks passed.",
+							passed
+								? stale || error
+									? "Last known snapshot passed; refresh failed so the verdict may be stale."
+									: "All deterministic gate checks passed."
+								: "Gate checks have not passed.",
 						),
 			);
 		}
 
 		function linePoints(values, width, height) {
-			if (!values.length) return { line: "", area: "", min: 0, max: 0 };
-			var min = Math.min.apply(null, values);
-			var max = Math.max.apply(null, values);
-			if (min === max) max = min + 1;
+			var series = (values || []).map(finiteNumber).filter(function (v) {
+				return v !== null;
+			});
+			if (!series.length)
+				return { line: "", area: "", min: 0, max: 0, points: [] };
+			var safeWidth = finiteNumber(width);
+			var safeHeight = finiteNumber(height);
+			var min = Math.min.apply(null, series);
+			var max = Math.max.apply(null, series);
 			var pad = 4;
-			var points = values.map(function (v, idx) {
+			var range = max - min;
+			var points;
+			var line;
+			var area;
+			if (safeWidth === null || safeWidth <= 0) safeWidth = 720;
+			if (safeHeight === null || safeHeight <= 0) safeHeight = 190;
+			points = series.map(function (v, idx) {
 				var x =
-					values.length === 1
-						? width / 2
-						: pad + (idx / (values.length - 1)) * (width - pad * 2);
-				var y = height - pad - ((v - min) / (max - min)) * (height - pad * 2);
+					series.length === 1
+						? safeWidth / 2
+						: pad + (idx / (series.length - 1)) * (safeWidth - pad * 2);
+				var y =
+					range === 0
+						? safeHeight / 2
+						: safeHeight - pad - ((v - min) / range) * (safeHeight - pad * 2);
 				return [Number(x.toFixed(2)), Number(y.toFixed(2))];
 			});
-			var line = points
+			line = points
 				.map(function (p, idx) {
 					return (idx ? "L" : "M") + p[0] + " " + p[1];
 				})
 				.join(" ");
-			var area =
-				line +
-				" L " +
-				points[points.length - 1][0] +
-				" " +
-				(height - pad) +
-				" L " +
-				points[0][0] +
-				" " +
-				(height - pad) +
-				" Z";
-			return { line: line, area: area, min: min, max: max };
+			area =
+				series.length > 1
+					? line +
+						" L " +
+						points[points.length - 1][0] +
+						" " +
+						(safeHeight - pad) +
+						" L " +
+						points[0][0] +
+						" " +
+						(safeHeight - pad) +
+						" Z"
+					: "";
+			return {
+				line: line,
+				area: area,
+				min: min,
+				max: max,
+				points: points,
+			};
 		}
 
 		function LineChart(props) {
-			var values = (props.values || []).map(Number).filter(function (v) {
-				return isFinite(v);
+			var values = (props.values || []).map(finiteNumber).filter(function (v) {
+				return v !== null;
 			});
 			if (!values.length)
 				return h(Empty, null, props.empty || "No chart series yet.");
@@ -425,8 +768,20 @@
 						x2: width,
 						y2: 4,
 					}),
-					h("path", { className: "q-chart-area", d: chart.area }),
-					h("path", { className: "q-chart-line", d: chart.line }),
+					chart.area
+						? h("path", { className: "q-chart-area", d: chart.area })
+						: null,
+					values.length > 1
+						? h("path", { className: "q-chart-line", d: chart.line })
+						: null,
+					values.length === 1
+						? h("circle", {
+								className: "q-chart-dot",
+								cx: chart.points[0][0],
+								cy: chart.points[0][1],
+								r: 4,
+							})
+						: null,
 				),
 				h(
 					"div",
@@ -440,7 +795,8 @@
 
 		function Histogram(props) {
 			var values = props.values || [];
-			if (!values.length) return h(Empty, null, "No R samples yet.");
+			if (!values.length)
+				return h(Empty, null, props.empty || "No R samples yet.");
 			var buckets = [
 				{ label: "<-1R", lo: -Infinity, hi: -1 },
 				{ label: "-1..0", lo: -1, hi: 0 },
@@ -515,50 +871,94 @@
 			var cycles = useJson("/cycles", props.rev);
 			var pending = useJson("/rsi-pending?min_sample=15", props.rev);
 			var equity = useJson("/equity-curve", props.rev);
+			var metrics = useJson("/metrics", props.rev);
 			var st = state.data || {};
 			var sm = summary.data || {};
 			var s = settings.data || {};
+			var m = metrics.data || {};
+			var lastBarAt = m.last_bar_at || st.last_bar_at;
 			var slotList = (slots.data && slots.data.slots) || [];
 			var cyc = (cycles.data && cycles.data.cycles) || [];
 			var eqPoints = (equity.data && equity.data.points) || [];
+			var pendingStatus =
+				pending.data !== null && pending.data !== undefined
+					? pending.data.pending
+						? "PENDING"
+						: pending.data.reason || "collecting"
+					: pending.error
+						? "unavailable (refresh failed)"
+						: pending.loading
+							? "loading..."
+							: "unavailable";
+			var cyclesStatus =
+				cycles.data !== null && cycles.data !== undefined
+					? String(cyc.length)
+					: cycles.error
+						? "unavailable"
+						: cycles.loading
+							? "loading..."
+							: "-";
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: state.error || settings.error }),
+				h(DataErrors, {
+					sources: [
+						["State", state],
+						["Settings", settings],
+						["Summary", summary],
+						["Slots", slots],
+						["RSI cycles", cycles],
+						["RSI pending", pending],
+						["Equity", equity],
+						["Metrics", metrics],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-kpi-grid" },
 					h(Kpi, {
 						label: "Account equity",
 						value: num(st.equity, 2),
-						sub: "Day PnL " + signed(st.day_pnl, 2),
-						tone: Number(st.day_pnl) >= 0 ? "q-pos" : "q-neg",
+						sub: state.data
+							? "Day PnL " + signed(st.day_pnl, 2)
+							: "State unavailable",
+						tone: toneFor(st.day_pnl),
 					}),
 					h(Kpi, {
 						label: "Open positions",
-						value: num(st.open_positions || 0, 0),
-						sub: "Live workspace " + (st.live_workspace_id || "none"),
+						value: num(st.open_positions, 0),
+						sub: state.data
+							? "Live workspace " + (st.live_workspace_id || "none")
+							: "State unavailable",
 					}),
 					h(Kpi, {
 						label: "Closed trades",
-						value: num(sm.trades || 0, 0),
-						sub: "Win rate " + pct(sm.win_rate, 1),
+						value: num(sm.trades, 0),
+						sub: summary.data
+							? "Win rate " + pct(sm.win_rate, 1)
+							: "Summary unavailable",
 					}),
 					h(Kpi, {
 						label: "Expectancy",
-						value: signed(sm.expectancy_r, 4) + "R",
-						sub: "Net PnL " + signed(sm.net_pnl, 2),
-						tone: Number(sm.expectancy_r) >= 0 ? "q-pos" : "q-neg",
+						value: withUnit(signed(sm.expectancy_r, 4), "R"),
+						sub: summary.data
+							? "Net PnL " + signed(sm.net_pnl, 2)
+							: "Summary unavailable",
+						tone: toneFor(sm.expectancy_r),
 					}),
 					h(Kpi, {
 						label: "Execution mode",
-						value: String(s.execution_mode || "auto"),
-						sub: s.allow_live ? "Live orders enabled" : "Live orders locked",
+						value: settings.data ? orDash(s.execution_mode) : "-",
+						sub: settings.data
+							? s.allow_live
+								? "Live orders enabled"
+								: "Live orders locked"
+							: "Settings unavailable",
 					}),
 					h(Kpi, {
 						label: "Bar freshness",
-						value: age(st.last_bar_at),
-						sub: "UTC " + shortTime(st.last_bar_at),
+						value: lastBarAt ? age(lastBarAt) : "-",
+						sub: lastBarAt ? "UTC " + shortTime(lastBarAt) : "No bar timestamp",
 					}),
 				),
 				h(
@@ -584,7 +984,12 @@
 									"Strategy lab",
 								),
 							},
-							h(GateSummary, { gate: gate.data || {} }),
+							h(GateSummary, {
+								gate: gate.data,
+								loading: gate.loading,
+								error: gate.error,
+								stale: gate.stale,
+							}),
 						),
 						h(
 							Card,
@@ -672,11 +1077,13 @@
 											),
 										),
 									)
-								: h(
-										Empty,
-										null,
-										"No paper or live slots yet. The optimizer seeds canonical drafts automatically.",
-									),
+								: h(EmptyState, {
+										source: slots,
+										loadingText: "Loading instrument slots...",
+										errorText: "Instrument slots unavailable (refresh failed).",
+										emptyText:
+											"No paper or live slots yet. The optimizer seeds canonical drafts automatically.",
+									}),
 						),
 						h(
 							Card,
@@ -684,13 +1091,20 @@
 								title: "Equity curve",
 								sub: "Live workspace cumulative equity from closed trades.",
 							},
-							h(LineChart, {
-								values: eqPoints.map(function (p) {
-									return p.equity;
-								}),
-								label: "equity curve",
-								empty: "No live equity points yet.",
-							}),
+							equity.data
+								? h(LineChart, {
+										values: eqPoints.map(function (p) {
+											return p.equity;
+										}),
+										label: "equity curve",
+										empty: "No live equity points yet.",
+									})
+								: h(EmptyState, {
+										source: equity,
+										loadingText: "Loading equity curve...",
+										errorText: "Equity curve unavailable (refresh failed).",
+										emptyText: "No live equity points yet.",
+									}),
 						),
 					),
 					h(
@@ -704,13 +1118,8 @@
 							},
 							h(Kv, {
 								items: [
-									[
-										"Status",
-										pending.data && pending.data.pending
-											? "PENDING"
-											: (pending.data && pending.data.reason) || "collecting",
-									],
-									["RSI cycles", String(cyc.length)],
+									["Status", pendingStatus],
+									["RSI cycles", cyclesStatus],
 									[
 										"Latest outcome",
 										cyc.length ? String(cyc[0].outcome || "-") : "-",
@@ -734,27 +1143,41 @@
 						),
 						h(
 							Card,
-							{ title: "Risk profile", sub: String(s.profile || "custom") },
+							{
+								title: "Risk profile",
+								sub: settings.data
+									? String(s.profile || "custom")
+									: "Settings unavailable",
+							},
 							h(Kv, {
 								items: [
 									["Max risk / trade", pct(s.max_risk_pct, 2)],
 									["Daily DD ceiling", pct(s.daily_dd_pct, 2)],
 									["Weekly DD ceiling", pct(s.weekly_dd_pct, 2)],
 									["Kill switch DD", pct(s.kill_dd_pct, 2)],
-									["Max positions", String(s.max_positions || 1)],
+									[
+										"Max positions",
+										s.max_positions !== undefined && s.max_positions !== null
+											? String(s.max_positions)
+											: "-",
+									],
 									[
 										"Gate target",
-										String(s.gate_target_trades || 200) + " trades",
+										s.gate_target_trades !== undefined &&
+										s.gate_target_trades !== null
+											? String(s.gate_target_trades) + " trades"
+											: "-",
 									],
 									[
 										"Gate thresholds",
-										"E >= " +
-											(s.gate_min_expectancy_r || 0) +
-											"R, PF >= " +
-											(s.gate_min_profit_factor || 0) +
-											", DD <= " +
-											(s.gate_max_drawdown_r || 0) +
-											"R",
+										settings.data
+											? "E >= " +
+												withUnit(num(s.gate_min_expectancy_r, 4), "R") +
+												", PF >= " +
+												num(s.gate_min_profit_factor, 2) +
+												", DD <= " +
+												withUnit(num(s.gate_max_drawdown_r, 2), "R")
+											: "-",
 									],
 								],
 							}),
@@ -774,10 +1197,26 @@
 							{ title: "System state" },
 							h(Kv, {
 								items: [
-									["Halted", st.halted ? "YES" : "NO"],
-									["Live workspace", st.live_workspace_id || "none"],
-									["Paused", st.paused ? "YES" : "NO"],
-									["Gate target", String(st.gate_target || 200)],
+									[
+										"Halted",
+										state.data ? (st.halted ? "YES" : "NO") : "UNKNOWN",
+									],
+									[
+										"Live workspace",
+										state.data ? st.live_workspace_id || "none" : "UNKNOWN",
+									],
+									[
+										"Paused",
+										state.data ? (st.paused ? "YES" : "NO") : "UNKNOWN",
+									],
+									[
+										"Gate target",
+										state.data &&
+										st.gate_target !== undefined &&
+										st.gate_target !== null
+											? String(st.gate_target)
+											: "-",
+									],
 								],
 							}),
 						),
@@ -861,39 +1300,65 @@
 			var tests =
 				replay.data && replay.data.replay_tests ? replay.data.replay_tests : [];
 			var liveTests = tests.filter(function (t) {
-				return t.status === "passed" || t.status === "failed";
+				return (
+					t.status === "passed" ||
+					t.status === "failed" ||
+					t.status === "timeout"
+				);
 			});
+			var hasSlotOrTradeData = slots.data !== null || trades.data !== null;
+			var chartEmpty = hasSlotOrTradeData
+				? slots.error || trades.error
+					? "R distribution unavailable (refresh failed)."
+					: "No R samples yet."
+				: slots.error || trades.error
+					? "R distribution unavailable (refresh failed)."
+					: "Loading R distribution...";
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: slots.error || trades.error }),
+				h(DataErrors, {
+					sources: [
+						["Slots", slots],
+						["Trades", trades],
+						["Equity", equity],
+						["Summary", summary],
+						["Paper tracks", paper],
+						["Replay tests", replay],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-kpi-grid" },
 					h(Kpi, {
 						label: "Closed trades (live ledger)",
-						value: num(summaryData.trades || 0, 0),
+						value: summary.data ? num(summaryData.trades, 0) : "-",
 					}),
-					h(Kpi, { label: "Win rate", value: pct(summaryData.win_rate, 1) }),
+					h(Kpi, {
+						label: "Win rate",
+						value: summary.data ? pct(summaryData.win_rate, 1) : "-",
+					}),
 					h(Kpi, {
 						label: "Expectancy",
-						value: signed(summaryData.expectancy_r, 4) + "R",
-						tone: Number(summaryData.expectancy_r) >= 0 ? "q-pos" : "q-neg",
+						value: summary.data
+							? withUnit(signed(summaryData.expectancy_r, 4), "R")
+							: "-",
+						tone: toneFor(summaryData.expectancy_r),
 					}),
 					h(Kpi, {
 						label: "Net PnL",
-						value: signed(summaryData.net_pnl, 2),
-						tone: Number(summaryData.net_pnl) >= 0 ? "q-pos" : "q-neg",
+						value: summary.data ? signed(summaryData.net_pnl, 2) : "-",
+						tone: toneFor(summaryData.net_pnl),
 					}),
 					h(Kpi, {
 						label: "Paper tracks",
-						value: num(tracks.length, 0),
-						sub: "Shadow execution",
+						value: paper.data ? num(tracks.length, 0) : "-",
+						sub: paper.data ? "Shadow execution" : "Paper tracks unavailable",
 					}),
 					h(Kpi, {
 						label: "Replay tests settled",
-						value: num(liveTests.length, 0),
-						sub: "Historical gate runs",
+						value: replay.data ? num(liveTests.length, 0) : "-",
+						sub: replay.data ? "Historical gate runs" : "Replay unavailable",
 					}),
 				),
 				h(
@@ -905,12 +1370,19 @@
 							title: "Equity curve",
 							sub: "Live workspace mark-to-market from closed trades.",
 						},
-						h(LineChart, {
-							values: eqPoints.map(function (p) {
-								return p.equity;
-							}),
-							label: "live equity",
-						}),
+						equity.data
+							? h(LineChart, {
+									values: eqPoints.map(function (p) {
+										return p.equity;
+									}),
+									label: "live equity",
+								})
+							: h(EmptyState, {
+									source: equity,
+									loadingText: "Loading equity curve...",
+									errorText: "Equity curve unavailable (refresh failed).",
+									emptyText: "No live equity points yet.",
+								}),
 					),
 					h(
 						Card,
@@ -918,7 +1390,21 @@
 							title: "Cumulative R curve",
 							sub: "R samples from active slots (or live trades when slots are empty).",
 						},
-						h(LineChart, { values: cumulative, label: "cumulative R" }),
+						hasSlotOrTradeData
+							? h(LineChart, {
+									values: cumulative,
+									label: "cumulative R",
+									empty:
+										slots.error || trades.error
+											? "Cumulative R unavailable (refresh failed)."
+											: "No R samples yet.",
+								})
+							: h(EmptyState, {
+									source: slots.error ? slots : trades,
+									loadingText: "Loading cumulative R curve...",
+									errorText: "Cumulative R unavailable (refresh failed).",
+									emptyText: "No R samples yet.",
+								}),
 					),
 				),
 				h(
@@ -930,7 +1416,7 @@
 							title: "R distribution",
 							sub: "Histogram of closed-trade R multiples.",
 						},
-						h(Histogram, { values: chartRs }),
+						h(Histogram, { values: chartRs, empty: chartEmpty }),
 					),
 					h(
 						Card,
@@ -990,7 +1476,13 @@
 										),
 									),
 								)
-							: h(Empty),
+							: h(EmptyState, {
+									source: slots,
+									loadingText: "Loading slot performance...",
+									errorText:
+										"Per-slot performance unavailable (refresh failed).",
+									emptyText: "No active slots yet.",
+								}),
 					),
 				),
 				h(
@@ -1047,7 +1539,7 @@
 													String(ws.instrument || ws.symbol || "-"),
 												),
 												h("td", null, statusBadge(t.status)),
-												h("td", { className: "q-num" }, String(m.n || 0)),
+												h("td", { className: "q-num" }, num(m.n, 0)),
 												h(
 													"td",
 													{ className: "q-num" },
@@ -1073,7 +1565,12 @@
 									),
 								),
 							)
-						: h(Empty, null, "No settled historical replay runs yet."),
+						: h(EmptyState, {
+								source: replay,
+								loadingText: "Loading replay tests...",
+								errorText: "Replay history unavailable (refresh failed).",
+								emptyText: "No settled historical replay runs yet.",
+							}),
 				),
 			);
 		}
@@ -1083,12 +1580,22 @@
 			var replay = useJson("/replay-tests", props.rev);
 			var symbols = useJson("/canonical-symbols", props.rev);
 			var settings = useJson("/settings", props.rev);
+			var pendingState = usePending();
+			var pending = pendingState.pending;
 			var [selectedId, setSelectedId] = React.useState(0);
-			var gatePath = selectedId ? "/gate?workspace_id=" + selectedId : "/gate";
-			var gate = useJson(gatePath, props.rev);
 			var [showCreate, setShowCreate] = React.useState(false);
 			var [windowEdit, setWindowEdit] = React.useState(null);
 			var list = (workspaces.data && workspaces.data.workspaces) || [];
+			var selectedInList =
+				selectedId > 0 &&
+				list.some(function (ws) {
+					return ws.id === selectedId;
+				});
+			var effectiveSelectedId = selectedInList ? selectedId : 0;
+			var gatePath = effectiveSelectedId
+				? "/gate?workspace_id=" + effectiveSelectedId
+				: "/gate";
+			var gate = useJson(gatePath, props.rev);
 			var tests = (replay.data && replay.data.replay_tests) || [];
 			var byWorkspace = {};
 			tests.forEach(function (t) {
@@ -1098,6 +1605,28 @@
 			((symbols.data && symbols.data.symbols) || []).forEach(function (s) {
 				symbolMap[s.canonical] = s;
 			});
+			React.useEffect(
+				function () {
+					if (workspaces.data && selectedId > 0 && !selectedInList) {
+						setSelectedId(0);
+					}
+				},
+				[workspaces.data, selectedId, selectedInList],
+			);
+			React.useEffect(
+				function () {
+					if (
+						workspaces.data &&
+						windowEdit &&
+						!list.some(function (ws) {
+							return ws.id === windowEdit.id;
+						})
+					) {
+						setWindowEdit(null);
+					}
+				},
+				[workspaces.data, windowEdit],
+			);
 			var defaultDraft = {
 				name: "",
 				instrument: "XAUUSD",
@@ -1111,9 +1640,10 @@
 				params: "{}",
 			};
 			var [draft, setDraft] = React.useState(defaultDraft);
+			var [draftDirty, setDraftDirty] = React.useState(false);
 			React.useEffect(
 				function () {
-					if (settings.data && !draft.dd) {
+					if (settings.data && !draftDirty) {
 						setDraft(function (prev) {
 							return Object.assign({}, prev, {
 								dd: String(settings.data.daily_dd_pct || 3),
@@ -1121,10 +1651,11 @@
 						});
 					}
 				},
-				[settings.data],
+				[settings.data, draftDirty],
 			);
 
 			function updateDraft(key, value) {
+				setDraftDirty(true);
 				setDraft(function (prev) {
 					return Object.assign({}, prev, { [key]: value });
 				});
@@ -1132,14 +1663,16 @@
 
 			function createDraft() {
 				var params;
+				var symbolInfo;
+				var body;
 				try {
 					params = draft.params.trim() ? JSON.parse(draft.params) : {};
 				} catch (err) {
 					props.notify("Params must be valid JSON: " + String(err), "error");
 					return;
 				}
-				var symbolInfo = symbolMap[draft.instrument] || {};
-				var body = {
+				symbolInfo = symbolMap[draft.instrument] || {};
+				body = {
 					name:
 						draft.name.trim() ||
 						"dashboard-" +
@@ -1160,43 +1693,78 @@
 						params: params,
 					},
 				};
+				if (!pendingState.start("create")) return;
 				post("/workspaces", body)
 					.then(function (res) {
+						pendingState.finish();
 						props.notify(
 							"Draft #" + res.id + " created; historical replay is running.",
 							"ok",
 						);
 						setShowCreate(false);
 						setDraft(defaultDraft);
+						setDraftDirty(false);
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify("Create failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify("Create failed: " + errorMessage(err), "error");
 					});
 			}
 
-			function act(label, fn) {
+			function runAction(key, fn, options) {
+				var opts = options || {};
+				if (!pendingState.start(key)) return;
 				fn()
-					.then(function () {
-						props.notify(label + " complete.", "ok");
+					.then(function (res) {
+						pendingState.finish();
+						props.notify(
+							opts.success ||
+								(opts.label ? opts.label + " complete." : "Action complete."),
+							"ok",
+						);
+						if (opts.onSuccess) opts.onSuccess(res);
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify(label + " failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify(
+							(opts.failure ||
+								(opts.label ? opts.label + " failed" : "Action failed")) +
+								": " +
+								errorMessage(err),
+							"error",
+						);
 					});
 			}
 
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: workspaces.error || replay.error }),
+				h(DataErrors, {
+					sources: [
+						["Workspaces", workspaces],
+						["Replay tests", replay],
+						["Canonical symbols", symbols],
+						["Settings", settings],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-row" },
 					h(
 						"div",
 						{ className: "q-row-tight" },
-						h("span", { className: "q-badge" }, list.length + " workspaces"),
+						h(
+							"span",
+							{ className: "q-badge" },
+							workspaces.data
+								? list.length + " workspaces"
+								: workspaces.error
+									? "workspaces unavailable"
+									: "loading workspaces...",
+						),
+						h(StaleBadge, { stale: workspaces.stale }),
 						h(
 							"span",
 							{ className: "q-muted q-small" },
@@ -1389,8 +1957,9 @@
 									{
 										className: "q-button q-button-primary",
 										onClick: createDraft,
+										disabled: pending !== "",
 									},
-									"Create draft",
+									pending === "create" ? "Creating..." : "Create draft",
 								),
 							),
 						)
@@ -1483,11 +2052,14 @@
 																	"n=" +
 																		num(test.metrics && test.metrics.n, 0) +
 																		" E=" +
-																		signed(
-																			test.metrics && test.metrics.expectancy_r,
-																			3,
-																		) +
-																		"R",
+																		withUnit(
+																			signed(
+																				test.metrics &&
+																					test.metrics.expectancy_r,
+																				3,
+																			),
+																			"R",
+																		),
 																),
 															)
 														: h("span", { className: "q-muted q-small" }, "-"),
@@ -1526,13 +2098,36 @@
 																	{
 																		className:
 																			"q-button q-button-sm q-button-primary",
+																		disabled: pending !== "",
 																		onClick: function () {
-																			act("Activate", function () {
-																				return post(
-																					"/workspaces/" + ws.id + "/activate",
-																					{},
-																				);
-																			});
+																			if (
+																				!confirmAction(
+																					"Activate workspace #" +
+																						ws.id +
+																						" as the single live workspace? The account must be flat (no open positions or pending intents). Activation will be refused if not flat and never closes positions automatically.",
+																				)
+																			)
+																				return;
+																			runAction(
+																				"activate-" + ws.id,
+																				function () {
+																					return post(
+																						"/workspaces/" +
+																							ws.id +
+																							"/activate",
+																						{},
+																					);
+																				},
+																				{
+																					label: "Activate",
+																					success:
+																						"Workspace #" +
+																						ws.id +
+																						" is now live.",
+																					failure:
+																						"Activation refused (positions were not closed)",
+																				},
+																			);
 																		},
 																	},
 																	"Activate",
@@ -1556,13 +2151,22 @@
 															"button",
 															{
 																className: "q-button q-button-sm",
+																disabled: pending !== "",
 																onClick: function () {
-																	act("Clone", function () {
-																		return post(
-																			"/workspaces/" + ws.id + "/clone",
-																			{},
-																		);
-																	});
+																	runAction(
+																		"clone-" + ws.id,
+																		function () {
+																			return post(
+																				"/workspaces/" + ws.id + "/clone",
+																				{},
+																			);
+																		},
+																		{
+																			label: "Clone",
+																			success:
+																				"Workspace #" + ws.id + " cloned.",
+																		},
+																	);
 																},
 															},
 															"Clone",
@@ -1573,10 +2177,38 @@
 																	{
 																		className:
 																			"q-button q-button-sm q-button-danger",
+																		disabled: pending !== "",
 																		onClick: function () {
-																			act("Delete", function () {
-																				return del("/workspaces/" + ws.id);
-																			});
+																			if (
+																				!confirmAction(
+																					"Delete workspace #" +
+																						ws.id +
+																						" (" +
+																						(ws.name || "unnamed") +
+																						")? This cannot be undone.",
+																				)
+																			)
+																				return;
+																			runAction(
+																				"delete-" + ws.id,
+																				function () {
+																					return del("/workspaces/" + ws.id);
+																				},
+																				{
+																					label: "Delete",
+																					success:
+																						"Workspace #" + ws.id + " deleted.",
+																					onSuccess: function () {
+																						if (selectedId === ws.id)
+																							setSelectedId(0);
+																						if (
+																							windowEdit &&
+																							windowEdit.id === ws.id
+																						)
+																							setWindowEdit(null);
+																					},
+																				},
+																			);
 																		},
 																	},
 																	"Delete",
@@ -1589,17 +2221,19 @@
 									),
 								),
 							)
-						: h(
-								Empty,
-								null,
-								"No workspaces yet. The optimizer creates canonical drafts after bars finish backfilling.",
-							),
+						: h(EmptyState, {
+								source: workspaces,
+								loadingText: "Loading workspaces...",
+								errorText: "Workspaces unavailable (refresh failed).",
+								emptyText:
+									"No workspaces yet. The optimizer creates canonical drafts after bars finish backfilling.",
+							}),
 				),
-				selectedId
+				effectiveSelectedId
 					? h(
 							Card,
 							{
-								title: "Gate detail: workspace #" + selectedId,
+								title: "Gate detail: workspace #" + effectiveSelectedId,
 								actions: h(
 									"button",
 									{
@@ -1611,7 +2245,12 @@
 									"Clear selection",
 								),
 							},
-							h(GateSummary, { gate: gate.data || {} }),
+							h(GateSummary, {
+								gate: gate.data,
+								loading: gate.loading,
+								error: gate.error,
+								stale: gate.stale,
+							}),
 						)
 					: h(
 							Card,
@@ -1619,7 +2258,12 @@
 								title: "Live gate",
 								sub: "Select a workspace above to inspect another slot.",
 							},
-							h(GateSummary, { gate: gate.data || {} }),
+							h(GateSummary, {
+								gate: gate.data,
+								loading: gate.loading,
+								error: gate.error,
+								stale: gate.stale,
+							}),
 						),
 				windowEdit
 					? h(
@@ -1685,6 +2329,7 @@
 										"button",
 										{
 											className: "q-button",
+											disabled: pending === "window-" + windowEdit.id,
 											onClick: function () {
 												setWindowEdit(null);
 											},
@@ -1695,17 +2340,39 @@
 										"button",
 										{
 											className: "q-button q-button-primary",
+											disabled: pending === "window-" + windowEdit.id,
 											onClick: function () {
-												act("Trade window update", function () {
-													return post(
-														"/workspaces/" + windowEdit.id + "/trade-window",
-														{
-															session_start_utc: windowEdit.start,
-															session_end_utc: windowEdit.end,
+												if (
+													!confirmAction(
+														"Save UTC session window " +
+															windowEdit.start +
+															" to " +
+															windowEdit.end +
+															" for workspace #" +
+															windowEdit.id +
+															"? This changes the live trading schedule.",
+													)
+												)
+													return;
+												runAction(
+													"window-" + windowEdit.id,
+													function () {
+														return post(
+															"/workspaces/" + windowEdit.id + "/trade-window",
+															{
+																session_start_utc: windowEdit.start,
+																session_end_utc: windowEdit.end,
+															},
+														);
+													},
+													{
+														label: "Trade window update",
+														success: "Trade window updated.",
+														onSuccess: function () {
+															setWindowEdit(null);
 														},
-													);
-												});
-												setWindowEdit(null);
+													},
+												);
 											},
 										},
 										"Save window",
@@ -1718,7 +2385,8 @@
 		}
 
 		function offsetLabel(seconds) {
-			var n = Number(seconds) || 0;
+			var n = finiteNumber(seconds);
+			if (n === null) return "-";
 			var sign = n < 0 ? "-" : "+";
 			var abs = Math.abs(n);
 			var hours = Math.floor(abs / 3600);
@@ -1728,14 +2396,89 @@
 			);
 		}
 
+		function brokerFormFrom(settings) {
+			var s = settings || {};
+			return {
+				trading_mode: s.trading_mode || "NORMAL",
+				tz_offset_hours: String(Number(s.tz_offset_seconds || 0) / 3600),
+				tz_dst_zone: s.tz_dst_zone || "",
+			};
+		}
+
+		function detectedOffsetPatch(broker, form) {
+			var detected = broker ? broker.detected_offset_seconds : null;
+			var settings = (broker && broker.settings) || {};
+			var current = form || {};
+			var detectedNum = finiteNumber(detected);
+			var effectiveNum = finiteNumber(
+				broker ? broker.effective_offset_seconds : null,
+			);
+			var baseNum = finiteNumber(settings.tz_offset_seconds);
+			var serverZone = String(settings.tz_dst_zone || "").trim();
+			var formZone = String(current.tz_dst_zone || "").trim();
+			var dstShift = 0;
+			if (detected === null || detected === undefined)
+				return { error: "No fresh broker clock detected yet." };
+			if (detectedNum === null)
+				return { error: "Detected broker offset is invalid." };
+			if (effectiveNum !== null && detectedNum === effectiveNum) {
+				if (serverZone && baseNum !== null) {
+					dstShift = effectiveNum - baseNum;
+					if (dstShift < 0) dstShift = 0;
+					return {
+						tz_offset_hours: String((detectedNum - dstShift) / 3600),
+						tz_dst_zone: serverZone,
+						message:
+							"Detected offset " +
+							offsetLabel(detectedNum) +
+							" matches effective offset; kept standard " +
+							offsetLabel(detectedNum - dstShift) +
+							" with DST zone " +
+							serverZone +
+							".",
+					};
+				}
+				if (formZone) {
+					return {
+						unchanged: true,
+						message:
+							"Detected offset matches effective offset while a DST zone is set; left offset and zone unchanged to avoid double-counting DST.",
+					};
+				}
+				return {
+					tz_offset_hours: String(detectedNum / 3600),
+					tz_dst_zone: "",
+					message:
+						"Detected offset " +
+						offsetLabel(detectedNum) +
+						" applied as fixed offset.",
+				};
+			}
+			return {
+				tz_offset_hours: String(detectedNum / 3600),
+				tz_dst_zone: "",
+				message:
+					"Detected offset " +
+					offsetLabel(detectedNum) +
+					" applied as fixed offset (DST zone cleared).",
+			};
+		}
+
 		function BrokerWarnings(props) {
 			var warnings = props.warnings || [];
-			if (!warnings.length)
+			if (!warnings.length) {
+				if (props.stale)
+					return h(
+						"div",
+						{ className: "q-banner q-banner-warn q-wrap" },
+						"Broker health unknown while refresh is failing; showing last known status.",
+					);
 				return h(
 					"div",
 					{ className: "q-banner q-banner-ok q-wrap" },
 					"Broker settings healthy: clock and symbol mappings verified.",
 				);
+			}
 			return h(
 				"div",
 				{ className: "q-stack", role: "alert" },
@@ -1762,80 +2505,128 @@
 		}
 
 		function BrokerView(props) {
-			var broker = useJson("/broker", props.rev);
+			var broker = useJson("/broker", props.rev, 30000);
+			var pendingState = usePending();
+			var pending = pendingState.pending;
 			var b = broker.data || {};
 			var settings = b.settings || {};
 			var warnings = b.warnings || [];
 			var [form, setForm] = React.useState(null);
+			var [formDirty, setFormDirty] = React.useState(false);
+			var dirtyRef = React.useRef(false);
+			var editVersionRef = React.useRef(0);
 			React.useEffect(
 				function () {
 					var s = (broker.data && broker.data.settings) || null;
-					if (s && !form) {
-						setForm({
-							trading_mode: s.trading_mode || "NORMAL",
-							tz_offset_hours: String(Number(s.tz_offset_seconds || 0) / 3600),
-							tz_dst_zone: s.tz_dst_zone || "",
-						});
-					}
+					if (!s) return;
+					setForm(function (prev) {
+						if (prev && dirtyRef.current) return prev;
+						return brokerFormFrom(s);
+					});
 				},
-				[broker.data, form],
+				[broker.data],
 			);
-			if (broker.error)
-				return h(ErrorLine, {
-					error: "Broker status unavailable: " + broker.error,
-				});
-			if (!form) return h(Empty, null, "Loading broker settings...");
+			if (!broker.data) {
+				return h(
+					"div",
+					{ className: "q-stack" },
+					h(DataErrors, { sources: [["Broker", broker]] }),
+					h(EmptyState, {
+						source: broker,
+						loadingText: "Loading broker settings...",
+						errorText: "Broker settings unavailable (refresh failed).",
+					}),
+				);
+			}
+			if (!form) {
+				if (!broker.data.settings)
+					return h(
+						"div",
+						{ className: "q-stack" },
+						h(Empty, null, "Broker settings missing from response."),
+					);
+				return h(Empty, null, "Loading broker settings...");
+			}
 			function setField(key, value) {
+				dirtyRef.current = true;
+				editVersionRef.current += 1;
+				setFormDirty(true);
 				setForm(function (prev) {
 					return Object.assign({}, prev, { [key]: value });
 				});
 			}
 			function save() {
-				var hours = Number(form.tz_offset_hours);
-				if (!isFinite(hours)) {
+				var hours;
+				var startVersion;
+				if (!form) return;
+				hours = Number(form.tz_offset_hours);
+				if (form.tz_offset_hours === "" || !isFinite(hours)) {
 					props.notify("Timezone offset must be a number of hours.", "error");
 					return;
 				}
+				if (
+					!confirmAction(
+						"Save broker settings (" +
+							String(form.trading_mode || "") +
+							", standard offset " +
+							String(form.tz_offset_hours) +
+							"h, DST zone " +
+							(String(form.tz_dst_zone || "").trim() || "none") +
+							")? This changes timestamp conversion and execution settings immediately.",
+					)
+				)
+					return;
+				if (!pendingState.start("broker-save")) return;
+				startVersion = editVersionRef.current;
 				post("/broker/settings", {
 					trading_mode: form.trading_mode,
 					tz_offset_seconds: Math.round(hours * 3600),
 					tz_dst_zone: String(form.tz_dst_zone || "").trim(),
 				})
-					.then(function () {
+					.then(function (res) {
+						pendingState.finish();
+						if (editVersionRef.current === startVersion) {
+							dirtyRef.current = false;
+							setFormDirty(false);
+							if (res && res.settings) setForm(brokerFormFrom(res.settings));
+						}
 						props.notify("Broker settings saved.", "ok");
 						props.reload();
 					})
 					.catch(function (err) {
+						pendingState.finish();
 						props.notify(
-							"Broker settings save failed: " + String(err),
+							"Broker settings save failed: " + errorMessage(err),
 							"error",
 						);
 					});
 			}
 			function useDetected() {
-				if (
-					b.detected_offset_seconds === null ||
-					b.detected_offset_seconds === undefined
-				) {
-					props.notify("No fresh broker clock detected yet.", "error");
+				var patch = detectedOffsetPatch(b, form);
+				if (patch.error) {
+					props.notify(patch.error, "error");
 					return;
 				}
-				setField(
-					"tz_offset_hours",
-					String(Number(b.detected_offset_seconds) / 3600),
-				);
-				setField(
-					"tz_dst_zone",
-					b.detected_offset_seconds !== b.effective_offset_seconds
-						? ""
-						: form.tz_dst_zone,
-				);
+				if (patch.unchanged) {
+					props.notify(patch.message, "");
+					return;
+				}
+				dirtyRef.current = true;
+				editVersionRef.current += 1;
+				setFormDirty(true);
+				setForm(function (prev) {
+					return Object.assign({}, prev, {
+						tz_offset_hours: patch.tz_offset_hours,
+						tz_dst_zone: patch.tz_dst_zone,
+					});
+				});
+				props.notify(patch.message, "");
 			}
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: broker.error }),
-				h(BrokerWarnings, { warnings: warnings }),
+				h(DataErrors, { sources: [["Broker", broker]] }),
+				h(BrokerWarnings, { warnings: warnings, stale: broker.stale }),
 				h(
 					"div",
 					{ className: "q-grid-2" },
@@ -1955,19 +2746,37 @@
 							{ className: "q-row-tight" },
 							h(
 								"button",
-								{ className: "q-button q-button-primary", onClick: save },
-								"Save broker settings",
+								{
+									className: "q-button q-button-primary",
+									disabled: pending !== "",
+									onClick: save,
+								},
+								pending === "broker-save"
+									? "Saving..."
+									: "Save broker settings",
 							),
 							h(
 								"button",
-								{ className: "q-button", onClick: useDetected },
+								{
+									className: "q-button",
+									disabled: pending !== "",
+									onClick: useDetected,
+								},
 								"Use detected offset",
 							),
 							h(
 								"button",
-								{ className: "q-button q-button-ghost", onClick: props.reload },
+								{
+									className: "q-button q-button-ghost",
+									disabled: pending !== "",
+									onClick: props.reload,
+								},
 								"Re-probe broker",
 							),
+							h(StaleBadge, { stale: broker.stale }),
+							formDirty
+								? h("span", { className: "q-muted q-small" }, "Unsaved changes")
+								: null,
 						),
 						h(
 							"div",
@@ -1982,6 +2791,8 @@
 		function SymbolsView(props) {
 			var symbols = useJson("/canonical-symbols", props.rev);
 			var cursors = useJson("/cursors", props.rev);
+			var pendingState = usePending();
+			var pending = pendingState.pending;
 			var list = (symbols.data && symbols.data.symbols) || [];
 			var cursorList = (cursors.data && cursors.data.cursors) || [];
 			var [edits, setEdits] = React.useState({});
@@ -1991,8 +2802,20 @@
 					props.notify("Enter a broker symbol or use Restore auto.", "error");
 					return;
 				}
+				if (
+					!confirmAction(
+						"Save manual broker symbol " +
+							value +
+							" for canonical " +
+							canonicalName +
+							"? This overrides auto-detection.",
+					)
+				)
+					return;
+				if (!pendingState.start("symbol-" + canonicalName)) return;
 				post("/canonical-symbols/" + canonicalName, { broker_symbol: value })
 					.then(function () {
+						pendingState.finish();
 						props.notify(
 							"Manual symbol override saved for " + canonicalName + ".",
 							"ok",
@@ -2003,12 +2826,26 @@
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify("Symbol override failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify(
+							"Symbol override failed: " + errorMessage(err),
+							"error",
+						);
 					});
 			}
 			function restoreAuto(canonicalName) {
+				if (
+					!confirmAction(
+						"Restore auto broker symbol mapping for canonical " +
+							canonicalName +
+							"?",
+					)
+				)
+					return;
+				if (!pendingState.start("symbol-" + canonicalName)) return;
 				post("/canonical-symbols/" + canonicalName, { broker_symbol: "" })
 					.then(function () {
+						pendingState.finish();
 						props.notify(
 							"Auto-detection restored for " + canonicalName + ".",
 							"ok",
@@ -2016,13 +2853,19 @@
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify("Restore auto failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify("Restore auto failed: " + errorMessage(err), "error");
 					});
 			}
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: symbols.error || cursors.error }),
+				h(DataErrors, {
+					sources: [
+						["Canonical symbols", symbols],
+						["Replay cursors", cursors],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-row" },
@@ -2036,123 +2879,158 @@
 							"Canonical XAUUSD, USTEC and BTCUSD map to broker-native symbols using live symbol_info facts. Never hardcoded contract specs.",
 						),
 					),
+					h(StaleBadge, { stale: symbols.stale }),
 					h(
 						"button",
 						{
 							className: "q-button q-button-primary",
+							disabled: pending !== "",
 							onClick: function () {
+								if (!pendingState.start("symbol-refresh")) return;
 								props.notify("Refreshing canonical symbol map...", "");
 								post("/canonical-symbols/refresh", {})
 									.then(function () {
+										pendingState.finish();
 										props.notify("Canonical map refreshed.", "ok");
 										props.reload();
 									})
 									.catch(function (err) {
-										props.notify("Refresh failed: " + String(err), "error");
+										pendingState.finish();
+										props.notify(
+											"Refresh failed: " + errorMessage(err),
+											"error",
+										);
 									});
 							},
 						},
-						"Refresh from MT5",
+						pending === "symbol-refresh" ? "Refreshing..." : "Refresh from MT5",
 					),
 				),
-				h(
-					"div",
-					{ className: "q-grid-3" },
-					CANONICAL.map(function (canonicalName) {
-						var info = list.find(function (item) {
-							return item.canonical === canonicalName;
-						}) || { canonical: canonicalName };
-						return h(
+				symbols.data
+					? h(
 							"div",
-							{ key: canonicalName, className: "q-symbol-card" },
-							h(
-								"div",
-								{ className: "q-row" },
-								h("div", { className: "q-symbol-name" }, info.canonical),
-								h(
-									"span",
-									{
-										className: cls(
-											"q-badge",
-											info.resolved ? "q-badge-pos" : "q-badge-neg",
+							{ className: "q-grid-3" },
+							CANONICAL.map(function (canonicalName) {
+								var info = list.find(function (item) {
+									return item.canonical === canonicalName;
+								}) || { canonical: canonicalName };
+								return h(
+									"div",
+									{ key: canonicalName, className: "q-symbol-card" },
+									h(
+										"div",
+										{ className: "q-row" },
+										h("div", { className: "q-symbol-name" }, info.canonical),
+										h(
+											"span",
+											{
+												className: cls(
+													"q-badge",
+													info.resolved ? "q-badge-pos" : "q-badge-neg",
+												),
+											},
+											info.resolved ? "resolved" : "unresolved",
 										),
-									},
-									info.resolved ? "resolved" : "unresolved",
-								),
-								info.manual
-									? h("span", { className: "q-badge q-badge-warn" }, "manual")
-									: null,
-							),
-							h(
-								"div",
-								{ className: "q-mono q-wrap" },
-								info.broker_symbol || "no broker mapping",
-							),
-							h(
-								"div",
-								{ className: "q-small q-muted q-wrap" },
-								info.description || "Awaiting broker symbol refresh.",
-							),
-							h(Kv, {
-								items: [
-									["Tick size", num(info.tick_size, 5)],
-									["Tick value", num(info.tick_value, 5)],
-									["Contract size", num(info.contract_size, 2)],
-									["Digits", String(info.digits || 0)],
-									["Volume min", num(info.volume_min, 3)],
-									["Volume step", num(info.volume_step, 3)],
-									["Updated", shortTime(info.updated_at)],
-									["Source", info.manual ? "manual override" : "auto-detected"],
-								],
-							}),
-							h(
-								"label",
-								{ className: "q-field" },
-								h("span", null, "Manual broker symbol"),
-								h("input", {
-									className: "q-input",
-									type: "text",
-									placeholder: info.broker_symbol || "e.g. XAUUSD / NDX100",
-									value: edits[canonicalName] || "",
-									onChange: function (e) {
-										var value = e.target.value;
-										setEdits(function (prev) {
-											return Object.assign({}, prev, {
-												[canonicalName]: value,
-											});
-										});
-									},
-								}),
-							),
-							h(
-								"div",
-								{ className: "q-row-tight" },
-								h(
-									"button",
-									{
-										className: "q-button q-button-sm",
-										onClick: function () {
-											saveOverride(canonicalName);
-										},
-									},
-									"Save override",
-								),
-								info.manual
-									? h(
+										info.manual
+											? h(
+													"span",
+													{ className: "q-badge q-badge-warn" },
+													"manual",
+												)
+											: null,
+									),
+									h(
+										"div",
+										{ className: "q-mono q-wrap" },
+										info.broker_symbol || "no broker mapping",
+									),
+									h(
+										"div",
+										{ className: "q-small q-muted q-wrap" },
+										info.description || "Awaiting broker symbol refresh.",
+									),
+									h(Kv, {
+										items: [
+											["Tick size", num(info.tick_size, 5)],
+											["Tick value", num(info.tick_value, 5)],
+											["Contract size", num(info.contract_size, 2)],
+											[
+												"Digits",
+												info.digits !== undefined && info.digits !== null
+													? String(info.digits)
+													: "-",
+											],
+											["Volume min", num(info.volume_min, 3)],
+											["Volume step", num(info.volume_step, 3)],
+											["Updated", shortTime(info.updated_at)],
+											[
+												"Source",
+												info.resolved
+													? info.manual
+														? "manual override"
+														: "auto-detected"
+													: "-",
+											],
+										],
+									}),
+									h(
+										"label",
+										{ className: "q-field" },
+										h("span", null, "Manual broker symbol"),
+										h("input", {
+											className: "q-input",
+											type: "text",
+											placeholder: info.broker_symbol || "e.g. XAUUSD / NDX100",
+											value: edits[canonicalName] || "",
+											onChange: function (e) {
+												var value = e.target.value;
+												setEdits(function (prev) {
+													return Object.assign({}, prev, {
+														[canonicalName]: value,
+													});
+												});
+											},
+										}),
+									),
+									h(
+										"div",
+										{ className: "q-row-tight" },
+										h(
 											"button",
 											{
-												className: "q-button q-button-ghost q-button-sm",
+												className: "q-button q-button-sm",
+												disabled: pending !== "",
 												onClick: function () {
-													restoreAuto(canonicalName);
+													saveOverride(canonicalName);
 												},
 											},
-											"Restore auto",
-										)
-									: null,
-							),
-						);
-					}),
-				),
+											pending === "symbol-" + canonicalName
+												? "Saving..."
+												: "Save override",
+										),
+										info.manual
+											? h(
+													"button",
+													{
+														className: "q-button q-button-ghost q-button-sm",
+														disabled: pending !== "",
+														onClick: function () {
+															restoreAuto(canonicalName);
+														},
+													},
+													"Restore auto",
+												)
+											: null,
+									),
+								);
+							}),
+						)
+					: h(EmptyState, {
+							source: symbols,
+							loadingText: "Loading canonical symbol registry...",
+							errorText:
+								"Canonical symbol registry unavailable (refresh failed).",
+						}),
 				h(
 					Card,
 					{
@@ -2204,13 +3082,41 @@
 									),
 								),
 							)
-						: h(
-								Empty,
-								null,
-								"Cursors appear after the core backfills history.",
-							),
+						: h(EmptyState, {
+								source: cursors,
+								loadingText: "Loading replay cursors...",
+								errorText: "Replay cursors unavailable (refresh failed).",
+								emptyText: "Cursors appear after the core backfills history.",
+							}),
 				),
 			);
+		}
+
+		function positionSide(position) {
+			var side;
+			var type;
+			var upper;
+			if (!position) return "-";
+			side = position.side;
+			type = position.type;
+			if (side !== undefined && side !== null && side !== "")
+				return String(side);
+			if (type === 0 || type === "0") return "BUY";
+			if (type === 1 || type === "1") return "SELL";
+			if (typeof type === "string") {
+				upper = type.toUpperCase();
+				if (upper === "BUY" || upper === "SELL") return upper;
+			}
+			return "-";
+		}
+
+		function positionPnl(position) {
+			if (!position) return null;
+			if (position.profit !== undefined && position.profit !== null)
+				return position.profit;
+			if (position.pnl !== undefined && position.pnl !== null)
+				return position.pnl;
+			return null;
 		}
 
 		function ExecutionView(props) {
@@ -2225,26 +3131,41 @@
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: positions.error || trades.error }),
+				h(DataErrors, {
+					sources: [
+						["Positions", positions],
+						["Trades", trades],
+						["Summary", summary],
+						["Equity", equity],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-kpi-grid" },
-					h(Kpi, { label: "Open positions", value: num(pos.length, 0) }),
+					h(Kpi, {
+						label: "Open positions",
+						value: positions.data ? num(pos.length, 0) : "-",
+					}),
 					h(Kpi, {
 						label: "Closed live trades",
-						value: num(sm.trades || 0, 0),
+						value: summary.data ? num(sm.trades, 0) : "-",
 					}),
 					h(Kpi, {
 						label: "Net PnL",
-						value: signed(sm.net_pnl, 2),
-						tone: Number(sm.net_pnl) >= 0 ? "q-pos" : "q-neg",
+						value: summary.data ? signed(sm.net_pnl, 2) : "-",
+						tone: toneFor(sm.net_pnl),
 					}),
 					h(Kpi, {
 						label: "Expectancy",
-						value: signed(sm.expectancy_r, 4) + "R",
-						tone: Number(sm.expectancy_r) >= 0 ? "q-pos" : "q-neg",
+						value: summary.data
+							? withUnit(signed(sm.expectancy_r, 4), "R")
+							: "-",
+						tone: toneFor(sm.expectancy_r),
 					}),
-					h(Kpi, { label: "Win rate", value: pct(sm.win_rate, 1) }),
+					h(Kpi, {
+						label: "Win rate",
+						value: summary.data ? pct(sm.win_rate, 1) : "-",
+					}),
 				),
 				h(
 					Card,
@@ -2252,12 +3173,19 @@
 						title: "Equity curve",
 						sub: "Live workspace closed-trade cumulative equity.",
 					},
-					h(LineChart, {
-						values: eqPoints.map(function (p) {
-							return p.equity;
-						}),
-						label: "equity curve",
-					}),
+					equity.data
+						? h(LineChart, {
+								values: eqPoints.map(function (p) {
+									return p.equity;
+								}),
+								label: "equity curve",
+							})
+						: h(EmptyState, {
+								source: equity,
+								loadingText: "Loading equity curve...",
+								errorText: "Equity curve unavailable (refresh failed).",
+								emptyText: "No live equity points yet.",
+							}),
 				),
 				h(
 					Card,
@@ -2297,18 +3225,27 @@
 												{ key: p.ticket },
 												h("td", null, String(p.ticket)),
 												h("td", null, String(p.symbol || "-")),
-												h("td", null, String(p.side || p.type || "-")),
+												h("td", null, positionSide(p)),
 												h("td", { className: "q-num" }, num(p.volume, 3)),
 												h("td", { className: "q-num" }, num(p.price_open, 5)),
 												h("td", { className: "q-num" }, num(p.sl, 5)),
 												h("td", { className: "q-num" }, num(p.tp, 5)),
-												h("td", { className: "q-num" }, signed(p.pnl, 2)),
+												h(
+													"td",
+													{ className: "q-num" },
+													signed(positionPnl(p), 2),
+												),
 											);
 										}),
 									),
 								),
 							)
-						: h(Empty, null, "No open positions."),
+						: h(EmptyState, {
+								source: positions,
+								loadingText: "Loading broker positions...",
+								errorText: "Broker positions unavailable (refresh failed).",
+								emptyText: "No open positions.",
+							}),
 				),
 				h(
 					Card,
@@ -2356,10 +3293,7 @@
 												h(
 													"td",
 													{
-														className: cls(
-															"q-num",
-															Number(t.r_multiple) >= 0 ? "q-pos" : "q-neg",
-														),
+														className: cls("q-num", toneFor(t.r_multiple)),
 													},
 													signed(t.r_multiple, 3),
 												),
@@ -2374,7 +3308,12 @@
 									),
 								),
 							)
-						: h(Empty, null, "No closed live trades yet."),
+						: h(EmptyState, {
+								source: trades,
+								loadingText: "Loading closed trades...",
+								errorText: "Closed trades unavailable (refresh failed).",
+								emptyText: "No closed live trades yet.",
+							}),
 				),
 			);
 		}
@@ -2389,7 +3328,13 @@
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: replay.error || paper.error }),
+				h(DataErrors, {
+					sources: [
+						["Replay tests", replay],
+						["Paper tracks", paper],
+						["Replay cursors", cursors],
+					],
+				}),
 				h(
 					Card,
 					{
@@ -2471,7 +3416,12 @@
 									),
 								),
 							)
-						: h(Empty, null, "No replay tests yet."),
+						: h(EmptyState, {
+								source: replay,
+								loadingText: "Loading replay tests...",
+								errorText: "Replay tests unavailable (refresh failed).",
+								emptyText: "No replay tests yet.",
+							}),
 				),
 				h(
 					Card,
@@ -2554,7 +3504,12 @@
 									),
 								),
 							)
-						: h(Empty, null, "No value-adding paper tracks yet."),
+						: h(EmptyState, {
+								source: paper,
+								loadingText: "Loading paper tracks...",
+								errorText: "Paper tracks unavailable (refresh failed).",
+								emptyText: "No value-adding paper tracks yet.",
+							}),
 				),
 				h(
 					Card,
@@ -2602,7 +3557,12 @@
 									),
 								),
 							)
-						: h(Empty),
+						: h(EmptyState, {
+								source: cursors,
+								loadingText: "Loading replay cursors...",
+								errorText: "Replay cursors unavailable (refresh failed).",
+								emptyText: "No replay cursors yet.",
+							}),
 				),
 			);
 		}
@@ -2617,7 +3577,13 @@
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: pending.error || cycles.error }),
+				h(DataErrors, {
+					sources: [
+						["RSI pending", pending],
+						["RSI cycles", cycles],
+						["Knowledge cards", knowledge],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-grid-sidebar" },
@@ -2629,12 +3595,23 @@
 						},
 						h(Kv, {
 							items: [
-								["Pending", p.pending ? "YES" : "NO"],
+								[
+									"Pending",
+									pending.data
+										? p.pending
+											? "YES"
+											: "NO"
+										: pending.error
+											? "UNAVAILABLE"
+											: "loading...",
+								],
 								[
 									"Reason",
-									p.reason ||
-										(p.trigger_reasons && p.trigger_reasons.join("; ")) ||
-										"-",
+									pending.data
+										? p.reason ||
+											(p.trigger_reasons && p.trigger_reasons.join("; ")) ||
+											"-"
+										: "-",
 								],
 								["Workspace", p.workspace_id || p.live_workspace_id || "-"],
 								["Slot status", p.slot_status || "-"],
@@ -2648,7 +3625,12 @@
 									"Timeframe",
 									p.timeframe || (p.workspace && p.workspace.timeframe) || "-",
 								],
-								["Trials so far", String(p.trials_so_far || 0)],
+								[
+									"Trials so far",
+									p.trials_so_far !== undefined && p.trials_so_far !== null
+										? String(p.trials_so_far)
+										: "-",
+								],
 								[
 									"Last failed replay",
 									p.failed_replay_test_id ? "#" + p.failed_replay_test_id : "-",
@@ -2702,7 +3684,12 @@
 										);
 									}),
 								)
-							: h(Empty, null, "No knowledge cards yet."),
+							: h(EmptyState, {
+									source: knowledge,
+									loadingText: "Loading knowledge cards...",
+									errorText: "Knowledge cards unavailable (refresh failed).",
+									emptyText: "No knowledge cards yet.",
+								}),
 					),
 				),
 				h(
@@ -2778,7 +3765,9 @@
 												h(
 													"td",
 													{ className: "q-num" },
-													String(c.sample_size || 0),
+													c.sample_size !== undefined && c.sample_size !== null
+														? String(c.sample_size)
+														: "-",
 												),
 												h(
 													"td",
@@ -2802,47 +3791,111 @@
 									),
 								),
 							)
-						: h(Empty, null, "No RSI cycles recorded yet."),
+						: h(EmptyState, {
+								source: cycles,
+								loadingText: "Loading RSI cycles...",
+								errorText: "RSI cycles unavailable (refresh failed).",
+								emptyText: "No RSI cycles recorded yet.",
+							}),
 				),
 			);
+		}
+
+		function guardrailFormFrom(data) {
+			var s = data || {};
+			return {
+				profile: s.profile || "custom",
+				max_risk_pct: s.max_risk_pct,
+				daily_dd_pct: s.daily_dd_pct,
+				weekly_dd_pct: s.weekly_dd_pct,
+				kill_dd_pct: s.kill_dd_pct,
+				max_positions: s.max_positions,
+				max_consec_losses: s.max_consec_losses,
+				dd_mode: s.dd_mode || "trailing",
+				profit_target_pct: s.profit_target_pct,
+				execution_mode: s.execution_mode || "auto",
+				no_weekend_holding: !!s.no_weekend_holding,
+				no_overnight_holding: !!s.no_overnight_holding,
+				gate_target_trades: s.gate_target_trades,
+				gate_min_expectancy_r: s.gate_min_expectancy_r,
+				gate_min_profit_factor: s.gate_min_profit_factor,
+				gate_max_drawdown_r: s.gate_max_drawdown_r,
+				gate_min_last50_r: s.gate_min_last50_r,
+			};
+		}
+
+		function whatsappFormFrom(data) {
+			var w = data || {};
+			return {
+				chat_id: w.chat_id || "",
+				lead_seconds:
+					w.lead_seconds !== undefined && w.lead_seconds !== null
+						? String(w.lead_seconds)
+						: "0",
+			};
 		}
 
 		function ControlsView(props) {
 			var settings = useJson("/settings", props.rev);
 			var state = useJson("/state", props.rev);
+			var whatsapp = useJson("/copilot/whatsapp", props.rev, 30000);
+			var pendingState = usePending();
+			var pending = pendingState.pending;
 			var s = settings.data || {};
 			var presets = s.presets || [];
+			var wa = whatsapp.data || {};
 			var [form, setForm] = React.useState(null);
+			var [formDirty, setFormDirty] = React.useState(false);
+			var dirtyRef = React.useRef(false);
+			var editVersionRef = React.useRef(0);
+			var [waForm, setWaForm] = React.useState(null);
+			var waDirtyRef = React.useRef(false);
+			var waEditVersionRef = React.useRef(0);
 			React.useEffect(
 				function () {
-					if (s && s.profile && !form) {
-						setForm({
-							profile: s.profile || "custom",
-							max_risk_pct: s.max_risk_pct,
-							daily_dd_pct: s.daily_dd_pct,
-							weekly_dd_pct: s.weekly_dd_pct,
-							kill_dd_pct: s.kill_dd_pct,
-							max_positions: s.max_positions,
-							max_consec_losses: s.max_consec_losses,
-							dd_mode: s.dd_mode || "trailing",
-							profit_target_pct: s.profit_target_pct,
-							execution_mode: s.execution_mode || "auto",
-							no_weekend_holding: !!s.no_weekend_holding,
-							no_overnight_holding: !!s.no_overnight_holding,
-							gate_target_trades: s.gate_target_trades,
-							gate_min_expectancy_r: s.gate_min_expectancy_r,
-							gate_min_profit_factor: s.gate_min_profit_factor,
-							gate_max_drawdown_r: s.gate_max_drawdown_r,
-							gate_min_last50_r: s.gate_min_last50_r,
-						});
-					}
+					if (!settings.data) return;
+					setForm(function (prev) {
+						if (prev && dirtyRef.current) return prev;
+						return guardrailFormFrom(settings.data);
+					});
 				},
-				[s, form],
+				[settings.data],
 			);
-			if (settings.error) return h(ErrorLine, { error: settings.error });
-			if (!form) return h(Empty, null, "Loading guardrails...");
+			React.useEffect(
+				function () {
+					if (!whatsapp.data) return;
+					setWaForm(function (prev) {
+						if (prev && waDirtyRef.current) return prev;
+						return whatsappFormFrom(whatsapp.data);
+					});
+				},
+				[whatsapp.data],
+			);
+			if (!form) {
+				return h(
+					"div",
+					{ className: "q-stack" },
+					h(DataErrors, {
+						sources: [
+							["Settings", settings],
+							["State", state],
+							["WhatsApp", whatsapp],
+						],
+					}),
+					h(
+						Empty,
+						null,
+						settings.error
+							? "Guardrails unavailable (refresh failed)."
+							: "Loading guardrails...",
+					),
+				);
+			}
 
 			function setField(key, value) {
+				dirtyRef.current = true;
+				editVersionRef.current += 1;
+				setFormDirty(true);
 				setForm(function (prev) {
 					return Object.assign({}, prev, { [key]: value });
 				});
@@ -2852,6 +3905,9 @@
 				var preset = presets.find(function (p) {
 					return p.profile === name;
 				});
+				dirtyRef.current = true;
+				editVersionRef.current += 1;
+				setFormDirty(true);
 				if (!preset) {
 					setForm(function (prev) {
 						return Object.assign({}, prev, { profile: name });
@@ -2876,7 +3932,28 @@
 			}
 
 			function saveGuardrails() {
-				var payload = {
+				var payload;
+				var startVersion;
+				if (
+					(form.execution_mode === "assist" ||
+						form.execution_mode === "full") &&
+					!(settings.data && settings.data.whatsapp_verified)
+				) {
+					props.notify(
+						"Verify the Hermes WhatsApp connection in the Modes & WhatsApp section before enabling Assist or Full mode.",
+						"error",
+					);
+					return;
+				}
+				if (
+					!confirmAction(
+						"Save guardrail changes? This applies immediately to live risk limits, execution mode (" +
+							orDash(form.execution_mode) +
+							"), and gate thresholds.",
+					)
+				)
+					return;
+				payload = {
 					profile: form.profile,
 					max_risk_pct: Number(form.max_risk_pct),
 					daily_dd_pct: Number(form.daily_dd_pct),
@@ -2895,20 +3972,50 @@
 					gate_min_last50_r: Number(form.gate_min_last50_r),
 				};
 				if (form.execution_mode) payload.execution_mode = form.execution_mode;
+				if (!pendingState.start("guardrails-save")) return;
+				startVersion = editVersionRef.current;
 				post("/settings/guardrails", payload)
-					.then(function () {
+					.then(function (res) {
+						pendingState.finish();
+						if (editVersionRef.current === startVersion) {
+							dirtyRef.current = false;
+							setFormDirty(false);
+							if (res && res.profile) setForm(guardrailFormFrom(res));
+						}
 						props.notify("Guardrails saved.", "ok");
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify("Guardrail save failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify(
+							"Guardrail save failed: " + errorMessage(err),
+							"error",
+						);
 					});
 			}
 
 			function toggleLive() {
-				var allow = !s.allow_live;
+				var allow;
+				if (!settings.data) {
+					props.notify(
+						"Settings unavailable; cannot change live order state.",
+						"error",
+					);
+					return;
+				}
+				allow = !s.allow_live;
+				if (
+					!confirmAction(
+						allow
+							? "Enable live orders? The engine may place real orders within guardrails immediately."
+							: "Disable live orders? New orders will be blocked; existing positions are not closed.",
+					)
+				)
+					return;
+				if (!pendingState.start("live-toggle")) return;
 				post("/settings/live", { allow: allow })
 					.then(function () {
+						pendingState.finish();
 						props.notify(
 							allow ? "Live execution enabled." : "Live execution paused.",
 							"ok",
@@ -2916,17 +4023,36 @@
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify("Live switch failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify("Live switch failed: " + errorMessage(err), "error");
 					});
 			}
 
 			function haltOrResume() {
-				var halted = state.data && state.data.halted;
-				var req = halted
+				var halted;
+				if (!state.data || state.error) {
+					props.notify(
+						"System state unavailable or stale; halt/resume requires a fresh loaded snapshot.",
+						"error",
+					);
+					return;
+				}
+				halted = !!state.data.halted;
+				if (
+					!confirmAction(
+						halted
+							? "Resume the system? Trading will resume under guardrails."
+							: "Emergency halt? This halts the account and closes open positions; new orders are blocked.",
+					)
+				)
+					return;
+				if (!pendingState.start("halt")) return;
+				(halted
 					? post("/resume", {})
-					: post("/halt", { reason: "manual dashboard halt" });
-				req
+					: post("/halt", { reason: "manual dashboard halt" })
+				)
 					.then(function () {
+						pendingState.finish();
 						props.notify(
 							halted ? "System resumed." : "Emergency halt triggered.",
 							halted ? "ok" : "error",
@@ -2934,13 +4060,126 @@
 						props.reload();
 					})
 					.catch(function (err) {
-						props.notify("Halt/resume failed: " + String(err), "error");
+						pendingState.finish();
+						props.notify("Halt/resume failed: " + errorMessage(err), "error");
+					});
+			}
+
+			function closeAll() {
+				if (
+					!confirmAction(
+						"Close ALL open positions now? This sends market closes for every open position and cannot be undone.",
+					)
+				)
+					return;
+				if (!pendingState.start("close-all")) return;
+				post("/positions/close-all", {})
+					.then(function (res) {
+						pendingState.finish();
+						props.notify("Closed " + (res.closed || 0) + " position(s).", "ok");
+						props.reload();
+					})
+					.catch(function (err) {
+						pendingState.finish();
+						props.notify("Close all failed: " + errorMessage(err), "error");
+					});
+			}
+
+			function setWaField(key, value) {
+				waDirtyRef.current = true;
+				waEditVersionRef.current += 1;
+				setWaForm(function (prev) {
+					return Object.assign({}, prev, { [key]: value });
+				});
+			}
+
+			function saveWhatsApp() {
+				var chatId;
+				var lead;
+				var payload;
+				if (!waForm) return;
+				chatId = String(waForm.chat_id || "").trim();
+				lead = Number(waForm.lead_seconds);
+				if (!isFinite(lead) || lead < 0 || lead > 600) {
+					props.notify(
+						"Lead seconds must be a number between 0 and 600.",
+						"error",
+					);
+					return;
+				}
+				if (
+					whatsapp.data &&
+					chatId === String(wa.chat_id || "").trim() &&
+					Math.round(lead) === Number(wa.lead_seconds)
+				) {
+					props.notify("WhatsApp settings unchanged.", "");
+					return;
+				}
+				if (
+					!confirmAction(
+						"Save WhatsApp target? Changing the target revokes verification and resets Assist/Full modes to auto.",
+					)
+				)
+					return;
+				if (!pendingState.start("whatsapp-save")) return;
+				var saveVersion = waEditVersionRef.current;
+				payload = { chat_id: chatId, lead_seconds: Math.round(lead) };
+				post("/copilot/whatsapp", payload)
+					.then(function (res) {
+						pendingState.finish();
+						if (waEditVersionRef.current === saveVersion) {
+							waDirtyRef.current = false;
+							if (res && res.chat_id !== undefined)
+								setWaForm(whatsappFormFrom(res));
+						}
+						props.notify(
+							waEditVersionRef.current === saveVersion
+								? "WhatsApp target saved."
+								: "WhatsApp target saved (newer edits kept).",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						pendingState.finish();
+						props.notify("WhatsApp save failed: " + errorMessage(err), "error");
+					});
+			}
+
+			function testWhatsApp() {
+				if (
+					!confirmAction(
+						"Send a WhatsApp verification test through Hermes? Delivery confirms the connection and unlocks Assist/Full modes; it may take a moment.",
+					)
+				)
+					return;
+				if (!pendingState.start("whatsapp-test")) return;
+				post("/copilot/whatsapp/test", {})
+					.then(function (res) {
+						pendingState.finish();
+						props.notify(
+							(res && res.message) || "WhatsApp verification passed.",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						pendingState.finish();
+						props.notify("WhatsApp test failed: " + errorMessage(err), "error");
+						props.reload();
 					});
 			}
 
 			return h(
 				"div",
 				{ className: "q-stack" },
+				h(DataErrors, {
+					sources: [
+						["Settings", settings],
+						["State", state],
+						["WhatsApp", whatsapp],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-grid-2" },
@@ -2952,16 +4191,37 @@
 						},
 						h(Kv, {
 							items: [
-								["Live execution", s.allow_live ? "ENABLED" : "LOCKED"],
-								["Execution mode", s.execution_mode || "auto"],
+								[
+									"Live execution",
+									settings.data
+										? s.allow_live
+											? "ENABLED"
+											: "LOCKED"
+										: "UNKNOWN",
+								],
+								[
+									"Execution mode",
+									settings.data ? orDash(s.execution_mode) : "UNKNOWN",
+								],
 								[
 									"Account halted",
-									state.data && state.data.halted ? "YES" : "NO",
+									state.data && !state.error
+										? state.data.halted
+											? "YES"
+											: "NO"
+										: "UNKNOWN",
 								],
-								["WhatsApp verified", s.whatsapp_verified ? "YES" : "NO"],
+								[
+									"WhatsApp verified",
+									settings.data
+										? s.whatsapp_verified
+											? "YES"
+											: "NO"
+										: "UNKNOWN",
+								],
 								[
 									"Open positions",
-									String((state.data && state.data.open_positions) || 0),
+									state.data ? num(state.data.open_positions, 0) : "UNKNOWN",
 								],
 							],
 						}),
@@ -2975,39 +4235,42 @@
 										"q-button",
 										s.allow_live ? "q-button-danger" : "q-button-primary",
 									),
+									disabled: !settings.data || pending !== "",
 									onClick: toggleLive,
 								},
-								s.allow_live ? "Disable live orders" : "Enable live orders",
+								pending === "live-toggle"
+									? s.allow_live
+										? "Disabling..."
+										: "Enabling..."
+									: s.allow_live
+										? "Disable live orders"
+										: "Enable live orders",
 							),
 							h(
 								"button",
-								{ className: "q-button", onClick: haltOrResume },
-								state.data && state.data.halted
-									? "Resume system"
-									: "Emergency halt",
+								{
+									className: "q-button",
+									disabled: !state.data || !!state.error || pending !== "",
+									onClick: haltOrResume,
+								},
+								!state.data || state.error
+									? "Halt / Resume (state unavailable)"
+									: pending === "halt"
+										? state.data.halted
+											? "Resuming..."
+											: "Halting..."
+										: state.data.halted
+											? "Resume system"
+											: "Emergency halt",
 							),
 							h(
 								"button",
 								{
 									className: "q-button q-button-danger",
-									onClick: function () {
-										post("/positions/close-all", {})
-											.then(function (res) {
-												props.notify(
-													"Closed " + (res.closed || 0) + " position(s).",
-													"ok",
-												);
-												props.reload();
-											})
-											.catch(function (err) {
-												props.notify(
-													"Close all failed: " + String(err),
-													"error",
-												);
-											});
-									},
+									disabled: pending !== "",
+									onClick: closeAll,
 								},
-								"Close all positions",
+								pending === "close-all" ? "Closing..." : "Close all positions",
 							),
 						),
 					),
@@ -3033,6 +4296,7 @@
 											justifyContent: "space-between",
 											textAlign: "left",
 										},
+										disabled: pending !== "",
 										onClick: function () {
 											choosePreset(preset.profile);
 										},
@@ -3276,8 +4540,29 @@
 									},
 								},
 								h("option", { value: "auto" }, "auto"),
-								h("option", { value: "assist" }, "assist"),
-								h("option", { value: "full" }, "full"),
+								h(
+									"option",
+									{
+										value: "assist",
+										disabled: !(settings.data && s.whatsapp_verified),
+									},
+									"assist",
+								),
+								h(
+									"option",
+									{
+										value: "full",
+										disabled: !(settings.data && s.whatsapp_verified),
+									},
+									"full",
+								),
+							),
+							h(
+								"span",
+								{ className: "q-small q-muted" },
+								settings.data && s.whatsapp_verified
+									? "Verified WhatsApp connection: Assist and Full are unlocked."
+									: "Assist and Full require a verified WhatsApp connection (see Modes & WhatsApp below).",
 							),
 						),
 						h(
@@ -3313,13 +4598,134 @@
 							{ className: "q-muted q-small" },
 							"Gate thresholds are human-owned; strategy edge is measured net of costs.",
 						),
+						h(StaleBadge, { stale: settings.stale }),
+						formDirty
+							? h("span", { className: "q-muted q-small" }, "Unsaved changes")
+							: null,
 						h(
 							"button",
 							{
 								className: "q-button q-button-primary",
+								disabled: pending !== "",
 								onClick: saveGuardrails,
 							},
-							"Save guardrails",
+							pending === "guardrails-save" ? "Saving..." : "Save guardrails",
+						),
+					),
+				),
+				h(
+					Card,
+					{
+						title: "Modes & WhatsApp verification",
+						sub: "Assist and Full execution modes require a verified Hermes WhatsApp connection.",
+					},
+					h(
+						"div",
+						{ className: "q-stack" },
+						h(Kv, {
+							items: [
+								[
+									"WhatsApp connection",
+									whatsapp.data
+										? wa.verified
+											? "VERIFIED"
+											: "NOT VERIFIED"
+										: settings.data
+											? s.whatsapp_verified
+												? "VERIFIED"
+												: "NOT VERIFIED"
+											: "UNKNOWN",
+								],
+								["Chat ID", whatsapp.data ? orDash(wa.chat_id) : "-"],
+								[
+									"Lead seconds",
+									whatsapp.data &&
+									wa.lead_seconds !== undefined &&
+									wa.lead_seconds !== null
+										? String(wa.lead_seconds)
+										: "-",
+								],
+								["Driver", whatsapp.data ? orDash(wa.driver) : "-"],
+								[
+									"Verified at",
+									whatsapp.data ? shortTime(wa.verified_at) : "-",
+								],
+							],
+						}),
+						waForm
+							? h(
+									"div",
+									{ className: "q-form-grid" },
+									h(
+										"label",
+										{ className: "q-field" },
+										h("span", null, "WhatsApp chat ID"),
+										h("input", {
+											className: "q-input",
+											type: "text",
+											placeholder: "e.g. 441234567890",
+											value: waForm.chat_id,
+											onChange: function (e) {
+												setWaField("chat_id", e.target.value);
+											},
+										}),
+									),
+									h(
+										"label",
+										{ className: "q-field" },
+										h("span", null, "Notification lead seconds (0-600)"),
+										h("input", {
+											className: "q-input",
+											type: "number",
+											min: "0",
+											max: "600",
+											value: waForm.lead_seconds,
+											onChange: function (e) {
+												setWaField("lead_seconds", e.target.value);
+											},
+										}),
+									),
+								)
+							: h(
+									"div",
+									{ className: "q-small q-muted q-wrap" },
+									whatsapp.data
+										? "Loading WhatsApp form..."
+										: whatsapp.error
+											? "WhatsApp configuration unavailable (refresh failed)."
+											: "Loading WhatsApp configuration...",
+								),
+						h(
+							"div",
+							{ className: "q-row-tight" },
+							h(
+								"button",
+								{
+									className: "q-button q-button-primary",
+									disabled: pending !== "" || !waForm,
+									onClick: saveWhatsApp,
+								},
+								pending === "whatsapp-save"
+									? "Saving..."
+									: "Save WhatsApp target",
+							),
+							h(
+								"button",
+								{
+									className: "q-button",
+									disabled: pending !== "",
+									onClick: testWhatsApp,
+								},
+								pending === "whatsapp-test"
+									? "Sending test..."
+									: "Send verification test",
+							),
+							h(StaleBadge, { stale: whatsapp.stale }),
+						),
+						h(
+							"div",
+							{ className: "q-small q-muted q-wrap" },
+							"Save the target first, then send the verification test. A successful test marks WhatsApp verified and unlocks Assist and Full in the guardrails form above.",
 						),
 					),
 				),
@@ -3334,31 +4740,49 @@
 			var m = metrics.data || {};
 			var st = state.data || {};
 			var s = settings.data || {};
+			var symbolList = (symbols.data && symbols.data.symbols) || [];
 			return h(
 				"div",
 				{ className: "q-stack" },
-				h(ErrorLine, { error: metrics.error || state.error }),
+				h(DataErrors, {
+					sources: [
+						["Metrics", metrics],
+						["State", state],
+						["Settings", settings],
+						["Canonical symbols", symbols],
+					],
+				}),
 				h(
 					"div",
 					{ className: "q-kpi-grid" },
-					h(Kpi, { label: "Equity", value: num(st.equity, 2) }),
+					h(Kpi, {
+						label: "Equity",
+						value: state.data ? num(st.equity, 2) : "-",
+					}),
 					h(Kpi, {
 						label: "Migrations applied",
-						value: num(m.migrations_applied || 0, 0),
+						value: metrics.data ? num(m.migrations_applied, 0) : "-",
 					}),
 					h(Kpi, {
 						label: "DB connections",
-						value: num(m.db_connections || 0, 0),
+						value: metrics.data ? num(m.db_connections, 0) : "-",
 					}),
 					h(Kpi, {
 						label: "Open positions",
-						value: num(m.open_positions || 0, 0),
+						value: metrics.data ? num(m.open_positions, 0) : "-",
 					}),
-					h(Kpi, { label: "Trades 24h", value: num(m.trades_24h || 0, 0) }),
+					h(Kpi, {
+						label: "Trades 24h",
+						value: metrics.data ? num(m.trades_24h, 0) : "-",
+					}),
 					h(Kpi, {
 						label: "Last bar",
-						value: age(m.last_bar_at),
-						sub: shortTime(m.last_bar_at),
+						value: metrics.data
+							? m.last_bar_at
+								? age(m.last_bar_at)
+								: "-"
+							: "-",
+						sub: metrics.data && m.last_bar_at ? shortTime(m.last_bar_at) : "-",
 					}),
 				),
 				h(
@@ -3367,41 +4791,69 @@
 					h(
 						Card,
 						{ title: "Control plane state" },
-						h("pre", { className: "q-pre" }, textOf(st)),
+						state.data
+							? h("pre", { className: "q-pre" }, textOf(st))
+							: h(EmptyState, {
+									source: state,
+									loadingText: "Loading control plane state...",
+									errorText:
+										"Control plane state unavailable (refresh failed).",
+								}),
 					),
 					h(
 						Card,
 						{ title: "Core metrics" },
-						h("pre", { className: "q-pre" }, textOf(m)),
+						metrics.data
+							? h("pre", { className: "q-pre" }, textOf(m))
+							: h(EmptyState, {
+									source: metrics,
+									loadingText: "Loading core metrics...",
+									errorText: "Core metrics unavailable (refresh failed).",
+								}),
 					),
 					h(
 						Card,
 						{ title: "Settings snapshot" },
-						h(
-							"pre",
-							{ className: "q-pre" },
-							textOf(Object.assign({}, s, { presets: undefined })),
-						),
+						settings.data
+							? h(
+									"pre",
+									{ className: "q-pre" },
+									textOf(Object.assign({}, s, { presets: undefined })),
+								)
+							: h(EmptyState, {
+									source: settings,
+									loadingText: "Loading settings snapshot...",
+									errorText: "Settings snapshot unavailable (refresh failed).",
+								}),
 					),
 					h(
 						Card,
 						{ title: "Canonical registry" },
-						((symbols.data && symbols.data.symbols) || []).map(function (sym) {
-							return h(
-								"div",
-								{ key: sym.canonical, className: "q-lesson" },
-								h(
-									"div",
-									{ className: "q-lesson-title" },
-									sym.canonical + " -> " + (sym.broker_symbol || "unresolved"),
-								),
-								h(
-									"div",
-									{ className: "q-lesson-body" },
-									sym.description || "-",
-								),
-							);
-						}),
+						symbols.data && symbolList.length
+							? symbolList.map(function (sym) {
+									return h(
+										"div",
+										{ key: sym.canonical, className: "q-lesson" },
+										h(
+											"div",
+											{ className: "q-lesson-title" },
+											sym.canonical +
+												" -> " +
+												(sym.broker_symbol || "unresolved"),
+										),
+										h(
+											"div",
+											{ className: "q-lesson-body" },
+											sym.description || "-",
+										),
+									);
+								})
+							: h(EmptyState, {
+									source: symbols,
+									loadingText: "Loading canonical registry...",
+									errorText: "Canonical registry unavailable (refresh failed).",
+									emptyText: "No canonical symbols yet.",
+								}),
 					),
 				),
 			);
@@ -3411,13 +4863,17 @@
 			var [rev, setRev] = React.useState(0);
 			var [tab, setTab] = React.useState("overview");
 			var [notice, setNotice] = React.useState({ text: "", kind: "" });
-			var state = useJson("/state", rev);
-			var settings = useJson("/settings", rev);
-			var summary = useJson("/summary", rev);
-			var broker = useJson("/broker", rev);
+			var pendingState = usePending();
+			var pending = pendingState.pending;
+			var state = useJson("/state", rev, 5000);
+			var settings = useJson("/settings", rev, 10000);
+			var summary = useJson("/summary", rev, 15000);
+			var broker = useJson("/broker", rev, 30000);
 			var st = state.data || {};
 			var s = settings.data || {};
 			var brokerWarnings = (broker.data && broker.data.warnings) || [];
+			var anyStale =
+				state.stale || settings.stale || summary.stale || broker.stale;
 
 			function reload() {
 				setRev(function (v) {
@@ -3430,9 +4886,27 @@
 			}
 
 			function toggleLive() {
-				var allow = !s.allow_live;
+				var allow;
+				if (!settings.data) {
+					notify(
+						"Settings unavailable; cannot change live order state.",
+						"error",
+					);
+					return;
+				}
+				allow = !s.allow_live;
+				if (
+					!confirmAction(
+						allow
+							? "Enable live orders? The engine may place real orders within guardrails immediately."
+							: "Disable live orders? New orders will be blocked; existing positions are not closed.",
+					)
+				)
+					return;
+				if (!pendingState.start("live-toggle")) return;
 				post("/settings/live", { allow: allow })
 					.then(function () {
+						pendingState.finish();
 						notify(
 							allow ? "Live execution enabled." : "Live execution paused.",
 							"ok",
@@ -3440,17 +4914,36 @@
 						reload();
 					})
 					.catch(function (err) {
-						notify("Live switch failed: " + String(err), "error");
+						pendingState.finish();
+						notify("Live switch failed: " + errorMessage(err), "error");
 					});
 			}
 
 			function haltOrResume() {
-				var halted = !!st.halted;
-				var req = halted
+				var halted;
+				if (!state.data || state.error) {
+					notify(
+						"System state unavailable or stale; halt/resume requires a fresh loaded snapshot.",
+						"error",
+					);
+					return;
+				}
+				halted = !!state.data.halted;
+				if (
+					!confirmAction(
+						halted
+							? "Resume the system? Trading will resume under guardrails."
+							: "Emergency halt? This halts the account and closes open positions; new orders are blocked.",
+					)
+				)
+					return;
+				if (!pendingState.start("halt")) return;
+				(halted
 					? post("/resume", {})
-					: post("/halt", { reason: "manual dashboard halt" });
-				req
+					: post("/halt", { reason: "manual dashboard halt" })
+				)
 					.then(function () {
+						pendingState.finish();
 						notify(
 							halted ? "System resumed." : "Emergency halt triggered.",
 							halted ? "ok" : "error",
@@ -3458,18 +4951,28 @@
 						reload();
 					})
 					.catch(function (err) {
-						notify("Halt/resume failed: " + String(err), "error");
+						pendingState.finish();
+						notify("Halt/resume failed: " + errorMessage(err), "error");
 					});
 			}
 
 			function closeAll() {
+				if (
+					!confirmAction(
+						"Close ALL open positions now? This sends market closes for every open position and cannot be undone.",
+					)
+				)
+					return;
+				if (!pendingState.start("close-all")) return;
 				post("/positions/close-all", {})
 					.then(function (res) {
+						pendingState.finish();
 						notify("Closed " + (res.closed || 0) + " open position(s).", "ok");
 						reload();
 					})
 					.catch(function (err) {
-						notify("Close all failed: " + String(err), "error");
+						pendingState.finish();
+						notify("Close all failed: " + errorMessage(err), "error");
 					});
 			}
 
@@ -3516,19 +5019,37 @@
 			var statusItems = [
 				{
 					label: "Execution",
-					value: live ? "Live slot #" + st.live_workspace_id : "No live slot",
-					tone: live ? "q-pos" : "q-muted",
+					value: state.data
+						? live
+							? "Live slot #" + st.live_workspace_id
+							: "No live slot"
+						: state.error
+							? "unavailable"
+							: "loading...",
+					tone: state.data && live ? "q-pos" : "q-muted",
 					dot: true,
 				},
 				{
 					label: "System",
-					value: st.halted ? "Halted" : "Running",
-					tone: st.halted ? "q-neg" : "q-pos",
+					value: state.data
+						? st.halted
+							? "Halted"
+							: "Running"
+						: state.error
+							? "unavailable"
+							: "loading...",
+					tone: state.data ? (st.halted ? "q-neg" : "q-pos") : "q-muted",
 				},
 				{
 					label: "Orders",
-					value: s.allow_live ? "Enabled" : "Locked",
-					tone: s.allow_live ? "q-pos" : "q-warn",
+					value: settings.data
+						? s.allow_live
+							? "Enabled"
+							: "Locked"
+						: settings.error
+							? "unavailable"
+							: "loading...",
+					tone: settings.data ? (s.allow_live ? "q-pos" : "q-warn") : "q-muted",
 				},
 				{
 					label: "Trading mode",
@@ -3536,18 +5057,27 @@
 						(broker.data &&
 							broker.data.settings &&
 							broker.data.settings.trading_mode) ||
-						"-",
+						(broker.error ? "unavailable" : "-"),
 					tone: "q-muted",
 				},
-				{ label: "Equity", value: num(st.equity, 2), tone: "" },
+				{
+					label: "Equity",
+					value: state.data ? num(st.equity, 2) : "-",
+					tone: "",
+				},
 				{
 					label: "Day P&L",
-					value: signed(st.day_pnl, 2),
-					tone: Number(st.day_pnl) >= 0 ? "q-pos" : "q-neg",
+					value: state.data ? signed(st.day_pnl, 2) : "-",
+					tone: toneFor(st.day_pnl),
 				},
 				{
 					label: "Closed trades",
-					value: num((summary.data && summary.data.trades) || 0, 0),
+					value:
+						summary.data && summary.data.trades !== undefined
+							? num(summary.data.trades, 0)
+							: summary.error
+								? "unavailable"
+								: "-",
 					tone: "",
 				},
 			];
@@ -3592,9 +5122,16 @@
 										"q-button",
 										s.allow_live ? "q-button-danger" : "q-button-primary",
 									),
+									disabled: !settings.data || pending !== "",
 									onClick: toggleLive,
 								},
-								s.allow_live ? "Lock live orders" : "Enable live orders",
+								pending === "live-toggle"
+									? s.allow_live
+										? "Locking..."
+										: "Enabling..."
+									: s.allow_live
+										? "Lock live orders"
+										: "Enable live orders",
 							),
 							h(
 								"button",
@@ -3603,20 +5140,34 @@
 										"q-button",
 										st.halted ? "q-button-primary" : "q-button-danger",
 									),
+									disabled: !state.data || !!state.error || pending !== "",
 									onClick: haltOrResume,
 								},
-								st.halted ? "Resume" : "Emergency halt",
+								!state.data || state.error
+									? "Halt (state unavailable)"
+									: pending === "halt"
+										? st.halted
+											? "Resuming..."
+											: "Halting..."
+										: st.halted
+											? "Resume"
+											: "Emergency halt",
 							),
 							h(
 								"button",
-								{ className: "q-button", onClick: closeAll },
-								"Close all",
+								{
+									className: "q-button",
+									disabled: pending !== "",
+									onClick: closeAll,
+								},
+								pending === "close-all" ? "Closing..." : "Close all",
 							),
 							h(
 								"button",
 								{ className: "q-button q-button-ghost", onClick: reload },
 								"Refresh",
 							),
+							h(StaleBadge, { stale: anyStale }),
 						),
 					),
 					h(
@@ -3646,18 +5197,24 @@
 							setNotice({ text: "", kind: "" });
 						},
 					}),
-					brokerWarnings.length
+					broker.data && brokerWarnings.length
 						? h(
 								"div",
 								{ className: "q-stack q-broker-warnings" },
-								h(BrokerWarnings, { warnings: brokerWarnings }),
+								h(BrokerWarnings, {
+									warnings: brokerWarnings,
+									stale: broker.stale,
+								}),
 							)
 						: null,
-					state.error
-						? h(ErrorLine, {
-								error: "Control plane unavailable: " + state.error,
-							})
-						: null,
+					h(DataErrors, {
+						sources: [
+							["State", state],
+							["Settings", settings],
+							["Summary", summary],
+							["Broker", broker],
+						],
+					}),
 					h(
 						"div",
 						{ className: "q-workspace" },
@@ -3694,26 +5251,49 @@
 			var summary = useJson("/summary", 0, 15000);
 			var st = state.data || {};
 			var sm = summary.data || {};
+			var stateOk = state.data !== null && state.data !== undefined;
+			var summaryOk = summary.data !== null && summary.data !== undefined;
+			var badgeClass = "q-badge";
+			var badgeText = "unknown";
+			if (state.error) {
+				if (stateOk) {
+					badgeClass += " q-badge-warn";
+					badgeText = "stale";
+				} else {
+					badgeClass += " q-badge-neg";
+					badgeText = "error";
+				}
+			} else if (!stateOk) {
+				badgeClass += " q-badge-warn";
+				badgeText = state.loading ? "loading" : "unknown";
+			} else if (st.halted) {
+				badgeClass += " q-badge-neg";
+				badgeText = "halted";
+			} else {
+				badgeClass += " q-badge-pos";
+				badgeText = "ok";
+			}
 			return h(
 				"span",
 				{
 					className: "q-root q-header-peek",
-					title: "Quant account equity and today's PnL",
+					title: state.error
+						? "Quant status error: " + errorMessage(state.error)
+						: "Quant account equity and today's PnL",
 				},
-				"Quant " + num(st.equity, 2) + " (" + signed(st.day_pnl, 2) + ")",
-				h(
-					"span",
-					{
-						className: cls(
-							"q-badge",
-							st.halted ? "q-badge-neg" : "q-badge-pos",
-						),
-					},
-					st.halted ? "halted" : "ok",
-				),
-				sm.trades !== undefined
+				stateOk
+					? "Quant " + num(st.equity, 2) + " (" + signed(st.day_pnl, 2) + ")"
+					: "Quant unavailable",
+				h("span", { className: badgeClass }, badgeText),
+				summaryOk && sm.trades !== undefined
 					? h("span", { className: "q-badge" }, String(sm.trades) + " trades")
-					: null,
+					: summary.error
+						? h(
+								"span",
+								{ className: "q-badge q-badge-warn" },
+								"summary unavailable",
+							)
+						: null,
 			);
 		}
 

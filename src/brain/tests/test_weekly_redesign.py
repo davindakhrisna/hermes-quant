@@ -260,6 +260,9 @@ class PaperTrackScheduleTests(unittest.TestCase):
             def news_events(self, *_args, **_kwargs):
                 return []
 
+            def news_coverage(self, *_args, **_kwargs):
+                return True
+
             def macro_history(self, *_args, **_kwargs):
                 return []
 

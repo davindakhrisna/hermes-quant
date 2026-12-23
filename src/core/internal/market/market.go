@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -47,6 +49,77 @@ type Position struct {
 	TP           float64 `json:"tp"`
 	Profit       float64 `json:"profit"`
 	OpenedAt     string  `json:"opened_at,omitempty"`
+}
+
+// HTTPError is a structured non-200 response from the MT5 bridge. 4xx means
+// the request was definitely rejected before/at the broker; 5xx (especially
+// 503) means the outcome is ambiguous after submission.
+type HTTPError struct {
+	Path       string
+	StatusCode int
+	Message    string
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("market: %s: status %d: %s", e.Path, e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("market: %s: status %d: %s", e.Path, e.StatusCode, e.Body)
+}
+
+func (e *HTTPError) Rejected() bool {
+	return e.StatusCode >= 400 && e.StatusCode < 500
+}
+
+func AsHTTPError(err error) (*HTTPError, bool) {
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return he, true
+	}
+	return nil, false
+}
+
+func IsRejectedError(err error) bool {
+	he, ok := AsHTTPError(err)
+	return ok && he.Rejected()
+}
+
+var definiteRejectRetcodes = map[int64]bool{
+	10004: true, 10006: true, 10007: true, 10013: true, 10014: true,
+	10015: true, 10016: true, 10017: true, 10018: true, 10019: true,
+	10020: true, 10021: true, 10022: true, 10023: true, 10024: true,
+	10025: true, 10026: true, 10027: true, 10028: true, 10029: true,
+	10030: true, 10032: true, 10033: true, 10034: true, 10035: true,
+	10036: true, 10038: true, 10039: true, 10040: true, 10041: true,
+	10042: true, 10043: true, 10044: true, 10045: true,
+}
+
+// RetcodeDefinitelyRejected reports whether MT5 guarantees the order did not
+// execute. Pending, partial, timeout and unknown retcodes are ambiguous.
+func RetcodeDefinitelyRejected(code int64) bool {
+	return definiteRejectRetcodes[code]
+}
+
+func newHTTPError(path string, status int, body []byte) *HTTPError {
+	raw := strings.TrimSpace(string(body))
+	message := raw
+	var payload struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal(body, &payload) == nil {
+		switch {
+		case strings.TrimSpace(payload.Error) != "":
+			message = strings.TrimSpace(payload.Error)
+		case strings.TrimSpace(payload.Message) != "":
+			message = strings.TrimSpace(payload.Message)
+		case strings.TrimSpace(payload.Detail) != "":
+			message = strings.TrimSpace(payload.Detail)
+		}
+	}
+	return &HTTPError{Path: path, StatusCode: status, Message: message, Body: raw}
 }
 
 type RuntimeConfig struct {
@@ -103,7 +176,7 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("market: %s: read body: %w", path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("market: %s: status %d: %s", path, resp.StatusCode, body)
+		return newHTTPError(path, resp.StatusCode, body)
 	}
 	return json.Unmarshal(body, out)
 }
@@ -129,7 +202,7 @@ func (c *Client) post(ctx context.Context, path string, in, out any) error {
 		return fmt.Errorf("market: %s: read body: %w", path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("market: %s: status %d: %s", path, resp.StatusCode, body)
+		return newHTTPError(path, resp.StatusCode, body)
 	}
 	return json.Unmarshal(body, out)
 }
@@ -204,8 +277,11 @@ func (c *Client) Close(ctx context.Context, ticket int64) (float64, error) {
 	if err := c.post(ctx, "/close", map[string]any{"ticket": ticket}, &out); err != nil {
 		return 0, err
 	}
-	if out.Retcode != 10009 && out.Retcode != 10010 {
-		return 0, fmt.Errorf("market: close %d rejected, retcode %d", ticket, out.Retcode)
+	if out.Retcode != 10009 {
+		if RetcodeDefinitelyRejected(out.Retcode) {
+			return 0, fmt.Errorf("market: close %d rejected, retcode %d", ticket, out.Retcode)
+		}
+		return 0, fmt.Errorf("market: close %d ambiguous, retcode %d", ticket, out.Retcode)
 	}
 	if out.Price <= 0 {
 		return 0, fmt.Errorf("market: close %d returned non-positive price %v", ticket, out.Price)
@@ -239,6 +315,7 @@ type Deal struct {
 	Profit     float64 `json:"profit"`
 	Commission float64 `json:"commission"`
 	Swap       float64 `json:"swap"`
+	Time       int64   `json:"time"`
 	Comment    string  `json:"comment"`
 }
 
@@ -263,6 +340,53 @@ type SymbolInfo struct {
 	VolumeMax    float64 `json:"volume_max"`
 	VolumeStep   float64 `json:"volume_step"`
 	Digits       int     `json:"digits"`
+	FillingMode  int     `json:"filling_mode"`
+	SwapLong     float64 `json:"swap_long"`
+	SwapShort    float64 `json:"swap_short"`
+}
+
+// PositionCosts is the authoritative broker-side cost/profit aggregate for a
+// closed position, derived from MT5 history deals.
+type PositionCosts struct {
+	HasExit    bool
+	Profit     float64
+	Commission float64
+	Swap       float64
+	ExitPrice  float64
+}
+
+func AggregatePositionCosts(deals []Deal, ticket int64) PositionCosts {
+	var out PositionCosts
+	var weighted, exitVol, lastPrice float64
+	for _, deal := range deals {
+		if deal.Position != ticket {
+			continue
+		}
+		out.Commission += deal.Commission
+		out.Swap += deal.Swap
+		if deal.Entry == 1 || deal.Entry == 2 || deal.Entry == 3 {
+			out.HasExit = true
+			out.Profit += deal.Profit
+			weighted += deal.Price * deal.Volume
+			exitVol += deal.Volume
+			lastPrice = deal.Price
+		}
+	}
+	switch {
+	case exitVol > 0:
+		out.ExitPrice = weighted / exitVol
+	case out.HasExit:
+		out.ExitPrice = lastPrice
+	}
+	return out
+}
+
+func (c *Client) PositionCosts(ctx context.Context, ticket int64, days int) (PositionCosts, error) {
+	deals, err := c.Deals(ctx, days)
+	if err != nil {
+		return PositionCosts{}, err
+	}
+	return AggregatePositionCosts(deals, ticket), nil
 }
 
 type SymbolSummary struct {

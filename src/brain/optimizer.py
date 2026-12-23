@@ -379,18 +379,22 @@ def _parse_ts(value) -> float:
         return 0.0
 
 
-def _costs_for(symbol: str, info: dict) -> engine.Costs:
-    import engine
-
-    spread = 0.0
-    try:
-        tick = core_client.price(symbol)
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        spread = 0.0
-    tick_size = float(info.get("tick_size") or 0.0)
-    tick_value = float(info.get("tick_value") or 0.0)
-    return engine.Costs(spread=spread, tick_size=tick_size, tick_value=tick_value)
+def _costs_for(symbol: str, info: dict | None = None) -> engine.Costs:
+    if isinstance(info, dict) and "tick_size" in info and "tick_value" in info:
+        try:
+            tick = core_client.price(symbol)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+        ) as exc:
+            raise simulation.CostsUnavailable(
+                f"price unavailable for {symbol}: {exc}"
+            ) from exc
+        return simulation.costs_from_payloads(symbol, tick, info)
+    return simulation.live_costs(core_client, symbol)
 
 
 def _bars(rows: list[dict]) -> list[engine.Bar]:
@@ -422,10 +426,10 @@ def _windows(symbol: str, bars: list[engine.Bar], timeframe: str) -> list[dict]:
         if idx_end - idx < 100:
             continue
         window = bars[max(0, idx - WARMUP_BARS) : idx_end]
-        try:
-            events = core_client.news_events(max(0, start - 7200), end + 7200)
-        except (OSError, ValueError, KeyError, RuntimeError):
-            events = []
+        coverage_getter = getattr(core_client, "news_coverage", None)
+        if not callable(coverage_getter) or not coverage_getter(start, end):
+            raise ValueError("optimizer: news_calendar_coverage_missing")
+        events = core_client.news_events(max(0, start - 7200), end + 7200)
         out.append(
             {
                 "symbol": symbol,
@@ -577,7 +581,14 @@ def _active_workspaces(canonical: str, workspaces: list[dict]) -> list[dict]:
 def _pending_replay(symbol: str) -> bool:
     try:
         tests = core_client.replay_tests()
-    except (OSError, ValueError, KeyError, RuntimeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ):
         return False
     for test in tests:
         ws = test.get("workspace") or {}
@@ -591,23 +602,44 @@ def poll_once() -> int:
     if callable(state_getter):
         try:
             core_state = state_getter()
-        except (OSError, ValueError, KeyError, RuntimeError):
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ):
             core_state = {}
-        if core_state.get("bootstrap_ready") is False:
+        if isinstance(core_state, dict) and core_state.get("bootstrap_ready") is False:
             print("optimizer: waiting for default paper slots bootstrap", flush=True)
             return 0
     try:
         symbols = core_client.canonical_symbols()
         workspaces = core_client.workspaces()
         settings = core_client.settings()
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         print(f"optimizer: core unavailable ({exc})", flush=True)
         return 0
     th = _thresholds(settings)
     profile = _profile(settings)
     try:
         cursors = {str(c.get("symbol") or ""): c for c in core_client.replay_cursors()}
-    except (OSError, ValueError, KeyError, RuntimeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ):
         cursors = {}
     created = 0
     for info in symbols:
@@ -629,7 +661,14 @@ def poll_once() -> int:
             if ws.get("status") == "paper":
                 try:
                     verdict = core_client.gate(int(ws["id"]))
-                except (OSError, ValueError, KeyError, RuntimeError):
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    RuntimeError,
+                    TypeError,
+                    ArithmeticError,
+                ):
                     verdict = {}
                 if verdict.get("pass"):
                     need_candidate = False
@@ -662,7 +701,10 @@ def poll_once() -> int:
                     flush=True,
                 )
                 continue
-            costs = _costs_for(symbol, info)
+            if "swap_long" in info or "swap_short" in info:
+                costs = _costs_for(symbol, info)
+            else:
+                costs = _costs_for(symbol)
             best = None
             for candidate in CANDIDATE_LIBRARY:
                 score, results = _evaluate_candidate(
@@ -716,7 +758,14 @@ def poll_once() -> int:
                 f"pf={recent['pf']:.2f} dd={recent['dd']:.1f}",
                 flush=True,
             )
-        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
             print(f"optimizer: {canonical} skipped ({exc})", flush=True)
     return created
 
@@ -730,7 +779,14 @@ def main(stop_event: threading.Event | None = None, on_heartbeat=None) -> int:
             if time.time() - last_success >= INTERVAL_SECONDS:
                 poll_once()
                 last_success = time.time()
-        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
             print(f"optimizer: poll skipped ({exc})", flush=True)
         if stop_event is not None:
             if stop_event.wait(5.0):

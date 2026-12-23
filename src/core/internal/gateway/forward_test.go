@@ -1,6 +1,9 @@
 package gateway
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestAutoLiveEligible(t *testing.T) {
 	cases := []struct {
@@ -26,5 +29,18 @@ func TestAutoLiveEligible(t *testing.T) {
 					tc.allowLive, tc.halted, tc.openPositions, tc.executionMode, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPauseAgeElapsedRequiresFullSixtyDays(t *testing.T) {
+	paused := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if pauseAgeElapsed(paused.Add(ForwardTestDuration-time.Second), paused) {
+		t.Fatal("59d23h59m59s must not clear a safety pause")
+	}
+	if !pauseAgeElapsed(paused.Add(ForwardTestDuration), paused) {
+		t.Fatal("full 60 days must allow resume")
+	}
+	if pauseAgeElapsed(paused.Add(ForwardTestDuration*2), time.Time{}) {
+		t.Fatal("zero paused_at must not allow resume")
 	}
 }

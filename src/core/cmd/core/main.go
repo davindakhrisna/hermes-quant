@@ -17,6 +17,7 @@ import (
 	"hermes-quant/core/internal/api"
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/brokerconfig"
+	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/history"
 	"hermes-quant/core/internal/market"
@@ -29,6 +30,9 @@ func main() {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		log.Fatal("core: DATABASE_URL is required")
+	}
+	if strings.TrimSpace(os.Getenv("CORE_ADMIN_TOKEN")) == "" {
+		log.Fatal("core: CORE_ADMIN_TOKEN is required")
 	}
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -65,6 +69,27 @@ func main() {
 	}
 
 	gw := gateway.New(st.Pool, orderBroker)
+	if marketClient != nil {
+		gw.SetSymbolResolver(func(ctx context.Context, q canonical.Querier, instrument, stored string) string {
+			if symbol, ok := canonical.ResolveWorkspaceSymbol(ctx, q, marketClient, instrument, stored); ok && symbol != "" {
+				return symbol
+			}
+			if trimmed := strings.TrimSpace(stored); trimmed != "" {
+				return trimmed
+			}
+			return ""
+		})
+		gw.SetBrokerPositionCounter(func(ctx context.Context) (int, error) {
+			positions, err := marketClient.Positions(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return len(positions), nil
+		})
+		gw.SetPositionCosts(func(ctx context.Context, ticket int64, days int) (market.PositionCosts, error) {
+			return marketClient.PositionCosts(ctx, ticket, days)
+		})
+	}
 	if err := gw.SeedAccount(ctx, equity, mode); err != nil {
 		log.Fatalf("core: %v", err)
 	}

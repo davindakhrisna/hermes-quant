@@ -127,6 +127,8 @@ func recordWorkspaceLearningCardTx(ctx context.Context, tx pgx.Tx, id int64) err
 		Scan(&replayStatus, &latestReplayMetrics, &latestReplayReasons); err == nil {
 		replayMetrics = string(latestReplayMetrics)
 		replayReasons = string(latestReplayReasons)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
 	}
 
 	verdict := "mixed"
@@ -316,6 +318,21 @@ func archiveWorkspaceTx(ctx context.Context, tx pgx.Tx, id int64, now time.Time)
 	if err := stopWorkspacePaperTrackTx(ctx, tx, id, "stopped", now); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE replay_cursors rc
+		SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
+		    active_replay_test_id = NULL, updated_at = $2
+		FROM replay_tests rt
+		WHERE rt.workspace_id = $1 AND rt.status = 'running'
+		  AND rc.active_replay_test_id = rt.id`, id, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE replay_tests
+		SET status = 'cancelled', finished_at = $2, error = 'workspace_archived'
+		WHERE workspace_id = $1 AND status = 'running'`, id, now); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `
 		UPDATE workspaces
 		SET status = 'archived', archived_at = $2, paused_at = NULL, pause_reason = ''
@@ -471,21 +488,26 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 		if err != nil {
 			return err
 		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE replay_tests
+			SET status = 'timeout', finished_at = $2,
+			    reasons = '["replay_worker_stalled"]'::jsonb,
+			    error = 'replay worker made no progress for 24 hours'
+			WHERE id = $1 AND status = 'running'`, e.testID, now)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			_ = tx.Rollback(ctx)
+			continue
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE replay_cursors rc
 			SET replay_cursor_ts = GREATEST(rc.replay_cursor_ts, COALESCE(rt.last_bar_ts, rc.replay_cursor_ts)),
 			    active_replay_test_id = NULL, updated_at = $2
 			FROM replay_tests rt
 			WHERE rt.id = $1 AND rc.active_replay_test_id = rt.id`, e.testID, now); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE replay_tests
-			SET status = 'timeout', finished_at = $2,
-			    reasons = '["replay_worker_stalled"]'::jsonb,
-			    error = 'replay worker made no progress for 24 hours'
-			WHERE id = $1 AND status = 'running'`, e.testID, now); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
 		}
@@ -512,23 +534,7 @@ func (g *Gateway) timeoutForwardTests(ctx context.Context, now time.Time) error 
 }
 
 func thresholdsFromSnapshot(raw []byte) gate.Thresholds {
-	t := gate.DefaultThresholds()
-	var p ReplayProfile
-	if len(raw) == 0 || json.Unmarshal(raw, &p) != nil {
-		return t
-	}
-	if p.GateTargetTrades > 0 {
-		t.TargetTrades = p.GateTargetTrades
-	}
-	t.MinExpectancy = p.GateMinExpectancyR
-	if p.GateMinPF > 0 {
-		t.MinProfitFactor = p.GateMinPF
-	}
-	if p.GateMaxDDR > 0 {
-		t.MaxDrawdownR = p.GateMaxDDR
-	}
-	t.MinLast50 = p.GateMinLast50R
-	return t
+	return gate.ThresholdsFromProfile(raw)
 }
 
 func autoLiveEligible(allowLive, halted bool, openPositions int, executionMode string) bool {
@@ -539,18 +545,18 @@ func autoLiveEligible(allowLive, halted bool, openPositions int, executionMode s
 // instrument's candidate replaces that instrument's paper slot immediately;
 // if the instrument is currently live it replaces live only after the account
 // is flat. Parallel slots for other instruments are never disturbed.
-func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
-	now := g.now().UTC()
-	tx, err := g.pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+type promotionCandidate struct {
+	testID, workspaceID           int64
+	instrument, symbol, timeframe string
+	sessionStart                  string
+	snapshot                      []byte
+}
 
-	var testID, candidateID int64
-	var instrument, symbol, timeframe, sessionStart string
-	var snapshot []byte
-	err = tx.QueryRow(ctx, `
+// TryAutoPromote consumes the best eligible PASS replay candidate. Candidates
+// blocked on a live instrument with open positions or pending/unknown intents
+// are skipped rather than starving lower-ranked parallel-instrument candidates.
+func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
+	rows, err := g.pool.Query(ctx, `
 		SELECT ft.id, ft.workspace_id, w.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, ft.profile_snapshot
 		FROM replay_tests ft
 		JOIN workspaces w ON w.id = ft.workspace_id
@@ -558,17 +564,69 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		WHERE ft.status = 'passed' AND w.status = 'draft'
 		ORDER BY COALESCE((ft.metrics->>'expectancy_r')::double precision, -1e9) DESC,
 		         ft.finished_at ASC NULLS LAST, ft.id ASC
-		LIMIT 1
-		FOR UPDATE OF w`).Scan(&testID, &candidateID, &instrument, &symbol, &timeframe, &sessionStart, &snapshot)
+		LIMIT 100`)
+	if err != nil {
+		return false, err
+	}
+	var candidates []promotionCandidate
+	for rows.Next() {
+		var c promotionCandidate
+		if err := rows.Scan(&c.testID, &c.workspaceID, &c.instrument, &c.symbol, &c.timeframe, &c.sessionStart, &c.snapshot); err != nil {
+			rows.Close()
+			return false, err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	now := g.now().UTC()
+	for _, cand := range candidates {
+		promoted, err := g.tryPromoteCandidate(ctx, cand.testID, now)
+		if err != nil {
+			return false, err
+		}
+		if promoted {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (g *Gateway) tryPromoteCandidate(ctx context.Context, testID int64, now time.Time) (bool, error) {
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var candidateID int64
+	var instrument, symbol, timeframe, sessionStart string
+	var snapshot []byte
+	err = tx.QueryRow(ctx, `
+		SELECT ft.workspace_id, w.instrument, c.broker_symbol, c.timeframe, c.session_start_utc, ft.profile_snapshot
+		FROM replay_tests ft
+		JOIN workspaces w ON w.id = ft.workspace_id
+		JOIN workspace_configs c ON c.workspace_id = w.id
+		WHERE ft.id = $1 AND ft.status = 'passed' AND w.status = 'draft'
+		FOR UPDATE OF w, ft`, testID).
+		Scan(&candidateID, &instrument, &symbol, &timeframe, &sessionStart, &snapshot)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
-	symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, instrument, symbol)
+	symbol = g.resolveWorkspaceSymbol(ctx, tx, instrument, symbol)
 
-	rows, err := tx.Query(ctx, `SELECT r_multiple, closed_at FROM replay_trades WHERE replay_test_id = $1 ORDER BY seq ASC`, testID)
+	rows, err := tx.Query(ctx, `
+		SELECT r_multiple, closed_at FROM replay_trades
+		WHERE replay_test_id = $1 ORDER BY closed_at ASC, seq ASC`, testID)
 	if err != nil {
 		return false, err
 	}
@@ -606,8 +664,6 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	// Locate the active slot for this instrument (if any), locking the live row
-	// first to keep lock order consistent with Activate and PlaceIntent.
 	var liveID int64
 	hasLive := true
 	err = tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE status = 'live' FOR UPDATE`).Scan(&liveID)
@@ -635,6 +691,10 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
+	brokerOpen, err := g.brokerPositionCount(ctx)
+	if err != nil {
+		return false, fmt.Errorf("gateway: verify broker flatness: %w", err)
+	}
 
 	if liveSameInstrument {
 		var open, pending int
@@ -645,7 +705,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 			SELECT count(*) FROM intents WHERE state IN ('proposed', 'sent', 'unknown')`).Scan(&pending); err != nil {
 			return false, err
 		}
-		if open > 0 || pending > 0 {
+		if open > 0 || pending > 0 || brokerOpen > 0 {
 			return false, nil
 		}
 		if err := archiveWorkspaceTx(ctx, tx, liveID, now); err != nil {
@@ -682,7 +742,7 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 				SELECT count(*) FROM intents WHERE state IN ('proposed', 'sent', 'unknown')`).Scan(&pending); err != nil {
 				return false, err
 			}
-			open += pending
+			open += pending + brokerOpen
 			autoLive = autoLiveEligible(allowLive, halted, open, executionMode)
 		}
 		if autoLive {
@@ -705,8 +765,6 @@ func (g *Gateway) TryAutoPromote(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	// Archive other passed draft candidates for the same instrument so the slot
-	// has a single winner; candidates for other instruments continue in parallel.
 	rows, err = tx.Query(ctx, `
 		SELECT w.id FROM workspaces w
 		WHERE w.status = 'draft' AND w.instrument = $1 AND w.id <> $2
@@ -783,14 +841,7 @@ func (g *Gateway) resumePausedLive(ctx context.Context, now time.Time) error {
 	if passed > 0 {
 		return nil
 	}
-	var finishedSincePause int
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM replay_tests
-		WHERE created_at >= $1 AND finished_at IS NOT NULL
-		  AND status IN ('failed', 'timeout', 'cancelled')`, pausedAt).Scan(&finishedSincePause); err != nil {
-		return err
-	}
-	if now.Sub(pausedAt) < ForwardTestDuration && finishedSincePause == 0 {
+	if !pauseAgeElapsed(now, pausedAt) {
 		return nil
 	}
 	if _, err := tx.Exec(ctx, `
@@ -798,6 +849,13 @@ func (g *Gateway) resumePausedLive(ctx context.Context, now time.Time) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func pauseAgeElapsed(now, pausedAt time.Time) bool {
+	if pausedAt.IsZero() {
+		return false
+	}
+	return now.Sub(pausedAt) >= ForwardTestDuration
 }
 
 func mustJSON(v any) []byte {

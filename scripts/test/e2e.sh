@@ -11,23 +11,46 @@ if [[ "${E2E_CONFIRM:-}" != "yes" ]]; then
 	exit 1
 fi
 
-ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
+ENV_FILE="${ENV_FILE:-.env}"
+export ENV_FILE
+[[ -f "$ENV_FILE" ]] || {
+	echo "e2e: missing $ENV_FILE; copy .env.example to .env and set real secrets" >&2
+	exit 1
+}
 DC=(docker compose --env-file "$ENV_FILE")
-bridge_mode=$("${DC[@]}" exec -T bridge python -c "import json, urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5)).get('trading_mode', 'NORMAL'))" 2>/dev/null || echo NORMAL)
+bridge_mode=$("${DC[@]}" exec -T bridge python -c "import json, urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5)).get('trading_mode', 'NORMAL'))") || {
+	echo "e2e: bridge healthz unreachable" >&2
+	exit 1
+}
 
-E2E_DB="${E2E_DB:-${POSTGRES_DB:-cloudquant}}"
+E2E_DB="${E2E_DB:-$("${DC[@]}" exec -T postgres sh -c "printf %s \"\$POSTGRES_DB\"" 2>/dev/null || true)}"
+[[ -n "$E2E_DB" ]] || {
+	echo "e2e: cannot resolve POSTGRES_DB from the postgres container" >&2
+	exit 1
+}
 E2E_CORE_MODE="${E2E_CORE_MODE:-compose}"
 E2E_CORE_CTR="${E2E_CORE_CTR:-core}"
 E2E_RUNNER_MODE="${E2E_RUNNER_MODE:-compose}"
-E2E_RUNNER_IMAGE="${E2E_RUNNER_IMAGE:-hermes-quant-brain}"
+if [[ -z "${E2E_RUNNER_IMAGE:-}" ]]; then
+	E2E_RUNNER_IMAGE=$("${DC[@]}" config --format json | jq -r '.services.brain.image')
+fi
+[[ -n "$E2E_RUNNER_IMAGE" ]] || {
+	echo "e2e: cannot resolve the brain image" >&2
+	exit 1
+}
 E2E_CORE_INTERNAL="${E2E_CORE_INTERNAL:-http://core:8080}"
 E2E_NET="${E2E_NET:-}"
+if [[ "$E2E_CORE_MODE" == "docker" ]]; then
+	ADMIN_TOKEN="${E2E_ADMIN_TOKEN:-$(docker exec "$E2E_CORE_CTR" sh -c "printf %s \"\$CORE_ADMIN_TOKEN\"" 2>/dev/null || true)}"
+else
+	ADMIN_TOKEN="${E2E_ADMIN_TOKEN:-$("${DC[@]}" exec -T core sh -c "printf %s \"\$CORE_ADMIN_TOKEN\"" 2>/dev/null || true)}"
+fi
 
 core_curl() {
 	if [[ "$E2E_CORE_MODE" == "docker" ]]; then
-		docker exec "$E2E_CORE_CTR" curl -sS "$@"
+		docker exec "$E2E_CORE_CTR" curl -sS -H "X-Admin-Token: $ADMIN_TOKEN" "$@"
 	else
-		"${DC[@]}" exec -T "$E2E_CORE_CTR" curl -sS "$@"
+		"${DC[@]}" exec -T "$E2E_CORE_CTR" curl -sS -H "X-Admin-Token: $ADMIN_TOKEN" "$@"
 	fi
 }
 
@@ -65,7 +88,7 @@ status_of() {
 }
 
 psql_t() {
-	"${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d "$E2E_DB" -tAc "$1"
+	"${DC[@]}" exec -T postgres sh -c "psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$1\" -tAc \"\$2\"" sh "$E2E_DB" "$1"
 }
 
 close_test_positions() {
@@ -85,6 +108,12 @@ finally:
     bridge.close_rpyc(client)
 PY
 }
+
+open_positions=$(psql_t "SELECT count(*) FROM positions")
+[[ "$open_positions" == "0" ]] || fail "e2e: account is not flat ($open_positions open positions); flatten before destructive run"
+halted_state=$(psql_t "SELECT halted FROM accounts WHERE id = 1")
+[[ "$halted_state" == "f" || "$halted_state" == "false" ]] || fail "e2e: account is halted; clear halt before destructive run"
+echo "e2e: maintenance confirmation E2E_CONFIRM=yes; database $E2E_DB"
 
 close_test_positions
 psql_t "TRUNCATE notifications, copilot_signals, replay_trades, replay_tests, replay_cursors, paper_trades, paper_tracks, knowledge_cards, proposals, postmortems, trades, fills, positions, intents, workspace_configs, workspaces RESTART IDENTITY CASCADE" >/dev/null
@@ -445,7 +474,7 @@ dump=$(find backups -maxdepth 1 -name 'hermes-quant-*.sql.gz' -printf '%T@ %p\n'
 pass "backup written ($dump)"
 
 bash scripts/ops/restore.sh "$dump" e2e_restore >/dev/null
-tables=$("${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d e2e_restore -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'")
+tables=$("${DC[@]}" exec -T postgres sh -c "psql -U \"\$POSTGRES_USER\" -d e2e_restore -tAc \"SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'\"" | tr -d '[:space:]')
 [[ "$tables" -ge 14 ]] || fail "restore produced only $tables tables"
-"${DC[@]}" exec -T postgres psql -U "${POSTGRES_USER:-cloudquant}" -d postgres -c "DROP DATABASE e2e_restore" >/dev/null
+"${DC[@]}" exec -T postgres sh -c "psql -U \"\$POSTGRES_USER\" -d postgres -c \"DROP DATABASE e2e_restore\"" >/dev/null
 pass "restore verified ($tables tables)"

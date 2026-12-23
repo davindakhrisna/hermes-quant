@@ -172,12 +172,16 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if initialEquity != nil && *initialEquity > 0 {
 		initEq = *initialEquity
 	}
+	var flowErr error
 	if flowCursor == nil || math.Abs(acc.Balance-prevBalance) > 0.005 {
 		deals, err := s.client.Deals(ctx, flowLookbackDays)
 		if err != nil {
-			return fmt.Errorf("account: reading capital-flow deals: %w", err)
-		}
-		if flowCursor == nil {
+			// Do not skip breaker evaluation because capital-flow history is
+			// unavailable; if the ladder does not already halt, the unresolved
+			// flow fails closed below.
+			flowErr = fmt.Errorf("account: reading capital-flow deals: %w", err)
+			log.Printf("%v (breaker evaluation continues; fail-closed halt if unresolved)", flowErr)
+		} else if flowCursor == nil {
 			cursor := MaxDealTicket(deals)
 			flowCursor = &cursor
 		} else {
@@ -190,6 +194,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 				log.Printf("account: external capital flow %.2f adjusted drawdown baselines", flow)
 			}
 		}
+	}
+	var flowCursorArg any
+	if flowCursor != nil {
+		flowCursorArg = *flowCursor
 	}
 
 	var sessionStart string
@@ -206,7 +214,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		dayStart = acc.Equity
 		dayAt = &dayBoundary
 		if halted && ResumeNow(ctx, s.pool, "account-daily") == nil {
-			_ = s.pool.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1").Scan(&halted)
+			if err := s.pool.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1").Scan(&halted); err != nil {
+				return err
+			}
 		}
 	}
 	if weekAt == nil || now.Sub(*weekAt) >= 7*24*time.Hour {
@@ -214,11 +224,19 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		weekAt = &dayBoundary
 		// Resume policy A: a weekly halt clears itself when a new week starts.
 		if halted && ResumeNow(ctx, s.pool, "account-weekly") == nil {
-			_ = s.pool.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1").Scan(&halted)
+			if err := s.pool.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1").Scan(&halted); err != nil {
+				return err
+			}
 		}
 	}
 	if peak < acc.Equity {
 		peak = acc.Equity
+	}
+	persistBalance := acc.Balance
+	if flowErr != nil {
+		// Keep the previous balance so the next sync still detects a balance
+		// move and retries capital-flow reconciliation instead of losing it.
+		persistBalance = prevBalance
 	}
 	if dayRolled {
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
@@ -228,7 +246,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			day_start_equity = $4, day_start_at = $5, day_pnl = 0,
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
 			flow_cursor_ticket = $10 WHERE id = 1`,
-			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor,
+			acc.Equity, persistBalance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, flowCursorArg,
 			acc.Login, strings.TrimSpace(acc.Server)); err != nil {
 			return err
 		}
@@ -241,7 +259,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			day_start_equity = $4, day_start_at = $5,
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
 			flow_cursor_ticket = $10 WHERE id = 1`,
-			acc.Equity, acc.Balance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, *flowCursor,
+			acc.Equity, persistBalance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, flowCursorArg,
 			acc.Login, strings.TrimSpace(acc.Server)); err != nil {
 			return err
 		}
@@ -273,25 +291,129 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if !halted && result.Halt {
 		log.Printf("account: %s, peak %.2f%% week %.2f%%", result.Reason, result.PeakPct, result.WeekPct)
 		if err := HaltNow(ctx, s.pool, result.Reason, result.Source); err != nil {
-			return err
+			return errors.Join(flowErr, err)
 		}
-		return CloseAll(ctx, s.client)
+		if err := CloseAll(ctx, s.client); err != nil {
+			return errors.Join(flowErr, err)
+		}
+		return flowErr
 	}
 	if halted {
-		return CloseAll(ctx, s.client)
+		if err := CloseAll(ctx, s.client); err != nil {
+			return errors.Join(flowErr, err)
+		}
+		if err := s.checkUntrackedPositions(ctx); err != nil {
+			flowErr = errors.Join(flowErr, err)
+		}
+		return flowErr
 	}
-	return nil
+	if flowErr != nil {
+		// Capital-flow data is unavailable while the balance moved; halting is
+		// the only conservative choice because an unadjusted deposit could mask
+		// drawdown in the breaker ladder.
+		reason := "capital flow sync unavailable: " + flowErr.Error()
+		if err := HaltNow(ctx, s.pool, reason, "account-sync"); err != nil {
+			return errors.Join(flowErr, err)
+		}
+		if err := CloseAll(ctx, s.client); err != nil {
+			return errors.Join(flowErr, err)
+		}
+		return flowErr
+	}
+	if err := s.checkUntrackedPositions(ctx); err != nil {
+		flowErr = errors.Join(flowErr, err)
+	}
+	return flowErr
 }
 
-// HaltNow marks the account halted and records why. Repeated calls are safe.
+func (s *Syncer) checkUntrackedPositions(ctx context.Context) error {
+	positions, err := s.client.Positions(ctx)
+	if err != nil {
+		return fmt.Errorf("account: reading broker positions: %w", err)
+	}
+	if len(positions) == 0 {
+		return nil
+	}
+	rows, err := s.pool.Query(ctx, "SELECT ticket FROM positions")
+	if err != nil {
+		return err
+	}
+	var tracked []string
+	for rows.Next() {
+		var ticket string
+		if err := rows.Scan(&ticket); err != nil {
+			rows.Close()
+			return err
+		}
+		tracked = append(tracked, ticket)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	untracked := UntrackedBrokerTickets(positions, tracked)
+	if len(untracked) == 0 {
+		return nil
+	}
+	reason := fmt.Sprintf("broker position(s) absent from ledger: %s", strings.Join(untracked, ", "))
+	if err := HaltNow(ctx, s.pool, reason, "account-reconcile"); err != nil {
+		return errors.Join(errors.New("account: "+reason), err)
+	}
+	return errors.New("account: " + reason)
+}
+
+// UntrackedBrokerTickets returns broker position tickets that have no matching
+// row in the local ledger. This is a fail-closed reconciliation mismatch.
+func UntrackedBrokerTickets(positions []market.Position, tracked []string) []string {
+	known := make(map[string]bool, len(tracked))
+	for _, t := range tracked {
+		known[strings.TrimSpace(t)] = true
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, p := range positions {
+		ticket := strconv.FormatInt(p.Ticket, 10)
+		if known[ticket] || seen[ticket] {
+			continue
+		}
+		seen[ticket] = true
+		out = append(out, ticket)
+	}
+	return out
+}
+
+// HaltNow marks the account halted and records why atomically. Repeated calls
+// are safe.
 func HaltNow(ctx context.Context, pool *pgxpool.Pool, reason, source string) error {
-	if _, err := pool.Exec(ctx, "UPDATE accounts SET halted = true WHERE id = 1 AND halted = false"); err != nil {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	if _, err := pool.Exec(ctx, "INSERT INTO halts (reason, source) VALUES ($1, $2)", reason, source); err != nil {
+	defer func() { _ = tx.Rollback(ctx) }()
+	var currentlyHalted bool
+	if err := tx.QueryRow(ctx, "SELECT halted FROM accounts WHERE id = 1 FOR UPDATE").Scan(&currentlyHalted); err != nil {
 		return err
 	}
-	return nil
+	if _, err := tx.Exec(ctx, "UPDATE accounts SET halted = true WHERE id = 1"); err != nil {
+		return err
+	}
+	insertHalt := !currentlyHalted
+	if !insertHalt {
+		var existing int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM halts
+			WHERE cleared_at IS NULL AND source = $1 AND reason = $2`, source, reason).Scan(&existing); err != nil {
+			return err
+		}
+		insertHalt = existing == 0
+	}
+	if insertHalt {
+		if _, err := tx.Exec(ctx, "INSERT INTO halts (reason, source) VALUES ($1, $2)", reason, source); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // ResumeNow clears the halt. Positions are not touched.

@@ -11,13 +11,60 @@ import urllib.request
 CORE_URL = os.environ.get("CORE_URL", "http://core:8080")
 
 
+def _decode_http_error(exc: urllib.error.HTTPError) -> tuple[str, dict, str]:
+    try:
+        raw = exc.read().decode("utf-8", "replace")
+    except (AttributeError, OSError, ValueError):
+        raw = ""
+    payload: dict = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            payload = {}
+    detail = ""
+    if payload:
+        detail = str(payload.get("reason") or payload.get("error") or "")
+    if not detail:
+        detail = raw.strip() or str(exc.reason or "")
+    if detail and detail not in str(exc.msg or ""):
+        exc.msg = f"{exc.msg}: {detail}"
+    return detail, payload, raw
+
+
+def http_error_info(exc: urllib.error.HTTPError) -> tuple[str, dict]:
+    cached = getattr(exc, "core_payload", None)
+    if isinstance(cached, dict):
+        detail = str(
+            getattr(exc, "core_detail", "")
+            or cached.get("reason")
+            or cached.get("error")
+            or ""
+        )
+        return detail, cached
+    detail, payload, raw = _decode_http_error(exc)
+    exc.core_detail = detail
+    exc.core_payload = payload
+    exc.core_body = raw
+    return detail, payload
+
+
 def _request(method: str, path: str, body: dict | None = None, timeout: float = 5.0):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(CORE_URL + path, data=data, method=method)
     if data is not None:
         request.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        payload = response.read()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as exc:
+        detail, parsed, raw = _decode_http_error(exc)
+        exc.core_detail = detail
+        exc.core_payload = parsed
+        exc.core_body = raw
+        raise
     return json.loads(payload) if payload else {}
 
 
@@ -41,7 +88,7 @@ def modify_position(
         body["sl"] = sl
     if tp is not None:
         body["tp"] = tp
-    return _request("POST", f"/api/positions/{ticket}/modify", body)
+    return _request("POST", f"/api/positions/{ticket}/modify", body, timeout=45.0)
 
 
 def bars(
@@ -92,6 +139,7 @@ def workspaces() -> list[dict]:
 
 def replay_cursors() -> list[dict]:
     return _request("GET", "/api/replay/cursors", timeout=10.0).get("cursors", [])
+
 
 def canonical_symbols() -> list[dict]:
     return _request("GET", "/api/canonical-symbols", timeout=10.0)["symbols"]
@@ -239,12 +287,15 @@ def record_postmortem(row: dict) -> dict:
 
 
 def place(intent: dict) -> dict:
-    return _request("POST", "/api/intents", intent)
+    return _request("POST", "/api/intents", intent, timeout=45.0)
 
 
 def close_position(ticket: str) -> dict:
     return _request(
-        "POST", f"/api/positions/{urllib.parse.quote(str(ticket), safe='')}/close", {}
+        "POST",
+        f"/api/positions/{urllib.parse.quote(str(ticket), safe='')}/close",
+        {},
+        timeout=45.0,
     )
 
 

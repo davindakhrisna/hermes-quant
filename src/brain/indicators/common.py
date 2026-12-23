@@ -19,18 +19,18 @@ def atr_series(bars: Sequence, period: int = 14) -> list[float]:
     n = len(bars)
     if n == 0 or period < 1:
         return [0.0] * n
-    trs = [bars[0].high - bars[0].low]
-    for prev, curr in itertools.pairwise(bars):
-        trs.append(true_range(prev.close, curr.high, curr.low))
-    out: list[float] = [0.0] * n
-    running = 0.0
-    for i, tr in enumerate(trs):
-        running += tr
-        if i >= period:
-            running -= trs[i - period]
-            out[i] = running / period
-        elif i >= 1:
-            out[i] = running / (i + 1)
+    trs = [0.0] * n
+    for i in range(1, n):
+        trs[i] = true_range(bars[i - 1].close, bars[i].high, bars[i].low)
+    prefix = [0.0] * (n + 1)
+    for i in range(n):
+        prefix[i + 1] = prefix[i] + trs[i]
+    out = [0.0] * n
+    for i in range(1, n):
+        if i <= period:
+            out[i] = prefix[i + 1] / i
+        else:
+            out[i] = (prefix[i + 1] - prefix[i - period + 1]) / period
     return out
 
 
@@ -72,23 +72,13 @@ def ema_series(closes: Sequence[float], period: int) -> list[float]:
 def ema_last(closes: Sequence[float], period: int) -> float:
     if period < 1 or len(closes) < period:
         return 0.0
-    window = closes[-(period * 3) :]
-    weight = 2.0 / (period + 1)
-    val = sum(window[:period]) / period
-    for price in window[period:]:
-        val = price * weight + val * (1.0 - weight)
-    return val
+    return ema_series(closes, period)[-1]
 
 
 def ema_last_at(bars: Sequence, index: int, period: int) -> float:
-    if period < 1 or index + 1 < period + 1:
+    if period < 1 or index < period - 1 or index >= len(bars):
         return 0.0
-    start = max(0, index + 1 - period * 3)
-    weight = 2.0 / (period + 1)
-    value = sum(float(bars[k].close) for k in range(start, start + period)) / period
-    for k in range(start + period, index + 1):
-        value = float(bars[k].close) * weight + value * (1.0 - weight)
-    return value
+    return ema_last([float(bars[k].close) for k in range(index + 1)], period)
 
 
 def kaufman_er(closes: Sequence[float], period: int = 20) -> float:

@@ -10,13 +10,7 @@ import (
 )
 
 func (s *Server) resolveSymbol(ctx context.Context, name string) (string, error) {
-	if name == "" {
-		return "", errors.New("api: symbol is required")
-	}
-	if _, ok := canonical.CanonicalOf(name); !ok {
-		return name, nil
-	}
-	return canonical.BrokerSymbol(ctx, s.pool, name)
+	return canonical.ResolveSymbol(ctx, s.pool, s.market, name)
 }
 
 func chooseWorkspaceSymbol(canonicalSymbol, stored string, storedSelectable bool) string {
@@ -32,7 +26,11 @@ func chooseWorkspaceSymbol(canonicalSymbol, stored string, storedSelectable bool
 }
 
 func (s *Server) effectiveWorkspaceSymbol(ctx context.Context, instrument, stored string) string {
-	symbol, ok := canonical.ResolveWorkspaceSymbol(ctx, s.pool, s.market, instrument, stored)
+	return s.effectiveWorkspaceSymbolQ(ctx, s.pool, instrument, stored)
+}
+
+func (s *Server) effectiveWorkspaceSymbolQ(ctx context.Context, q canonical.Querier, instrument, stored string) string {
+	symbol, ok := canonical.ResolveWorkspaceSymbol(ctx, q, s.market, instrument, stored)
 	if ok && symbol != "" {
 		return symbol
 	}

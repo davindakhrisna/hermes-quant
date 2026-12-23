@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/gate"
 	"hermes-quant/core/internal/gateway"
 )
@@ -22,8 +22,19 @@ func (s *Server) flattenAllPositions(ctx context.Context, reason string) (int, [
 	if s.market == nil {
 		return 0, []string{"no broker connected"}
 	}
+	brokerPos, err := s.market.Positions(ctx)
+	if err != nil {
+		return 0, []string{fmt.Sprintf("broker positions unavailable: %v", err)}
+	}
 	seen := make(map[string]bool)
 	var tickets []string
+	for _, p := range brokerPos {
+		t := strconv.FormatInt(p.Ticket, 10)
+		if !seen[t] {
+			seen[t] = true
+			tickets = append(tickets, t)
+		}
+	}
 	rows, err := s.pool.Query(ctx, "SELECT ticket FROM positions")
 	if err != nil {
 		return 0, []string{err.Error()}
@@ -44,15 +55,6 @@ func (s *Server) flattenAllPositions(ctx context.Context, reason string) (int, [
 		return 0, []string{err.Error()}
 	}
 	rows.Close()
-	if brokerPos, berr := s.market.Positions(ctx); berr == nil {
-		for _, p := range brokerPos {
-			t := strconv.FormatInt(p.Ticket, 10)
-			if !seen[t] {
-				seen[t] = true
-				tickets = append(tickets, t)
-			}
-		}
-	}
 	closed := 0
 	errs := make([]string, 0)
 	for _, ticket := range tickets {
@@ -66,13 +68,36 @@ func (s *Server) flattenAllPositions(ctx context.Context, reason string) (int, [
 			errs = append(errs, fmt.Sprintf("%s: %v", ticket, err))
 			continue
 		}
-		if _, err := s.gw.RecordClose(ctx, ticket, price, reason); err != nil && !errors.Is(err, gateway.ErrNotFound) {
+		costs, cerr := s.market.PositionCosts(ctx, id, 7)
+		if cerr != nil || !costs.HasExit {
+			if cerr == nil {
+				cerr = errors.New("closing deal not found")
+			}
+			errs = append(errs, fmt.Sprintf("%s: closing costs: %v", ticket, cerr))
+			continue
+		}
+		if _, err := s.gw.RecordCloseWithCosts(ctx, ticket, price, reason,
+			costs.Profit, costs.Commission, costs.Swap, true); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: record close: %v", ticket, err))
 			continue
 		}
 		closed++
 	}
 	return closed, errs
+}
+
+func (s *Server) requireBrokerFlat(ctx context.Context) error {
+	if s.market == nil {
+		return nil
+	}
+	positions, err := s.market.Positions(ctx)
+	if err != nil {
+		return fmt.Errorf("api: verify broker flatness: %w", err)
+	}
+	if len(positions) > 0 {
+		return fmt.Errorf("%w: broker reports %d open position(s)", gateway.ErrNotFlat, len(positions))
+	}
+	return nil
 }
 
 func (s *Server) rsiPause(w http.ResponseWriter, r *http.Request) {
@@ -174,6 +199,14 @@ func (s *Server) switchLive(w http.ResponseWriter, r *http.Request) {
 	}
 	if open > 0 {
 		writeErr(w, http.StatusConflict, errors.New("api: account still has open positions after flatten"))
+		return
+	}
+	if err := s.requireBrokerFlat(r.Context()); err != nil {
+		code := http.StatusServiceUnavailable
+		if errors.Is(err, gateway.ErrNotFlat) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err)
 		return
 	}
 	var pending int
@@ -286,26 +319,11 @@ type tradeInput struct {
 }
 
 func thresholdsFromRawProfile(raw []byte) gate.Thresholds {
-	t := gate.DefaultThresholds()
-	var p gateway.ReplayProfile
-	if len(raw) == 0 || json.Unmarshal(raw, &p) != nil {
-		return t
-	}
-	if p.GateTargetTrades > 0 {
-		t.TargetTrades = p.GateTargetTrades
-	}
-	t.MinExpectancy = p.GateMinExpectancyR
-	if p.GateMinPF > 0 {
-		t.MinProfitFactor = p.GateMinPF
-	}
-	if p.GateMaxDDR > 0 {
-		t.MaxDrawdownR = p.GateMaxDDR
-	}
-	t.MinLast50 = p.GateMinLast50R
-	return t
+	return gate.ThresholdsFromProfile(raw)
 }
 
 func validateTradeInputs(trades []tradeInput) error {
+	var prevClosedAt int64
 	for _, tr := range trades {
 		if math.IsNaN(tr.RMultiple) || math.IsInf(tr.RMultiple, 0) ||
 			math.IsNaN(tr.GrossRMultiple) || math.IsInf(tr.GrossRMultiple, 0) {
@@ -314,6 +332,10 @@ func validateTradeInputs(trades []tradeInput) error {
 		if tr.OpenedAt <= 0 || tr.ClosedAt <= 0 || tr.ClosedAt < tr.OpenedAt {
 			return errors.New("api: trade timestamps must be positive and ordered")
 		}
+		if prevClosedAt > 0 && tr.ClosedAt < prevClosedAt {
+			return errors.New("api: trades must be ordered by closed_at")
+		}
+		prevClosedAt = tr.ClosedAt
 		if math.IsNaN(tr.OpenPrice) || math.IsInf(tr.OpenPrice, 0) ||
 			math.IsNaN(tr.ClosePrice) || math.IsInf(tr.ClosePrice, 0) ||
 			tr.OpenPrice <= 0 || tr.ClosePrice <= 0 {
@@ -346,6 +368,81 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Note) == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("api: resolution note is required"))
+		return
+	}
+	if s.market == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: broker unavailable; cannot verify no-fill"))
+		return
+	}
+	brokerPositions, err := s.market.Positions(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("api: broker verification failed: %w", err))
+		return
+	}
+	if len(brokerPositions) > 0 {
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: broker reports %d open position(s); resolve-unknown requires flat broker", len(brokerPositions)))
+		return
+	}
+	var intentCreated time.Time
+	var intentPayload []byte
+	if err := s.pool.QueryRow(r.Context(), `SELECT created_at, payload FROM intents WHERE id = $1`, id).Scan(&intentCreated, &intentPayload); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, errors.New("api: intent not found"))
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if age := time.Since(intentCreated); age > 90*24*time.Hour {
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: intent is %s old; broker deal history cannot verify no-fill", age.Round(time.Hour)))
+		return
+	}
+	var intentData struct {
+		Symbol string `json:"symbol"`
+		Side   string `json:"side"`
+	}
+	if err := json.Unmarshal(intentPayload, &intentData); err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("api: invalid intent payload: %w", err))
+		return
+	}
+	days := int(time.Since(intentCreated).Hours()/24) + 2
+	if days < 1 {
+		days = 1
+	}
+	if days > 90 {
+		days = 90
+	}
+	deals, err := s.market.Deals(r.Context(), days)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("api: broker deal verification failed: %w", err))
+		return
+	}
+	expectedType := 0
+	switch strings.ToLower(strings.TrimSpace(intentData.Side)) {
+	case "buy":
+		expectedType = 0
+	case "sell":
+		expectedType = 1
+	default:
+		writeErr(w, http.StatusUnprocessableEntity, errors.New("api: intent payload has invalid side"))
+		return
+	}
+	symbol := strings.TrimSpace(intentData.Symbol)
+	if symbol == "" {
+		writeErr(w, http.StatusUnprocessableEntity, errors.New("api: intent payload has no symbol"))
+		return
+	}
+	for _, deal := range deals {
+		if !strings.EqualFold(strings.TrimSpace(deal.Symbol), symbol) {
+			continue
+		}
+		if deal.Entry != 0 || deal.Type != expectedType {
+			continue
+		}
+		if deal.Time > 0 && deal.Time < intentCreated.Unix()-120 {
+			continue
+		}
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: broker deal #%d for %s %s exists; intent may have filled", deal.Ticket, symbol, intentData.Side))
 		return
 	}
 	if err := s.gw.ResolveUnknownIntent(r.Context(), id, body.Note); err != nil {
@@ -413,7 +510,7 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusConflict, errors.New("api: replay test is not running"))
 		return
 	}
-	symbol = canonical.WorkspaceBrokerSymbol(r.Context(), tx, instrument, symbol)
+	symbol = s.effectiveWorkspaceSymbolQ(r.Context(), tx, instrument, symbol)
 	samples := make([]gate.Sample, 0, len(body.Trades))
 	for _, tr := range body.Trades {
 		samples = append(samples, gate.Sample{R: tr.RMultiple, ClosedAt: tr.ClosedAt})
@@ -502,19 +599,37 @@ func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	promoted := false
+	var sideEffectErr error
 	if finalStatus == "passed" {
-		promoted, _ = s.gw.TryAutoPromote(r.Context())
+		var promoteErr error
+		promoted, promoteErr = s.gw.TryAutoPromote(r.Context())
+		if promoteErr != nil {
+			sideEffectErr = fmt.Errorf("auto-promote: %w", promoteErr)
+		}
 	} else if finalStatus == "failed" {
 		var wsStatus string
-		if err := s.pool.QueryRow(r.Context(), `SELECT status FROM workspaces WHERE id = $1`, workspaceID).Scan(&wsStatus); err == nil && wsStatus == "draft" {
-			_ = s.gw.ArchiveWorkspace(r.Context(), workspaceID, now)
+		if err := s.pool.QueryRow(r.Context(), `SELECT status FROM workspaces WHERE id = $1`, workspaceID).Scan(&wsStatus); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				sideEffectErr = fmt.Errorf("load failed candidate workspace: %w", err)
+			}
+		} else if wsStatus == "draft" {
+			if err := s.gw.ArchiveWorkspace(r.Context(), workspaceID, now); err != nil {
+				sideEffectErr = fmt.Errorf("archive failed candidate: %w", err)
+			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"test_id": testID, "status": finalStatus, "metrics": metrics,
 		"reasons": reasons, "pass": finalStatus == "passed",
 		"progress": metrics.N, "target": thresholds.TargetTrades, "promoted": promoted,
-	})
+	}
+	if sideEffectErr != nil {
+		log.Printf("api: replay test %d side effect failed: %v", testID, sideEffectErr)
+		payload["error"] = sideEffectErr.Error()
+		writeJSON(w, http.StatusServiceUnavailable, payload)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) listPaperTracks(w http.ResponseWriter, r *http.Request) {
@@ -630,7 +745,7 @@ func (s *Server) recordPaperTrackResult(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	symbol = canonical.WorkspaceBrokerSymbol(r.Context(), tx, instrument, symbol)
+	symbol = s.effectiveWorkspaceSymbolQ(r.Context(), tx, instrument, symbol)
 	samples := make([]gate.Sample, 0, len(body.Trades))
 	for _, tr := range body.Trades {
 		samples = append(samples, gate.Sample{R: tr.RMultiple, ClosedAt: tr.ClosedAt})

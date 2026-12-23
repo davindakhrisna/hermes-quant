@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,7 +18,7 @@ func TestCloseRejectsNonFillRetcodeAndZeroPrice(t *testing.T) {
 		{"zero_retcode", `{"retcode":0,"price":100.0}`, false},
 		{"zero_price", `{"retcode":10009,"price":0.0}`, false},
 		{"done_ok", `{"retcode":10009,"price":43500.5}`, true},
-		{"partial_ok", `{"retcode":10010,"price":43500.5}`, true},
+		{"partial_ambiguous_rejected", `{"retcode":10010,"price":43500.5}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,5 +74,85 @@ func TestClientAttachesBrokerRuntimeHeaders(t *testing.T) {
 	}
 	if gotOffset != "7200" || gotZone != "America/New_York" || gotMode != "HERETIC" {
 		t.Fatalf("headers offset=%q zone=%q mode=%q", gotOffset, gotZone, gotMode)
+	}
+}
+
+func TestClientSymbolCarriesSwapAndFillingFields(t *testing.T) {
+	cases := []struct {
+		name     string
+		payload  string
+		filling  int
+		swapLong float64
+		swapSh   float64
+	}{
+		{"standard account fixture", `{"name":"XAUUSDm","description":"Gold","contract_size":100,"tick_size":0.01,"tick_value":1,"volume_min":0.01,"volume_max":100,"volume_step":0.01,"digits":2,"filling_mode":1,"swap_long":-30.0,"swap_short":-10.0}`, 1, -30, -10},
+		{"cent account fixture", `{"name":"USTEC.c","description":"US Tech 100","contract_size":1,"tick_size":0.01,"tick_value":0.01,"volume_min":0.01,"volume_max":100,"volume_step":0.01,"digits":2,"filling_mode":2,"swap_long":-12.5,"swap_short":-5.0}`, 2, -12.5, -5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/symbol" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer srv.Close()
+			info, err := New(srv.URL).Symbol(context.Background(), "any")
+			if err != nil {
+				t.Fatalf("Symbol: %v", err)
+			}
+			if info.FillingMode != tc.filling || info.SwapLong != tc.swapLong || info.SwapShort != tc.swapSh {
+				t.Fatalf("symbol fields not decoded: %+v", info)
+			}
+		})
+	}
+}
+
+func TestClientHTTPErrorContractDistinguishesRejectionFromAmbiguous(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		body     string
+		rejected bool
+		message  string
+	}{
+		{422, `{"error":"Invalid stops"}`, true, "Invalid stops"},
+		{400, `{"error":"Market closed"}`, true, "Market closed"},
+		{503, `{"error":"outcome unknown"}`, false, "outcome unknown"},
+		{500, `boom`, false, "boom"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		_, err := New(srv.URL).Symbol(context.Background(), "XAUUSD")
+		srv.Close()
+		if err == nil {
+			t.Fatalf("status %d: expected error", tc.status)
+		}
+		he, ok := AsHTTPError(err)
+		if !ok || he.StatusCode != tc.status || he.Message != tc.message {
+			t.Fatalf("status %d: unexpected HTTPError: %+v ok=%v err=%v", tc.status, he, ok, err)
+		}
+		if IsRejectedError(err) != tc.rejected {
+			t.Fatalf("status %d: IsRejectedError=%v want %v", tc.status, IsRejectedError(err), tc.rejected)
+		}
+	}
+}
+
+func TestAggregatePositionCostsUsesClosingAndEntryDeals(t *testing.T) {
+	deals := []Deal{
+		{Ticket: 1, Position: 10, Entry: 0, Price: 100, Volume: 1, Commission: -0.5, Swap: -0.1},
+		{Ticket: 2, Position: 10, Entry: 1, Price: 105, Volume: 1, Profit: 25, Commission: -0.5, Swap: -0.2},
+		{Ticket: 3, Position: 11, Entry: 1, Price: 200, Volume: 1, Profit: 50, Commission: -1, Swap: 0},
+	}
+	costs := AggregatePositionCosts(deals, 10)
+	if !costs.HasExit || costs.Profit != 25 || costs.Commission != -1.0 || math.Abs(costs.Swap-(-0.3)) > 1e-9 || costs.ExitPrice != 105 {
+		t.Fatalf("unexpected costs: %+v", costs)
+	}
+	missing := AggregatePositionCosts(deals, 99)
+	if missing.HasExit {
+		t.Fatalf("missing position reported exit: %+v", missing)
 	}
 }

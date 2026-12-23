@@ -9,6 +9,7 @@ trades. Paper tracks run continuously on live bars for every active workspace
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -18,7 +19,7 @@ from datetime import UTC, datetime
 import core_client
 import simulation
 from engine import Bar, Costs, run
-from macro.bias import align_macro_to_bars
+from macro.bias import macro_series_for_bars
 from strategies.spec import parse_strategy_spec
 from strategy import make_strategy
 
@@ -56,36 +57,7 @@ def _to_bars(rows: list[dict]) -> list[Bar]:
 
 
 def _live_costs(client, symbol: str) -> Costs:
-    spread = 0.0
-    tick_size = 0.0
-    tick_value = 0.0
-    swap_est = 0.0
-    commission = 0.0
-    try:
-        tick = client.price(symbol)
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        spread = 0.0
-    try:
-        info = client.symbol(symbol)
-        tick_size = float(info.get("tick_size") or 0.0)
-        tick_value = float(info.get("tick_value") or 0.0)
-        commission = abs(float(info.get("commission") or 0.0))
-        raw_swap = max(
-            abs(float(info.get("swap_long") or 0.0)),
-            abs(float(info.get("swap_short") or 0.0)),
-        )
-        if raw_swap > 0 and tick_value > 0:
-            swap_est = round(0.25 * raw_swap * tick_value, 4)
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
-    return Costs(
-        spread=spread,
-        commission=commission,
-        swap=swap_est,
-        tick_size=tick_size,
-        tick_value=tick_value,
-    )
+    return simulation.live_costs(client, symbol)
 
 
 def simulate_forward(test: dict, client=None) -> dict:
@@ -107,15 +79,11 @@ def simulate_forward(test: dict, client=None) -> dict:
     strategy = make_strategy(params, family)
     costs = _live_costs(core, symbol)
     spec = parse_strategy_spec(params, family)
-    macro_series = None
-    if spec.regime_filter.macro_bias_mode == "filter_opposing":
-        instrument = str(workspace.get("instrument") or "BTCUSD").upper()
-        try:
-            snaps = core.macro_history(instrument, limit=1000)
-            if snaps:
-                macro_series = align_macro_to_bars(bars, snaps)
-        except (OSError, ValueError, KeyError, RuntimeError):
-            macro_series = None
+    macro_series, macro_error = _macro_series(
+        core, workspace, bars, required_start_ts=start_ts
+    )
+    if macro_error:
+        raise ValueError(macro_error)
     result = run(
         bars,
         strategy,
@@ -134,21 +102,91 @@ def simulate_forward(test: dict, client=None) -> dict:
     return {"trades": trades, "last_bar_ts": int(post_creation[-1].ts)}
 
 
-def _macro_series(core, workspace: dict, bars: list[Bar]) -> tuple[object, str]:
-    spec = parse_strategy_spec(
-        workspace.get("params") or {},
-        str(workspace.get("strategy_family") or "donchian-breakout"),
-    )
+def _macro_series(
+    core,
+    workspace: dict,
+    bars: list[Bar],
+    *,
+    required_start_ts: int | None = None,
+) -> tuple[object, str]:
+    try:
+        spec = parse_strategy_spec(
+            workspace.get("params") or {},
+            str(workspace.get("strategy_family") or "donchian-breakout"),
+        )
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        return None, f"strategy_spec_invalid_for_gate: {exc}"
     if spec.regime_filter.macro_bias_mode != "filter_opposing":
         return None, ""
     instrument = str(workspace.get("instrument") or "BTCUSD").upper()
-    snaps = core.macro_history(instrument, limit=1000)
-    if not snaps:
-        return None, "macro_history_missing_for_filter_opposing"
-    series = align_macro_to_bars(bars, snaps)
-    if not any(item is not None for item in series):
-        return None, "macro_history_missing_for_filter_opposing"
-    return series, ""
+    history = getattr(core, "macro_history", None)
+    if not callable(history):
+        return None, "macro_history_unavailable_for_filter_opposing"
+    try:
+        snaps = history(instrument, limit=1000)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return None, f"macro_history_unavailable_for_filter_opposing: {exc}"
+    return macro_series_for_bars(
+        bars,
+        snaps,
+        spec.regime_filter.macro_bias_mode,
+        required_start_ts=required_start_ts,
+    )
+
+
+def _record_replay_failure(
+    core, test_id: int, start: int, error: str, last_bar: int | None = None
+) -> None:
+    core.record_replay_result(
+        test_id,
+        [],
+        int(last_bar if last_bar is not None else start),
+        True,
+        error,
+    )
+    print(f"forward: replay #{test_id} failed closed: {error}", flush=True)
+
+
+def _record_paper_failure(
+    core,
+    track_id: int,
+    track: dict,
+    start: int,
+    initial_equity: float,
+    reason: str,
+) -> None:
+    print(f"forward: paper #{track_id} failed closed: {reason}", flush=True)
+    metrics = track.get("metrics")
+    prior_n = 0
+    if isinstance(metrics, dict):
+        try:
+            prior_n = int(metrics.get("n") or 0)
+        except (TypeError, ValueError, OverflowError):
+            prior_n = 0
+    if prior_n == 0:
+        try:
+            core.record_paper_result(
+                track_id, [], int(start), float(initial_equity), {}
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            print(
+                f"forward: paper #{track_id} failure record skipped ({exc})",
+                flush=True,
+            )
 
 
 def _run_replay_test(test: dict, core) -> str | None:
@@ -163,53 +201,119 @@ def _run_replay_test(test: dict, core) -> str | None:
     end = _parse_ts(test.get("window_end_ts"))
     target = int(profile.get("gate_target_trades") or 200)
     if end > time.time() + 300:
-        core.record_replay_result(
-            test_id,
-            [],
-            start,
-            True,
-            "replay_window_ahead_of_clock",
-        )
-        print(
-            f"forward: replay #{test_id} failed closed: window end is in the future",
-            flush=True,
+        _record_replay_failure(core, test_id, start, "replay_window_ahead_of_clock")
+        return None
+    coverage_getter = getattr(core, "news_coverage", None)
+    if not callable(coverage_getter):
+        _record_replay_failure(core, test_id, start, "news_coverage_unavailable")
+        return None
+    try:
+        covered = bool(coverage_getter(start, end))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_replay_failure(
+            core, test_id, start, f"news_coverage_unavailable: {exc}"
         )
         return None
-    if not core.news_coverage(start, end):
-        core.record_replay_result(
-            test_id,
-            [],
-            start,
-            True,
-            "news_calendar_coverage_missing",
-        )
-        print(
-            f"forward: replay #{test_id} failed closed: news coverage missing",
-            flush=True,
-        )
+    if not covered:
+        _record_replay_failure(core, test_id, start, "news_calendar_coverage_missing")
         return None
-    rows = core.replay_bars(symbol, timeframe, start, end, warmup=WARMUP_BARS)
-    bars = _to_bars(rows)
-    events = core.news_events(max(0, start - 7200), end + 7200)
-    news_windows = simulation.news_blackout_windows(events, bars)
-    macro_series, macro_err = _macro_series(core, workspace, bars)
-    if macro_err:
-        core.record_replay_result(test_id, [], start, True, macro_err)
-        print(f"forward: replay #{test_id} failed closed: {macro_err}", flush=True)
+    rows_getter = getattr(core, "replay_bars", None)
+    if not callable(rows_getter):
+        _record_replay_failure(core, test_id, start, "replay_bars_unavailable")
         return None
-    costs = simulation.live_costs(core, symbol)
-    result = simulation.simulate(
-        workspace,
-        profile,
-        bars,
-        costs,
-        start_ts=start,
-        window_end_ts=end,
-        max_trades=target,
-        news_windows=news_windows,
-        macro_series=macro_series,
-        initial_equity=10_000.0,
+    try:
+        rows = rows_getter(symbol, timeframe, start, end, warmup=WARMUP_BARS)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_replay_failure(core, test_id, start, f"replay_bars_unavailable: {exc}")
+        return None
+    if len(rows) < 3:
+        error = "replay_bars_missing" if not rows else "replay_bars_insufficient"
+        _record_replay_failure(core, test_id, start, error)
+        return None
+    try:
+        bars = _to_bars(rows)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_replay_failure(core, test_id, start, f"replay_bars_invalid: {exc}")
+        return None
+    events_getter = getattr(core, "news_events", None)
+    if not callable(events_getter):
+        _record_replay_failure(core, test_id, start, "news_events_unavailable")
+        return None
+    try:
+        events = events_getter(max(0, start - 7200), end + 7200)
+        news_windows = simulation.news_blackout_windows(events, bars)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_replay_failure(core, test_id, start, f"news_events_unavailable: {exc}")
+        return None
+    macro_series, macro_err = _macro_series(
+        core, workspace, bars, required_start_ts=start
     )
+    if macro_err:
+        _record_replay_failure(core, test_id, start, macro_err)
+        return None
+    try:
+        costs = simulation.live_costs(core, symbol)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_replay_failure(core, test_id, start, f"costs_unavailable: {exc}")
+        return None
+    try:
+        result = simulation.simulate(
+            workspace,
+            profile,
+            bars,
+            costs,
+            start_ts=start,
+            window_end_ts=end,
+            max_trades=target,
+            news_windows=news_windows,
+            macro_series=macro_series,
+            initial_equity=10_000.0,
+        )
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_replay_failure(core, test_id, start, f"simulation_failed: {exc}")
+        return None
     trades = simulation.trade_payload(result, symbol, start, "replay")
     range_bars = [b for b in bars if start < b.ts <= end]
     if len(trades) >= target or result.failure_reason or result.target_reached:
@@ -223,9 +327,6 @@ def _run_replay_test(test: dict, core) -> str | None:
         or time.time() >= end
     )
     error = result.failure_reason
-    if not rows:
-        error = "replay_bars_missing"
-        complete = True
     payload = core.record_replay_result(test_id, trades, last_bar, complete, error)
     print(
         f"forward: replay #{test_id} status={payload.get('status')} "
@@ -244,31 +345,170 @@ def _run_paper_track(track: dict, core) -> str | None:
     if track_id <= 0 or not symbol or workspace.get("paused"):
         return None
     start = _parse_ts(track.get("start_bar_ts"))
-    rows = core.replay_bars(symbol, timeframe, start, None, warmup=WARMUP_BARS)
+    try:
+        initial_equity = float(track.get("initial_equity") or 10_000.0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(initial_equity) or initial_equity <= 0:
+        return None
+    try:
+        rows = core.replay_bars(symbol, timeframe, start, None, warmup=WARMUP_BARS)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            f"replay_bars_unavailable: {exc}",
+        )
+        return None
     if len(rows) < 3:
+        error = "paper_bars_missing" if not rows else "paper_bars_insufficient"
+        _record_paper_failure(core, track_id, track, start, initial_equity, error)
         return None
-    bars = _to_bars(rows)
+    try:
+        bars = _to_bars(rows)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            f"paper_bars_invalid: {exc}",
+        )
+        return None
     end_probe = int(time.time())
-    events = core.news_events(max(0, start - 7200), end_probe + 7200)
-    news_windows = simulation.news_blackout_windows(events, bars)
-    macro_series, macro_err = _macro_series(core, workspace, bars)
-    if macro_err:
-        print(f"forward: paper #{track_id} skipped ({macro_err})", flush=True)
+    coverage_getter = getattr(core, "news_coverage", None)
+    if not callable(coverage_getter):
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            "news_coverage_unavailable",
+        )
         return None
-    costs = simulation.live_costs(core, symbol)
-    initial_equity = float(track.get("initial_equity") or 10_000.0)
-    result = simulation.simulate(
-        workspace,
-        profile,
-        bars,
-        costs,
-        start_ts=start,
-        window_end_ts=None,
-        max_trades=0,
-        news_windows=news_windows,
-        macro_series=macro_series,
-        initial_equity=initial_equity,
+    try:
+        covered = bool(coverage_getter(start, end_probe))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            f"news_coverage_unavailable: {exc}",
+        )
+        return None
+    if not covered:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            "news_calendar_coverage_missing",
+        )
+        return None
+    try:
+        events = core.news_events(max(0, start - 7200), end_probe + 7200)
+        news_windows = simulation.news_blackout_windows(events, bars)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            f"news_events_unavailable: {exc}",
+        )
+        return None
+    macro_series, macro_err = _macro_series(
+        core, workspace, bars, required_start_ts=start
     )
+    if macro_err:
+        _record_paper_failure(core, track_id, track, start, initial_equity, macro_err)
+        return None
+    try:
+        costs = simulation.live_costs(core, symbol)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            f"costs_unavailable: {exc}",
+        )
+        return None
+    try:
+        result = simulation.simulate(
+            workspace,
+            profile,
+            bars,
+            costs,
+            start_ts=start,
+            window_end_ts=None,
+            max_trades=0,
+            news_windows=news_windows,
+            macro_series=macro_series,
+            initial_equity=initial_equity,
+        )
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        _record_paper_failure(
+            core,
+            track_id,
+            track,
+            start,
+            initial_equity,
+            f"simulation_failed: {exc}",
+        )
+        return None
     trades = simulation.trade_payload(result, symbol, start, "paper")
     equity = result.equity[-1] if result.equity else initial_equity
     range_bars = [b for b in bars if b.ts > start]
@@ -295,12 +535,26 @@ def poll_once(client=None) -> int:
     updated = 0
     try:
         tests = core.replay_tests()
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         print(f"forward: replay list skipped ({exc})", flush=True)
         tests = []
     try:
         tracks = core.paper_tracks()
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         print(f"forward: paper list skipped ({exc})", flush=True)
         tracks = []
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -323,7 +577,14 @@ def poll_once(client=None) -> int:
 def _guarded(fn, item: dict, core, kind: str):
     try:
         return fn(item, core)
-    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         ident = item.get("id")
         print(f"forward: {kind} #{ident} skipped ({exc})", flush=True)
         return None
@@ -335,7 +596,14 @@ def main(stop_event: threading.Event | None = None, on_heartbeat=None) -> int:
             on_heartbeat()
         try:
             poll_once()
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
             print(f"forward: poll skipped ({exc})", flush=True)
         if stop_event is not None:
             if stop_event.wait(INTERVAL_SECONDS):

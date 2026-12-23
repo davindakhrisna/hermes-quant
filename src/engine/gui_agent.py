@@ -8,15 +8,19 @@ opens the context-menu dialog for close/modify.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,15 +29,121 @@ HOST = os.environ.get("MT5_GUI_AGENT_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MT5_GUI_AGENT_PORT", "8091"))
 WINDOW_NAME = os.environ.get("MT5_GUI_WINDOW_NAME", "MetaTrader")
 WIN_GUI_URL = os.environ.get("WIN_GUI_URL", "http://127.0.0.1:8092").rstrip("/")
-WIN_GUI_TIMEOUT = float(os.environ.get("WIN_GUI_TIMEOUT", "20"))
+WIN_GUI_TIMEOUT = float(os.environ.get("WIN_GUI_TIMEOUT", "10"))
+GUI_LOCK_WAIT = float(os.environ.get("GUI_LOCK_WAIT", "10"))
+GUI_STATUS_TIMEOUT = float(os.environ.get("GUI_STATUS_TIMEOUT", "2.5"))
 
 OCR_SCALE = 2.0
 GUI_LOCK = threading.Lock()
 TMP_DIR = Path("/tmp/hermes-quant-gui")
+_REQUEST_DEADLINE_MS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "gui_deadline_ms", default=None
+)
+_REQUEST_OPERATION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "gui_operation_id", default=None
+)
+
+
+def log_event(event: str, **fields: object) -> None:
+    payload: dict[str, object] = {"ts": round(time.time(), 3), "event": event}
+    payload.update(fields)
+    print(json.dumps(payload, default=str), file=sys.stderr, flush=True)
 
 
 class GuiError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        code: str = "gui_error",
+        submitted: bool = False,
+        rejected: bool = False,
+        ambiguous: bool = False,
+        details: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.submitted = submitted
+        self.rejected = rejected
+        self.ambiguous = ambiguous
+        self.details = details or {}
+
+    def as_dict(self) -> dict:
+        out: dict[str, object] = {
+            "ok": False,
+            "error": str(self),
+            "code": self.code,
+            "submitted": self.submitted,
+            "rejected": self.rejected,
+            "ambiguous": self.ambiguous,
+        }
+        for key in ("dialogs", "diagnostics"):
+            if key in self.details:
+                out[key] = self.details[key]
+        return out
+
+
+def _gui_error_status(exc: GuiError) -> int:
+    if exc.status is not None:
+        return exc.status
+    if exc.rejected or exc.code == "broker_rejected":
+        return 422
+    if exc.ambiguous or (exc.submitted and not exc.rejected):
+        return 503
+    if exc.code == "deadline_expired":
+        return 408
+    if exc.code in ("validation_error",):
+        return 400
+    return 503
+
+
+def _deadline_ms() -> int | None:
+    return _REQUEST_DEADLINE_MS.get()
+
+
+def _remaining_before_deadline() -> float | None:
+    deadline = _deadline_ms()
+    if deadline is None:
+        return None
+    return (float(deadline) - time.time() * 1000.0) / 1000.0
+
+
+def _check_deadline(stage: str, *, submitted: bool = False) -> float | None:
+    remaining = _remaining_before_deadline()
+    if remaining is not None and remaining <= 0:
+        raise GuiError(
+            f"deadline expired at {stage}",
+            status=408,
+            code="deadline_expired",
+            submitted=submitted,
+        )
+    return remaining
+
+
+def _finite_decimal(value: object, label: str) -> Decimal:
+    try:
+        parsed = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, AttributeError) as exc:
+        raise ValueError(f"{label} must be a number") from exc
+    if not parsed.is_finite():
+        raise ValueError(f"{label} must be finite")
+    return parsed
+
+
+def _positive_decimal(value: object, label: str) -> Decimal:
+    parsed = _finite_decimal(value, label)
+    if parsed <= 0:
+        raise ValueError(f"{label} must be > 0")
+    return parsed
+
+
+def _nonnegative_decimal(value: object, label: str) -> Decimal:
+    parsed = _finite_decimal(value, label)
+    if parsed < 0:
+        raise ValueError(f"{label} must be >= 0")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -71,6 +181,10 @@ class Token:
 
 def norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.casefold())
+
+
+def title_has_ticket(title: str, ticket: int) -> bool:
+    return re.search(rf"(?<!\d)#{int(ticket)}(?!\d)", title) is not None
 
 
 def parse_tsv(text: str, geom: Geometry, scale: float) -> list[Token]:
@@ -118,29 +232,101 @@ def find_ticket(tokens: list[Token], ticket: int) -> Token:
     raise GuiError(f"position ticket {ticket} not found in Trade tab")
 
 
-def win_gui_call(path: str, payload: dict | None = None) -> dict:
+def win_gui_call(
+    path: str, payload: dict | None = None, timeout: float | None = None
+) -> dict:
     url = f"{WIN_GUI_URL}{path}"
     data = None if payload is None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    configured_timeout = max(
+        0.05, float(WIN_GUI_TIMEOUT if timeout is None else timeout)
+    )
+    request_deadline = _deadline_ms()
+    win_deadline_ms = int((time.time() + max(0.05, configured_timeout - 0.25)) * 1000.0)
+    if request_deadline is not None:
+        win_deadline_ms = min(win_deadline_ms, int(request_deadline))
+    headers["X-Deadline-Ms"] = str(win_deadline_ms)
+    operation_id = _REQUEST_OPERATION_ID.get()
+    if operation_id:
+        headers["X-Operation-Id"] = operation_id
     req = urllib.request.Request(
         url,
         data=data,
         method="GET" if payload is None else "POST",
-        headers={"Content-Type": "application/json"} if data is not None else {},
+        headers=headers,
     )
+    timeout_value = configured_timeout
+    remaining = _remaining_before_deadline()
+    if remaining is not None:
+        timeout_value = min(timeout_value, max(0.5, remaining + 0.25))
+    mutation = path in ("/order", "/modify_position", "/close_position")
     try:
-        with urllib.request.urlopen(req, timeout=WIN_GUI_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_value) as resp:
             body = resp.read()
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace").strip()
-        raise GuiError(f"win-gui {path}: HTTP {exc.code}: {detail}") from exc
+        try:
+            detail = exc.read().decode(errors="replace").strip()
+        finally:
+            try:
+                exc.close()
+            except OSError as close_exc:
+                log_event("http_error_close_failed", error=str(close_exc))
+        try:
+            parsed = json.loads(detail) if detail else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        out = parsed if isinstance(parsed, dict) else {}
+        message = out.get("error") or detail or f"HTTP {exc.code}"
+        submitted = bool(out.get("submitted", False))
+        rejected = bool(out.get("rejected", False))
+        ambiguous = bool(out.get("ambiguous", False))
+        if exc.code >= 500 and not rejected:
+            ambiguous = True
+        raise GuiError(
+            f"win-gui {path}: HTTP {exc.code}: {message}",
+            status=exc.code,
+            code=str(out.get("code") or "win_gui_http_error"),
+            submitted=submitted,
+            rejected=rejected,
+            ambiguous=ambiguous,
+            details=out or {"raw": detail},
+        ) from exc
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise GuiError(f"win-gui {path}: {exc}") from exc
+        raise GuiError(
+            f"win-gui {path}: {exc}",
+            status=503,
+            code="win_gui_unavailable",
+            ambiguous=mutation,
+        ) from exc
     try:
         out = json.loads(body or b"{}")
     except json.JSONDecodeError as exc:
-        raise GuiError(f"win-gui {path}: invalid JSON response") from exc
+        raise GuiError(
+            f"win-gui {path}: invalid JSON response",
+            status=503,
+            code="win_gui_protocol_error",
+            ambiguous=mutation,
+        ) from exc
+    if not isinstance(out, dict):
+        raise GuiError(
+            f"win-gui {path}: non-object JSON response",
+            status=503,
+            code="win_gui_protocol_error",
+            ambiguous=mutation,
+        )
     if out.get("ok") is not True:
-        raise GuiError(f"win-gui {path}: {out.get('error', 'request failed')}")
+        rejected = bool(out.get("rejected", False))
+        submitted = bool(out.get("submitted", False))
+        ambiguous = bool(out.get("ambiguous", False))
+        raise GuiError(
+            f"win-gui {path}: {out.get('error', 'request failed')}",
+            status=int(out.get("status", 503 if ambiguous else 400)),
+            code=str(out.get("code") or "win_gui_error"),
+            submitted=submitted,
+            rejected=rejected,
+            ambiguous=ambiguous,
+            details=out,
+        )
     return out
 
 
@@ -152,8 +338,6 @@ class GuiDriver:
         self._seq = 0
         self._trade_row: tuple[float, float] | None = None
         self._menu_offsets: dict[str, tuple[float, float]] = {}
-
-    # --- process / X11 primitives -------------------------------------------
 
     def _proc(
         self, argv: list[str], timeout: float = 10.0
@@ -292,10 +476,12 @@ class GuiDriver:
         raise GuiError("terminal dialog did not open")
 
     def clear_dialogs(self, main: int) -> None:
-        win_gui_call("/dismiss", {})
+        try:
+            win_gui_call("/dismiss", {})
+        except GuiError as exc:
+            log_event("clear_dialogs_failed", error=str(exc), details=exc.details)
+            raise
         self.focus(main)
-
-    # --- OCR -----------------------------------------------------------------
 
     def _ocr_rect(self, rect: Geometry, psm: int = 11) -> list[Token]:
         try:
@@ -357,8 +543,6 @@ class GuiDriver:
     ) -> list[Token]:
         rect = Geometry(int(x1), int(y1), max(1, int(x2 - x1)), max(1, int(y2 - y1)))
         return self._ocr_rect(rect, psm=psm)
-
-    # --- position row -------------------------------------------------------
 
     def _remember_trade_row(self, geom: Geometry, token: Token) -> tuple[float, float]:
         self._trade_row = (
@@ -464,7 +648,7 @@ class GuiDriver:
                 title = self.window_name(dialog)
             except GuiError:
                 title = ""
-            if f"#{ticket}" in title:
+            if title_has_ticket(title, ticket):
                 return dialog
             self._dismiss_safely()
             last_error = GuiError(
@@ -474,20 +658,35 @@ class GuiDriver:
             self._menu_offsets.pop(menu_word, None)
         raise last_error or GuiError("could not open position dialog")
 
-    # --- public operations --------------------------------------------------
-
     def order(self, body: dict) -> dict:
         started = time.monotonic()
-        result = win_gui_call(
-            "/order",
-            {
-                "symbol": str(body["symbol"]),
-                "side": str(body["side"]),
-                "volume": str(body["volume"]),
-                "sl": str(body["sl"]),
-                "tp": str(body["tp"]),
-            },
-        )
+        symbol = str(body["symbol"]).strip()
+        if not symbol or '"' in symbol or "\n" in symbol:
+            raise ValueError("invalid symbol")
+        side = str(body["side"]).strip().lower()
+        if side not in ("buy", "sell"):
+            raise ValueError(f"invalid side {side!r}")
+        _positive_decimal(body["volume"], "volume")
+        _nonnegative_decimal(body["sl"], "sl")
+        _nonnegative_decimal(body["tp"], "tp")
+        _check_deadline("order")
+        payload: dict[str, object] = {
+            "symbol": symbol,
+            "side": side,
+            "volume": str(body["volume"]),
+            "sl": str(body["sl"]),
+            "tp": str(body["tp"]),
+        }
+        for key in (
+            "expected_volume",
+            "expected_sl",
+            "expected_tp",
+            "digits",
+            "volume_step",
+        ):
+            if key in body:
+                payload[key] = body[key]
+        result = win_gui_call("/order", payload)
         return {
             "ok": True,
             "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
@@ -497,60 +696,86 @@ class GuiDriver:
     def modify(self, body: dict) -> dict:
         started = time.monotonic()
         ticket = int(body["ticket"])
+        if ticket <= 0:
+            raise ValueError("ticket must be > 0")
+        _nonnegative_decimal(body["sl"], "sl")
+        _nonnegative_decimal(body["tp"], "tp")
+        current_sl = _nonnegative_decimal(body["current_sl"], "current_sl")
+        current_tp = _nonnegative_decimal(body["current_tp"], "current_tp")
+        current_sl_text = str(body.get("current_sl_text", current_sl))
+        current_tp_text = str(body.get("current_tp_text", current_tp))
+        _check_deadline("modify before dialog")
         dialog = self._open_position_dialog(ticket, "modify")
         try:
             geometry = self.geometry(dialog)
             if geometry.width < 300 or geometry.height < 250:
                 raise GuiError("position dialog geometry is invalid")
-            result = win_gui_call(
-                "/modify_position",
-                {
-                    "ticket": ticket,
-                    "sl": str(body["sl"]),
-                    "tp": str(body["tp"]),
-                    "current_sl": float(body["current_sl"]),
-                    "current_tp": float(body["current_tp"]),
-                    "current_sl_text": str(body.get("current_sl_text", "")),
-                    "current_tp_text": str(body.get("current_tp_text", "")),
-                },
-            )
+            _check_deadline("modify before submit")
+            payload: dict[str, object] = {
+                "ticket": ticket,
+                "sl": str(body["sl"]),
+                "tp": str(body["tp"]),
+                "current_sl": float(current_sl),
+                "current_tp": float(current_tp),
+                "current_sl_text": current_sl_text,
+                "current_tp_text": current_tp_text,
+            }
+            for key in ("digits", "volume_step"):
+                if key in body:
+                    payload[key] = body[key]
+            result = win_gui_call("/modify_position", payload)
             return {
                 "ok": True,
                 "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
                 "win_ms": result.get("latency_ms"),
             }
-        except GuiError:
+        finally:
             self._dismiss_safely()
-            raise
 
     def close(self, body: dict) -> dict:
         started = time.monotonic()
         ticket = int(body["ticket"])
+        if ticket <= 0:
+            raise ValueError("ticket must be > 0")
+        volume = _positive_decimal(body["volume"], "volume")
+        expected_volume = (
+            _positive_decimal(body["expected_volume"], "expected_volume")
+            if "expected_volume" in body
+            else volume
+        )
+        _check_deadline("close before dialog")
         dialog = self._open_position_dialog(ticket, "close")
         try:
             geometry = self.geometry(dialog)
             if geometry.width < 300 or geometry.height < 250:
                 raise GuiError("position dialog geometry is invalid")
-            result = win_gui_call(
-                "/close_position",
-                {
-                    "ticket": ticket,
-                    "volume": str(body["volume"]),
-                },
-            )
+            _check_deadline("close before submit")
+            payload: dict[str, object] = {
+                "ticket": ticket,
+                "volume": str(body["volume"]),
+            }
+            if "expected_volume" in body:
+                payload["expected_volume"] = str(expected_volume)
+            if "volume_step" in body:
+                payload["volume_step"] = body["volume_step"]
+            result = win_gui_call("/close_position", payload)
             return {
                 "ok": True,
                 "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
                 "win_ms": result.get("latency_ms"),
             }
-        except GuiError:
+        finally:
             self._dismiss_safely()
-            raise
 
     def warmup(self, body: dict) -> dict:
         symbol = str(body.get("symbol", "")).strip()
         if not symbol:
-            raise GuiError("warmup requires symbol")
+            raise GuiError(
+                "warmup requires symbol",
+                status=400,
+                code="validation_error",
+            )
+        _check_deadline("warmup")
         result = win_gui_call("/warmup", {"symbol": symbol})
         return {"ok": True, "latency_ms": result.get("latency_ms")}
 
@@ -558,15 +783,25 @@ class GuiDriver:
     def _dismiss_safely() -> None:
         try:
             win_gui_call("/dismiss", {})
-        except GuiError:
-            pass
+        except (GuiError, OSError) as exc:
+            log_event(
+                "dismiss_failed",
+                error=str(exc),
+                details=getattr(exc, "details", None),
+            )
 
 
 DRIVER = GuiDriver()
 
 
+def health_check() -> dict:
+    DRIVER._xdo("getdisplaygeometry")
+    win_gui_call("/healthz", timeout=min(3.0, WIN_GUI_TIMEOUT))
+    return {"ok": True, "status": "ok", "service": "mt5-gui-agent"}
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hermes-quant-gui-agent/0.2.0"
+    server_version = "hermes-quant-gui-agent/0.3.0"
 
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload).encode()
@@ -581,46 +816,140 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(length) or b"{}")
+        if length < 0 or length > 1024 * 1024:
+            raise ValueError("invalid request body length")
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(payload, dict):
+            raise TypeError("request body must be a JSON object")
+        return payload
+
+    def _deadline_header(self) -> int | None:
+        raw = self.headers.get("X-Deadline-Ms")
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            return int(str(raw).strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid X-Deadline-Ms {raw!r}") from exc
 
     def do_GET(self) -> None:
-        if self.path != "/healthz":
-            self._json(404, {"ok": False, "error": "not found"})
+        path = self.path.split("?", 1)[0]
+        if path == "/healthz":
+            try:
+                self._json(200, health_check())
+            except GuiError as exc:
+                log_event(
+                    "health_failed",
+                    error=str(exc),
+                    code=exc.code,
+                    details=exc.details,
+                )
+                self._json(503, exc.as_dict())
+            except (OSError, RuntimeError, ValueError) as exc:
+                log_event("health_failed", error=str(exc))
+                self._json(503, {"ok": False, "error": str(exc)})
             return
-        try:
-            DRIVER._xdo("getdisplaygeometry")
-            win_gui_call("/healthz")
-            self._json(200, {"ok": True, "status": "ok", "service": "mt5-gui-agent"})
-        except GuiError as exc:
-            self._json(503, {"ok": False, "error": str(exc)})
+        if path == "/status":
+            try:
+                out = win_gui_call("/status")
+                self._json(200, out)
+            except GuiError as exc:
+                log_event("status_failed", error=str(exc), code=exc.code)
+                self._json(503, exc.as_dict())
+            return
+        self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
         routes = {
             "/order": DRIVER.order,
             "/modify": DRIVER.modify,
             "/close": DRIVER.close,
             "/warmup": DRIVER.warmup,
-            "/dismiss": lambda _body: (
-                win_gui_call("/dismiss", {}),
-                {"ok": True},
-            )[1],
+            "/dismiss": lambda _body: (win_gui_call("/dismiss", {}), {"ok": True})[1],
         }
-        handler = routes.get(self.path)
+        handler = routes.get(path)
         if handler is None:
-            self._json(404, {"error": "not found"})
+            self._json(404, {"ok": False, "error": "not found"})
             return
+        deadline_token = None
+        operation_token = None
+        acquired = False
         try:
+            deadline = self._deadline_header()
+            operation_id = self.headers.get("X-Operation-Id") or uuid.uuid4().hex
+            deadline_token = _REQUEST_DEADLINE_MS.set(deadline)
+            operation_token = _REQUEST_OPERATION_ID.set(operation_id)
             body = self._body()
-            with GUI_LOCK:
-                result = handler(body)
+            if path == "/dismiss":
+                acquired = GUI_LOCK.acquire(timeout=2.0)
+            else:
+                remaining = _remaining_before_deadline()
+                if remaining is not None and remaining <= 0:
+                    raise GuiError(
+                        "deadline expired before gui lock",
+                        status=408,
+                        code="deadline_expired",
+                    )
+                wait = (
+                    max(0.01, min(GUI_LOCK_WAIT, remaining))
+                    if remaining is not None
+                    else GUI_LOCK_WAIT
+                )
+                acquired = GUI_LOCK.acquire(timeout=wait)
+            if not acquired:
+                raise GuiError(
+                    f"gui agent busy for {GUI_LOCK_WAIT:.1f}s",
+                    status=503,
+                    code="gui_busy",
+                )
+            result = handler(body)
             self._json(200, result)
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            self._json(400, {"ok": False, "error": str(exc)})
-        except (GuiError, OSError) as exc:
-            self._json(503, {"ok": False, "error": str(exc)})
+        except GuiError as exc:
+            status = _gui_error_status(exc)
+            log_event(
+                "request_failed",
+                path=path,
+                status=status,
+                error=str(exc),
+                code=exc.code,
+                submitted=exc.submitted,
+                rejected=exc.rejected,
+                details=exc.details,
+            )
+            self._json(status, exc.as_dict())
+        except (ValueError, KeyError, TypeError) as exc:
+            log_event("request_invalid", path=path, error=str(exc))
+            self._json(
+                400,
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": "validation_error",
+                    "submitted": False,
+                },
+            )
+        except (OSError, RuntimeError) as exc:
+            log_event("request_error", path=path, error=str(exc))
+            self._json(
+                503,
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": "gui_error",
+                    "ambiguous": True,
+                },
+            )
+        finally:
+            if acquired:
+                GUI_LOCK.release()
+            if deadline_token is not None:
+                _REQUEST_DEADLINE_MS.reset(deadline_token)
+            if operation_token is not None:
+                _REQUEST_OPERATION_ID.reset(operation_token)
 
-    def log_message(self, *args: object) -> None:
-        return
+    def log_message(self, fmt: str, *args: object) -> None:
+        print(f"gui-agent: {fmt % args}", file=sys.stderr, flush=True)
 
 
 def main() -> int:

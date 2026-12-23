@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -132,7 +133,7 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 
 func (s *Server) checkAdmin(r *http.Request) bool {
 	if s.adminToken == "" {
-		return true
+		return false
 	}
 	got := r.Header.Get("X-Admin-Token")
 	return subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) == 1
@@ -160,6 +161,17 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
+func intentHTTPStatus(state string) int {
+	switch state {
+	case "unknown":
+		return http.StatusServiceUnavailable
+	case "rejected":
+		return http.StatusUnprocessableEntity
+	default:
+		return http.StatusOK
+	}
+}
+
 func statusFor(err error) int {
 	switch {
 	case errors.Is(err, gateway.ErrNotFound):
@@ -172,8 +184,10 @@ func statusFor(err error) int {
 		errors.Is(err, gateway.ErrGateNotPassed),
 		errors.Is(err, gateway.ErrWorkspaceStatus):
 		return http.StatusConflict
-	default:
+	case errors.Is(err, gateway.ErrInvalidConfig):
 		return http.StatusBadRequest
+	default:
+		return http.StatusServiceUnavailable
 	}
 }
 
@@ -369,6 +383,10 @@ func (s *Server) halt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "halted", "reason": body.Reason})
 }
 
+func resumeSourceAllowedWithoutAdmin(source string) bool {
+	return strings.TrimSpace(source) == "news"
+}
+
 func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source string `json:"source"`
@@ -379,11 +397,10 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if body.Source == "" || body.Source == "human" {
-		if !s.checkAdmin(r) {
-			writeErr(w, http.StatusForbidden, errors.New("api: admin token required for global resume"))
-			return
-		}
+	body.Source = strings.TrimSpace(body.Source)
+	if !resumeSourceAllowedWithoutAdmin(body.Source) && !s.checkAdmin(r) {
+		writeErr(w, http.StatusForbidden, errors.New("api: admin token required for global resume"))
+		return
 	}
 	if err := account.ResumeNow(r.Context(), s.pool, body.Source); err != nil {
 		status := http.StatusServiceUnavailable
@@ -532,14 +549,22 @@ func (s *Server) positions(w http.ResponseWriter, r *http.Request) {
 			openedAt  time.Time
 		}
 		meta := make(map[string]posMeta, len(positions))
-		if rows, qerr := s.pool.Query(r.Context(), "SELECT ticket, COALESCE(initial_sl, sl), opened_at FROM positions"); qerr == nil {
+		rows, qerr := s.pool.Query(r.Context(), "SELECT ticket, COALESCE(initial_sl, sl), opened_at FROM positions")
+		if qerr != nil {
+			log.Printf("api: positions metadata unavailable: %v", qerr)
+		} else {
 			for rows.Next() {
 				var t string
 				var isl float64
 				var oa time.Time
-				if rows.Scan(&t, &isl, &oa) == nil {
-					meta[t] = posMeta{initialSL: isl, openedAt: oa}
+				if err := rows.Scan(&t, &isl, &oa); err != nil {
+					log.Printf("api: positions metadata scan: %v", err)
+					break
 				}
+				meta[t] = posMeta{initialSL: isl, openedAt: oa}
+			}
+			if err := rows.Err(); err != nil {
+				log.Printf("api: positions metadata rows: %v", err)
 			}
 			rows.Close()
 		}
@@ -675,10 +700,23 @@ func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
 	}
 	price, err := s.market.Close(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
+		code := http.StatusServiceUnavailable
+		if market.IsRejectedError(err) {
+			code = http.StatusUnprocessableEntity
+		}
+		writeErr(w, code, err)
 		return
 	}
-	result, err := s.gw.RecordClose(r.Context(), ticket, price, "manual")
+	costs, cerr := s.market.PositionCosts(r.Context(), id, 7)
+	if cerr != nil || !costs.HasExit {
+		if cerr == nil {
+			cerr = errors.New("closing deal not found")
+		}
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("api: closing costs unavailable for %s: %w", ticket, cerr))
+		return
+	}
+	result, err := s.gw.RecordCloseWithCosts(r.Context(), ticket, price, "manual",
+		costs.Profit, costs.Commission, costs.Swap, true)
 	if err != nil {
 		writeErr(w, statusFor(err), err)
 		return
@@ -779,11 +817,19 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.market.Modify(r.Context(), id, newSL, newTP)
 	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
+		code := http.StatusServiceUnavailable
+		if market.IsRejectedError(err) {
+			code = http.StatusUnprocessableEntity
+		}
+		writeErr(w, code, err)
 		return
 	}
-	if res.Retcode != 10009 && res.Retcode != 10010 {
-		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("api: broker rejected modify, retcode %d (%s)", res.Retcode, res.Comment))
+	if res.Retcode != 10009 {
+		code := http.StatusServiceUnavailable
+		if market.RetcodeDefinitelyRejected(res.Retcode) {
+			code = http.StatusUnprocessableEntity
+		}
+		writeErr(w, code, fmt.Errorf("api: broker modify retcode %d (%s)", res.Retcode, res.Comment))
 		return
 	}
 	if _, err := s.pool.Exec(r.Context(), "UPDATE positions SET sl = $1, tp = $2 WHERE ticket = $3", newSL, newTP, ticket); err != nil {
@@ -1289,8 +1335,16 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) activate(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("api: invalid workspace id"))
+		return
+	}
+	if err := s.requireBrokerFlat(r.Context()); err != nil {
+		code := http.StatusServiceUnavailable
+		if errors.Is(err, gateway.ErrNotFlat) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err)
 		return
 	}
 	if err := s.gw.Activate(r.Context(), id); err != nil {
@@ -1308,14 +1362,14 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 	}
 	resolvedSymbol, err := s.resolveSymbol(r.Context(), req.Symbol)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	req.Symbol = resolvedSymbol
 	if s.market != nil {
 		info, err := s.market.Symbol(r.Context(), req.Symbol)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		if req.SL <= 0 {
@@ -1329,7 +1383,7 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		}
 		tick, err := s.market.Price(r.Context(), req.Symbol)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		if err := checkQuote(tick, time.Now().UTC(), defaultQuoteMaxAge); err != nil {
@@ -1387,9 +1441,5 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, statusFor(err), err)
 		return
 	}
-	status := http.StatusOK
-	if res.State == "rejected" {
-		status = http.StatusUnprocessableEntity
-	}
-	writeJSON(w, status, res)
+	writeJSON(w, intentHTTPStatus(res.State), res)
 }

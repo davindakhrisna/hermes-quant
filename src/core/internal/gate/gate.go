@@ -2,7 +2,9 @@
 package gate
 
 import (
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -48,6 +50,42 @@ func DefaultThresholds() Thresholds {
 		MaxDrawdownR:    MaxDrawdownR,
 		MinLast50:       MinLast50,
 	}
+}
+
+// ThresholdsFromProfile parses a persisted replay profile snapshot. Missing
+// fields fall back to the real gate defaults instead of zero-value thresholds;
+// explicit zero fields that are legal in the profile contract are preserved.
+func ThresholdsFromProfile(raw []byte) Thresholds {
+	t := DefaultThresholds()
+	if len(raw) == 0 {
+		return t
+	}
+	var p struct {
+		GateTargetTrades   *int     `json:"gate_target_trades"`
+		GateMinExpectancyR *float64 `json:"gate_min_expectancy_r"`
+		GateMinPF          *float64 `json:"gate_min_profit_factor"`
+		GateMaxDDR         *float64 `json:"gate_max_drawdown_r"`
+		GateMinLast50R     *float64 `json:"gate_min_last50_r"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return t
+	}
+	if p.GateTargetTrades != nil && *p.GateTargetTrades > 0 {
+		t.TargetTrades = *p.GateTargetTrades
+	}
+	if p.GateMinExpectancyR != nil {
+		t.MinExpectancy = *p.GateMinExpectancyR
+	}
+	if p.GateMinPF != nil && *p.GateMinPF > 0 {
+		t.MinProfitFactor = *p.GateMinPF
+	}
+	if p.GateMaxDDR != nil && *p.GateMaxDDR > 0 {
+		t.MaxDrawdownR = *p.GateMaxDDR
+	}
+	if p.GateMinLast50R != nil {
+		t.MinLast50 = *p.GateMinLast50R
+	}
+	return t
 }
 
 // EffectiveTargetTrades keeps the gate sample requirement attainable when a
@@ -148,13 +186,23 @@ func tradingWeekMonday(ts int64, startMinutes int) time.Time {
 }
 
 func ComputeSamples(samples []Sample, sessionStartUTC string) Metrics {
-	rs := make([]float64, len(samples))
+	ordered := make([]Sample, len(samples))
+	copy(ordered, samples)
 	hasTimestamps := false
-	for i, sample := range samples {
-		rs[i] = sample.R
+	for _, sample := range ordered {
 		if sample.ClosedAt > 0 {
 			hasTimestamps = true
+			break
 		}
+	}
+	if hasTimestamps {
+		sort.SliceStable(ordered, func(i, j int) bool {
+			return ordered[i].ClosedAt < ordered[j].ClosedAt
+		})
+	}
+	rs := make([]float64, len(ordered))
+	for i, sample := range ordered {
+		rs[i] = sample.R
 	}
 	m := Compute(rs)
 	if m.N == 0 || !hasTimestamps {
@@ -163,7 +211,7 @@ func ComputeSamples(samples []Sample, sessionStartUTC string) Metrics {
 	startMinutes := sessionStartMinutes(sessionStartUTC)
 	weekly := map[int64]float64{}
 	var first, last time.Time
-	for _, sample := range samples {
+	for _, sample := range ordered {
 		if sample.ClosedAt <= 0 {
 			continue
 		}

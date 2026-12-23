@@ -3,10 +3,15 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
@@ -17,11 +22,17 @@ jobs:
         run: nix develop --command find scripts -name '*.sh' -exec shellcheck {} +
       - name: go vet and test
         run: nix develop --command bash -c 'cd src/core && go vet ./... && go test ./...'
+      - name: python lint
+        run: nix develop --command bash -c 'cd src/brain && ruff check .'
       - name: python tests
         run: nix develop --command bash -c 'cd src/brain && python -m unittest discover -s tests -t .'
       - name: bridge and engine tests
         run: nix develop --command bash -c 'python -m unittest discover -s src/bridge -p "test_*.py" && (cd src/engine && python -m unittest discover -s . -p "test_*.py")'
       - name: tool tests
         run: nix develop --command bash -c 'python -m unittest discover -s src/tools-plugin -p "test_*.py"'
+      - name: dashboard tests
+        run: nix develop --command bash -c 'PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s src/dashboard/dashboard -p "test_*.py"'
       - name: compose config
         run: docker compose --env-file .env.example config -q
+      - name: compose memory budget
+        run: bash scripts/test/compose-ram.sh

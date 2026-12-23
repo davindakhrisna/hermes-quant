@@ -8,6 +8,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+import simulation
 from backtest.validation import (
     MIN_OBSERVATIONS,
     moment_shape,
@@ -44,6 +45,7 @@ class WFOResult:
     positive_fold_ratio: float = 0.0
     data_hash: str = ""
     config_hash: str = ""
+    failure_reason: str = ""
 
 
 def bars_digest(bars: Sequence[Bar]) -> str:
@@ -113,6 +115,23 @@ def _max_dd_pct_from_rs(rs: list[float], risk_pct: float) -> float:
     return max_dd
 
 
+def wfo_oos_layout(
+    total: int, folds: int, train_ratio: float = 0.65
+) -> tuple[int, int]:
+    if folds < 2:
+        raise ValueError("wfo: folds must be >= 2")
+    if total < folds * 40:
+        raise ValueError(f"wfo: need at least {folds * 40} bars for {folds} folds")
+    oos_total = max(folds * 20, int(total * (1.0 - train_ratio) * 1.4))
+    oos_total = min(oos_total, total - 50)
+    oos_slice = min(max(1, oos_total // folds), total // folds)
+    return total - oos_slice * folds, oos_slice
+
+
+def first_oos_index(total: int, folds: int, train_ratio: float = 0.65) -> int:
+    return wfo_oos_layout(total, folds, train_ratio)[0]
+
+
 def walk_forward(
     bars: Sequence[Bar],
     strategy_factory: Callable[[], object],
@@ -128,23 +147,41 @@ def walk_forward(
     macro_bias_series: Sequence[dict | None] | None = None,
     macro_bias_mode: str = "off",
     macro_bias_threshold: float = 0.25,
+    guardrails: dict | None = None,
+    news_windows: Sequence[tuple[int, int]] = (),
+    block_entry_fn: Callable[[int], bool] | None = None,
+    force_exit_fn: Callable[[int], bool] | None = None,
+    profile: dict | None = None,
 ) -> WFOResult:
     """Run rolling Walk-Forward OOS evaluation with strict causal folds."""
     if folds < 2:
         raise ValueError("wfo: folds must be >= 2")
+    if guardrails is None and profile is not None:
+        guardrails = profile
+    if block_entry_fn is None or force_exit_fn is None:
+        default_block, default_force = simulation.schedule_callbacks(guardrails or {})
+        block_entry_fn = block_entry_fn or default_block
+        force_exit_fn = force_exit_fn or default_force
     if len(bars) < folds * 40:
         raise ValueError(f"wfo: need at least {folds * 40} bars for {folds} folds")
 
     total = len(bars)
     # Partition the tail OOS region into `folds` equal contiguous OOS slices,
     # each preceded by a rolling training window.
-    oos_total = max(folds * 20, int(total * (1.0 - train_ratio) * 1.4))
-    oos_total = min(oos_total, total - 50)
-    oos_slice = oos_total // folds
-    first_oos_start = total - oos_slice * folds
+    first_oos_start, oos_slice = wfo_oos_layout(total, folds, train_ratio)
+    if macro_bias_mode == "filter_opposing":
+        if macro_bias_series is None or len(macro_bias_series) < total:
+            raise ValueError("wfo: macro_history_missing_for_filter_opposing")
+        if not any(item is not None for item in macro_bias_series):
+            raise ValueError("wfo: macro_history_missing_for_filter_opposing")
+        if any(
+            macro_bias_series[index] is None for index in range(first_oos_start, total)
+        ):
+            raise ValueError("wfo: macro_history_partial_for_filter_opposing")
 
     fold_rows: list[FoldMetrics] = []
     all_oos_rs: list[float] = []
+    failure_reason = ""
 
     for f in range(folds):
         oos_start = first_oos_start + f * oos_slice
@@ -174,8 +211,14 @@ def walk_forward(
             max_trades_per_day=parse_strategy_spec(
                 params or {}, family
             ).max_trades_per_day,
+            guardrails=guardrails,
+            news_windows=news_windows,
+            block_entry_fn=block_entry_fn,
+            force_exit_fn=force_exit_fn,
             trade_start_ts=oos_start_ts - 1,
         )
+        if res.failure_reason and not failure_reason:
+            failure_reason = f"fold {f + 1}: {res.failure_reason}"
         oos_trades = [t for t in res.trades if t.entry_ts >= oos_start_ts]
         rs = [t.r_multiple for t in oos_trades]
         all_oos_rs.extend(rs)
@@ -217,6 +260,7 @@ def walk_forward(
         positive_fold_ratio=round(pos_folds / folds, 3),
         data_hash=bars_digest(bars),
         config_hash=config_digest(family, params),
+        failure_reason=failure_reason,
     )
 
 
@@ -234,6 +278,8 @@ def evaluate_wfo_gate(
 ) -> tuple[bool, list[str]]:
     """Deterministic Stage-4 promotion gate for candidate strategies."""
     reasons: list[str] = []
+    if candidate.failure_reason:
+        reasons.append(f"fold_failure: {candidate.failure_reason}")
     if candidate.total_oos_n < min_oos_trades:
         reasons.append(f"oos_n {candidate.total_oos_n} < {min_oos_trades}")
     if candidate.positive_fold_ratio < min_positive_ratio:

@@ -53,7 +53,6 @@ func TestDailyUnrealizedDrawdownHalt(t *testing.T) {
 	}
 }
 
-
 func TestPropStaticDrawdownAndProfitTargetAutoLock(t *testing.T) {
 	propLimits := Limits{
 		DailyPct:        3.2,
@@ -91,7 +90,6 @@ func TestPropStaticDrawdownAndProfitTargetAutoLock(t *testing.T) {
 		t.Fatalf("expected profit target auto-halt, got %+v", rTarget)
 	}
 }
-
 
 func TestStaticDailyLossAnchoredToInitialEquity(t *testing.T) {
 	// FundedNext Stellar Lite ($10k): grew to $10,500 at day start; dropping $330

@@ -4,7 +4,12 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
+ENV_FILE="${ENV_FILE:-.env}"
+export ENV_FILE
+[[ -f "$ENV_FILE" ]] || {
+	echo "setup-cron: missing $ENV_FILE; copy .env.example to .env and set real secrets" >&2
+	exit 1
+}
 HERMES_BIN="/opt/hermes/.venv/bin/hermes"
 RSI_MODEL="${RSI_MODEL:-deepseek-v4.1-flash}"
 RSI_PROVIDER="${RSI_PROVIDER:-opencode-go}"
@@ -30,6 +35,8 @@ for _ in $(seq 1 15); do
 	existing=""
 	sleep 2
 done
+
+bash scripts/ops/ensure-hermes-plugins.sh
 
 RSI_PROMPT="Call quant_rsi_pending with min_sample=15. If pending is false, stop immediately and reply 'NOOP: <reason>'. If pending is true (including failed historical replay diagnostics with no live workspace), execute the strategy-architect workflow: classify operational cost vs strategy mismatch from gross vs net diagnostics, recall falsification lessons, design a StrategySpec v2 candidate for the Canonical instrument (XAUUSD/USTEC/BTCUSD), run quant_backtest_wfo + perturbation check, audit with risk-auditor, and call quant_propose_draft ONLY when risk-auditor returns PASS. Use only aggregate diagnostics and research bars up to the cursor; never request raw holdout trades or bars. Optimize net expectancy/PF and drawdown sample-by-sample; treat 60% WR at 1:2 as an aspirational ceiling, not a guarantee. Never activate workspaces or place orders."
 

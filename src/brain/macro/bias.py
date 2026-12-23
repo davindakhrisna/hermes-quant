@@ -2,10 +2,43 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 SUPPORTED_INSTRUMENTS = ("BTCUSD", "USTEC", "XAUUSD")
+MACRO_MIN_CONFIDENCE = 0.35
+
+
+def macro_opposes(
+    signal: int,
+    snapshot: dict | None,
+    threshold: float,
+    *,
+    min_confidence: float = MACRO_MIN_CONFIDENCE,
+    stale_blocks: bool = True,
+) -> bool:
+    if signal not in (1, -1):
+        return False
+    if not isinstance(snapshot, dict) or not snapshot:
+        return stale_blocks
+    if snapshot.get("stale"):
+        return stale_blocks
+    try:
+        conf = float(snapshot.get("confidence") or 0.0)
+        bias = float(snapshot.get("directional_bias") or 0.0)
+        threshold_value = float(threshold)
+    except (TypeError, ValueError, OverflowError):
+        return stale_blocks
+    if not (
+        math.isfinite(conf) and math.isfinite(bias) and math.isfinite(threshold_value)
+    ):
+        return stale_blocks
+    if conf < min_confidence:
+        return False
+    if signal == 1 and bias <= -abs(threshold_value):
+        return True
+    return signal == -1 and bias >= abs(threshold_value)
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -144,3 +177,31 @@ def align_macro_to_bars(bars: Sequence, snapshots: Sequence[dict]) -> list[dict 
                 match = snap
         aligned.append(match)
     return aligned
+
+
+def macro_series_for_bars(
+    bars: Sequence,
+    snapshots: Sequence[dict] | None,
+    mode: str,
+    *,
+    required_start_ts: int | None = None,
+) -> tuple[list[dict | None] | None, str]:
+    if mode != "filter_opposing":
+        return None, ""
+    error = "macro_history_missing_for_filter_opposing"
+    if not snapshots:
+        return None, error
+    try:
+        aligned = align_macro_to_bars(bars, snapshots)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, "macro_history_invalid_for_filter_opposing"
+    required = [
+        index
+        for index, bar in enumerate(bars)
+        if required_start_ts is None or int(bar.ts) > int(required_start_ts)
+    ]
+    if not required:
+        required = list(range(len(bars)))
+    if any(aligned[index] is None for index in required):
+        return None, "macro_history_partial_for_filter_opposing"
+    return aligned, ""

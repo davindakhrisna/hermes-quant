@@ -16,11 +16,15 @@ name: hermes-quant
 
 services:
   postgres:
+    <<: *hardening
     image: postgres:17-alpine
     restart: unless-stopped
+    stop_grace_period: 60s
     mem_limit: 1g
     memswap_limit: 1280m
     logging: *logs
+    networks:
+      - data
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cloudquant}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example)}
@@ -34,10 +38,12 @@ services:
       retries: 20
 
   mt5:
+    <<: *hardening
     build: .
     image: ${HERMES_QUANT_MT5_IMAGE:-hermes-quant-mt5}
     container_name: mt5
     restart: unless-stopped
+    stop_grace_period: 90s
     mem_limit: 3g
     memswap_limit: 3328m
     logging: *logs
@@ -46,9 +52,9 @@ services:
     volumes:
       - ./config:/config
     ports:
-      # Local only: the MT5 desktop for login, and the RPyC bridge for probes.
+      # Loopback only: the MT5 desktop for login. VNC is unauthenticated;
+      # tunnel over SSH or set MT5_ENABLE_VNC=0 on headless hosts.
       - "127.0.0.1:${MT5_VNC_PORT:-3000}:3000"
-      - "127.0.0.1:${MT5_RPYC_PORT:-8001}:8001"
     environment:
       - UID=${UID:-1000}
       - GID=${GID:-1000}
@@ -67,11 +73,13 @@ services:
     build: ./src/bridge
     image: ${HERMES_QUANT_BRIDGE_IMAGE:-hermes-quant-bridge}
     restart: unless-stopped
+    stop_grace_period: 20s
     mem_limit: 512m
     memswap_limit: 768m
     logging: *logs
     networks:
       - execution
+      - control
     environment:
       - MT5_HOST=mt5
       - MT5_PORT=${MT5_SERVER_PORT:-8001}
@@ -91,21 +99,24 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
   core:
     <<: *hardening
     build: ./src/core
     image: ${HERMES_QUANT_CORE_IMAGE:-hermes-quant-core}
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 768m
     memswap_limit: 1024m
     logging: *logs
     networks:
-      - default
-      - execution
+      - control
+      - data
+      - app
     environment:
       - PORT=8080
-      - DATABASE_URL=postgres://${POSTGRES_USER:-cloudquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cloudquant}?sslmode=disable
+      - DATABASE_URL=${CORE_DATABASE_URL:-postgres://${POSTGRES_USER:-cloudquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cloudquant}?sslmode=disable}
       - BROKER=${BROKER:-http}
       - BRIDGE_URL=http://bridge:8090
       - TRADING_MODE=${TRADING_MODE:-NORMAL}
@@ -114,7 +125,7 @@ services:
       - ACCOUNT_EQUITY=${ACCOUNT_EQUITY:-10000}
       - ACCOUNT_MODE=${ACCOUNT_MODE:-hedging}
       - KILL_DD_PCT=${KILL_DD_PCT:-20}
-      - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:-}
+      - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:?Set CORE_ADMIN_TOKEN in .env (copy .env.example)}
       - DEFAULT_PAPER_SLOTS=${DEFAULT_PAPER_SLOTS:-1}
     depends_on:
       postgres:
@@ -126,13 +137,18 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 30s
 
   qdrant:
+    <<: *hardening
     image: qdrant/qdrant@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 512m
     memswap_limit: 768m
     logging: *logs
+    networks:
+      - app
     volumes:
       - qdrantdata:/qdrant/storage
     expose:
@@ -149,15 +165,19 @@ services:
     build: ./src/brain
     image: ${HERMES_QUANT_BRAIN_IMAGE:-hermes-quant-brain}
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 2g
     memswap_limit: 2304m
     logging: *logs
+    networks:
+      - app
+      - egress
     environment:
       - PORT=8081
       - CORE_URL=http://core:8080
       - QDRANT_URL=http://qdrant:6333
       - BRAIN_RUN_WORKERS=1
-      - OPTIMIZER_INTERVAL=10
+      - OPTIMIZER_INTERVAL=${OPTIMIZER_INTERVAL:-30}
       - NEWS_CALENDAR=/app/news/calendar.json
       - NEWS_CALENDAR_CACHE=/app/state/calendar.json
       - NEWS_SOURCE=${NEWS_SOURCE:-forexfactory}
@@ -178,21 +198,27 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
   hermes:
+    <<: *hardening
     profiles: ["hermes"]
     image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 3g
     memswap_limit: 3328m
     logging: *logs
+    networks:
+      - app
+      - egress
     environment:
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}
       - HERMES_DASHBOARD=0
       - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${CUSTOM_USER:?Set CUSTOM_USER in .env}
       - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${PASSWORD:?Set PASSWORD in .env}
-      - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:-}
+      - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:?Set CORE_ADMIN_TOKEN in .env (copy .env.example)}
     volumes:
       - ./data/hermes:/opt/data
       - ./src/dashboard:/opt/data/plugins/quant:ro
@@ -204,7 +230,6 @@ services:
       - ./src/skills/usd-instrument-playbooks:/opt/data/skills/usd-instrument-playbooks:ro
     ports:
       - "127.0.0.1:${HERMES_PORT:-9119}:9119"
-      - "[::1]:${HERMES_PORT:-9119}:9119"
     depends_on:
       core:
         condition: service_healthy
@@ -221,31 +246,51 @@ services:
     <<: *hardening
     image: postgres:17-alpine
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 256m
     memswap_limit: 512m
     logging: *logs
+    networks:
+      - data
     environment:
       - PGPASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       - PGUSER=${POSTGRES_USER:-cloudquant}
       - PGDATABASE=${POSTGRES_DB:-cloudquant}
       - PGHOST=postgres
+      - BACKUP_DIR=/backups
+      - BACKUP_KEEP=${BACKUP_KEEP:-7}
+      - BACKUP_INTERVAL=${BACKUP_INTERVAL:-86400}
+      - BACKUP_RETRY_SECONDS=${BACKUP_RETRY_SECONDS:-300}
+      - BACKUP_MAX_RETRIES=${BACKUP_MAX_RETRIES:-5}
+      - BACKUP_RETRY_MAX_SECONDS=${BACKUP_RETRY_MAX_SECONDS:-900}
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
-      - ./backups:/backups
+      - ${BACKUP_DIR:-./backups}:/backups
       - ./scripts:/scripts:ro
     depends_on:
       postgres:
         condition: service_healthy
     command: ["/bin/sh", "/scripts/ops/backup-loop.sh"]
     healthcheck:
-      test: ["CMD-SHELL", "ls -1t /backups/hermes-quant-*.sql.gz >/dev/null 2>&1 && find /backups -name 'hermes-quant-*.sql.gz' -mmin -1500 | head -1 | grep -q ."]
-      interval: 60s
+      test: ["CMD", "/bin/sh", "/scripts/ops/backup-healthcheck.sh"]
+      interval: 30s
       timeout: 10s
       retries: 2
-      start_period: 10s
+      start_period: 30s
 
 networks:
   execution:
+    driver: bridge
+  control:
+    driver: bridge
+    internal: true
+  data:
+    driver: bridge
+    internal: true
+  app:
+    driver: bridge
+    internal: true
+  egress:
     driver: bridge
 
 volumes:

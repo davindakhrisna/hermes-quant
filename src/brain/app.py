@@ -21,10 +21,11 @@ import forward
 import news_service
 import optimizer
 import runner
-from backtest.wfo import evaluate_wfo_gate, walk_forward
+import simulation
+from backtest.wfo import evaluate_wfo_gate, first_oos_index, walk_forward
 from engine import Bar, Costs, run
 from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
-from macro.bias import align_macro_to_bars
+from macro.bias import macro_series_for_bars
 from rsi import build_market_snapshot, evaluate_rsi_trigger, propose_draft_via_gate
 from strategies.families import ALL_FAMILIES
 from strategies.spec import parse_strategy_spec
@@ -33,6 +34,28 @@ from strategy import make_strategy
 
 VERSION = "0.4.0"
 FAMILIES = ALL_FAMILIES
+
+
+def _bounded_int(
+    payload: dict, key: str, default: int, minimum: int, maximum: int
+) -> int:
+    raw = payload.get(key)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise TypeError(f"{key} must be an integer")
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{key} must be finite") from exc
+    if (
+        not math.isfinite(value)
+        or value != math.trunc(value)
+        or value < minimum
+        or value > maximum
+    ):
+        raise ValueError(f"{key} must be an integer {minimum}..{maximum}")
+    return int(value)
 
 
 def summarize(result) -> dict:
@@ -52,7 +75,7 @@ def backtest(payload: dict) -> dict:
     timeframe = str(payload.get("timeframe") or "M15")
     family = str(payload.get("family") or "donchian-breakout")
     params = payload.get("params") or {}
-    limit = min(int(payload.get("limit") or 1000), 3000)
+    limit = min(_bounded_int(payload, "limit", 1000, 1, 1_000_000), 3000)
     if not symbol:
         raise ValueError("symbol is required")
     if family not in FAMILIES:
@@ -75,24 +98,42 @@ def backtest(payload: dict) -> dict:
     ]
     try:
         tick = core_client.price(symbol)
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        spread = 0.0
+        bid = float(tick["bid"])
+        ask = float(tick["ask"])
+        if (
+            not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or bid <= 0
+            or ask <= 0
+            or ask < bid
+        ):
+            raise ValueError("invalid quote")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        OverflowError,
+    ) as exc:
+        raise RuntimeError(f"price unavailable for backtest: {exc}") from exc
+    spread = ask - bid
+    costs = Costs(spread=spread)
     spec = parse_strategy_spec(params, family)
     cap = spec.max_trades_per_day
     result = run(
         bars,
         make_strategy(params, family),
-        Costs(spread=spread),
+        costs,
         session_start_utc=str(payload.get("session_start_utc") or ""),
         session_end_utc=str(payload.get("session_end_utc") or ""),
         max_trades_per_day=cap,
     )
-    split = max(50, int(len(bars) * 0.7))
+    split = max(3, min(max(50, int(len(bars) * 0.7)), len(bars) - 3))
     train = run(
         bars[:split],
         make_strategy(params, family),
-        Costs(spread=spread),
+        costs,
         session_start_utc=str(payload.get("session_start_utc") or ""),
         session_end_utc=str(payload.get("session_end_utc") or ""),
         max_trades_per_day=cap,
@@ -100,7 +141,7 @@ def backtest(payload: dict) -> dict:
     test = run(
         bars[split:],
         make_strategy(params, family),
-        Costs(spread=spread),
+        costs,
         session_start_utc=str(payload.get("session_start_utc") or ""),
         session_end_utc=str(payload.get("session_end_utc") or ""),
         max_trades_per_day=cap,
@@ -111,7 +152,7 @@ def backtest(payload: dict) -> dict:
         "family": family,
         "params": params,
         "bars": len(bars),
-        "spread": round(spread, 6),
+        "spread": round(costs.spread, 6),
         "metrics": summarize(result),
         "in_sample": summarize(train),
         "out_of_sample": summarize(test),
@@ -124,9 +165,9 @@ def backtest_wfo(payload: dict) -> dict:
     timeframe = str(payload.get("timeframe") or "M15")
     family = str(payload.get("family") or "donchian-breakout")
     params = payload.get("params") or {}
-    folds = int(payload.get("folds") or 4)
-    n_trials = int(payload.get("n_trials") or 1)
-    limit = min(int(payload.get("limit") or 1500), 3000)
+    folds = _bounded_int(payload, "folds", 4, 2, 20)
+    n_trials = _bounded_int(payload, "n_trials", 1, 1, 100_000)
+    limit = min(_bounded_int(payload, "limit", 1500, 1, 1_000_000), 3000)
     if not symbol:
         raise ValueError("symbol is required")
     if family not in FAMILIES:
@@ -160,28 +201,83 @@ def backtest_wfo(payload: dict) -> dict:
         )
         for r in rows
     ]
-    spread = 0.0
-    tick_size = 0.0
-    tick_value = 0.0
+
+    def failure(reason: str) -> dict:
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "family": family,
+            "params": params,
+            "bars": len(bars),
+            "validation": asdict(report),
+            "gate_passed": False,
+            "gate_reasons": [reason],
+        }
+
     try:
-        tick = core_client.price(symbol)
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        spread = 0.0
-    swap_est = 0.0
+        costs = simulation.live_costs(core_client, symbol)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return failure(f"costs_unavailable_for_wfo: {exc}")
     try:
-        sym_info = core_client.symbol(symbol)
-        tick_size = float(sym_info.get("tick_size") or 0.0)
-        tick_value = float(sym_info.get("tick_value") or 0.0)
-        raw_swap = max(
-            abs(float(sym_info.get("swap_long") or 0.0)),
-            abs(float(sym_info.get("swap_short") or 0.0)),
-        )
-        # Estimate intraday carry fraction (0.25x 1-night swap per trade) in account currency/lot.
-        if raw_swap > 0 and tick_value > 0:
-            swap_est = round(0.25 * raw_swap * tick_value, 4)
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
+        settings = core_client.settings()
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return failure(f"settings_unavailable_for_wfo: {exc}")
+    if not isinstance(settings, dict):
+        return failure("settings_unavailable_for_wfo")
+    try:
+        profile = simulation.profile_from_settings(settings)
+    except (TypeError, ValueError, OverflowError) as exc:
+        return failure(f"guardrails_unavailable_for_wfo: {exc}")
+    risk_pct = simulation.effective_risk_pct({"params": params}, profile)
+    if risk_pct <= 0:
+        return failure("risk_budget_unavailable_for_wfo")
+    first_ts = int(bars[0].ts)
+    last_ts = int(bars[-1].ts)
+    coverage_getter = getattr(core_client, "news_coverage", None)
+    if not callable(coverage_getter):
+        return failure("news_coverage_unavailable_for_wfo")
+    try:
+        covered = bool(coverage_getter(first_ts, last_ts))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return failure(f"news_coverage_unavailable_for_wfo: {exc}")
+    if not covered:
+        return failure("news_calendar_coverage_missing")
+    events_getter = getattr(core_client, "news_events", None)
+    if not callable(events_getter):
+        return failure("news_events_unavailable_for_wfo")
+    try:
+        events = events_getter(max(0, first_ts - 7200), last_ts + 7200)
+        news_windows = simulation.news_blackout_windows(events, bars)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return failure(f"news_events_unavailable_for_wfo: {exc}")
 
     spec = parse_strategy_spec(params, family)
     macro_series = None
@@ -192,32 +288,59 @@ def backtest_wfo(payload: dict) -> dict:
             inst = (
                 "BTCUSD" if "BTC" in upper else "XAUUSD" if "XAU" in upper else "USTEC"
             )
+        history = getattr(core_client, "macro_history", None)
+        if not callable(history):
+            return failure("macro_history_unavailable_for_filter_opposing")
         try:
-            snaps = core_client.macro_history(inst, limit=1000)
-            if snaps:
-                macro_series = align_macro_to_bars(bars, snaps)
-        except (OSError, ValueError, KeyError, RuntimeError):
-            macro_series = None
+            snaps = history(inst, limit=1000)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return failure(f"macro_history_unavailable_for_filter_opposing: {exc}")
+        oos_at = min(first_oos_index(len(bars), folds), max(0, len(bars) - 1))
+        macro_series, macro_error = macro_series_for_bars(
+            bars,
+            snaps,
+            spec.regime_filter.macro_bias_mode,
+            required_start_ts=int(bars[oos_at].ts) - 1,
+        )
+        if macro_error:
+            return failure(macro_error)
 
-    costs = Costs(
-        spread=spread,
-        swap=swap_est,
-        tick_size=tick_size,
-        tick_value=tick_value,
-    )
-    wfo = walk_forward(
-        bars,
-        lambda: make_strategy(params, family),
-        costs,
-        family=family,
-        params=params,
-        folds=folds,
-        session_start_utc=str(payload.get("session_start_utc") or ""),
-        session_end_utc=str(payload.get("session_end_utc") or ""),
-        macro_bias_series=macro_series,
-        macro_bias_mode=spec.regime_filter.macro_bias_mode,
-        macro_bias_threshold=spec.regime_filter.macro_bias_threshold,
-    )
+    block_entry_fn, force_exit_fn = simulation.schedule_callbacks(profile)
+    try:
+        wfo = walk_forward(
+            bars,
+            lambda: make_strategy(params, family),
+            costs,
+            family=family,
+            params=params,
+            folds=folds,
+            risk_pct=risk_pct,
+            session_start_utc=str(payload.get("session_start_utc") or ""),
+            session_end_utc=str(payload.get("session_end_utc") or ""),
+            macro_bias_series=macro_series,
+            macro_bias_mode=spec.regime_filter.macro_bias_mode,
+            macro_bias_threshold=spec.regime_filter.macro_bias_threshold,
+            guardrails=profile,
+            news_windows=news_windows,
+            block_entry_fn=block_entry_fn,
+            force_exit_fn=force_exit_fn,
+        )
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return failure(f"wfo_failed: {exc}")
     passed, reasons = evaluate_wfo_gate(wfo, n_trials=n_trials)
     return {
         "symbol": symbol,
@@ -225,7 +348,7 @@ def backtest_wfo(payload: dict) -> dict:
         "family": family,
         "params": params,
         "bars": len(bars),
-        "spread": round(spread, 6),
+        "spread": round(costs.spread, 6),
         "validation": asdict(report),
         "wfo": asdict(wfo),
         "gate_passed": passed,
@@ -441,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             else:
                 self.send_error(404)
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
             self._json(400, {"error": str(exc)})
         except (OSError, RuntimeError) as exc:
             self._json(502, {"error": str(exc)})
@@ -463,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
             self._json(200, handler(payload))
-        except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
             self._json(400, {"error": str(exc)})
         except (OSError, RuntimeError) as exc:
             self._json(502, {"error": str(exc)})

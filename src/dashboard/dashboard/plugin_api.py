@@ -77,49 +77,69 @@ _WORKER_STATE: dict[str, object] = {
 
 def _notify_worker_loop() -> None:
     _WORKER_STATE["running"] = True
-    while True:
-        time.sleep(2.0)
-        _WORKER_STATE["last_poll_at"] = datetime.now(UTC).isoformat()
-        try:
-            claimed = _post("/api/notifications/claim", {}, timeout=10.0)
-            note = claimed.get("notification")
-            if not note:
-                if claimed.get("blocked"):
-                    _WORKER_STATE["last_error"] = str(claimed.get("blocked"))
-                continue
-            chat_id = str(note.get("chat_id") or "")
-            ok, err = _hermes_send_whatsapp(str(note.get("text") or ""), chat_id)
-            _post(
-                f"/api/notifications/{int(note['id'])}/ack",
-                {
-                    "ok": ok,
-                    "error": "" if ok else err,
-                    "claim_token": str(note.get("claim_token") or ""),
-                },
-                timeout=10.0,
-            )
-            if ok:
-                _WORKER_STATE["last_sent_at"] = datetime.now(UTC).isoformat()
-                _WORKER_STATE["last_error"] = ""
-            else:
-                _WORKER_STATE["last_error"] = err
-                print(
-                    f"quant: whatsapp notification #{note['id']} failed: {err}",
-                    flush=True,
+    failures = 0
+    backoff = 2.0
+    last_log = ""
+    try:
+        while True:
+            time.sleep(backoff)
+            _WORKER_STATE["last_poll_at"] = datetime.now(UTC).isoformat()
+            try:
+                claimed = _post("/api/notifications/claim", {}, timeout=10.0)
+                note = claimed.get("notification")
+                if not note:
+                    blocked = str(claimed.get("blocked") or "")
+                    if blocked:
+                        _WORKER_STATE["last_error"] = blocked
+                    failures = 0
+                    backoff = 2.0
+                    continue
+                chat_id = str(note.get("chat_id") or "")
+                ok, err = _hermes_send_whatsapp(str(note.get("text") or ""), chat_id)
+                _post(
+                    f"/api/notifications/{int(note['id'])}/ack",
+                    {
+                        "ok": ok,
+                        "error": "" if ok else err,
+                        "claim_token": str(note.get("claim_token") or ""),
+                    },
+                    timeout=10.0,
                 )
-        except (
-            HTTPException,
-            OSError,
-            ValueError,
-            KeyError,
-            RuntimeError,
-            TypeError,
-            AttributeError,
-            urllib.error.URLError,
-        ) as exc:
-            _WORKER_STATE["last_error"] = str(exc)
-            print(f"quant: whatsapp outbox poll skipped ({exc})", flush=True)
-    _WORKER_STATE["running"] = False
+                if ok:
+                    _WORKER_STATE["last_sent_at"] = datetime.now(UTC).isoformat()
+                    _WORKER_STATE["last_error"] = ""
+                    failures = 0
+                    backoff = 2.0
+                    last_log = ""
+                else:
+                    _WORKER_STATE["last_error"] = err
+                    failures += 1
+                    backoff = min(60.0, 2.0 * (2 ** min(failures - 1, 5)))
+                    log_line = (
+                        f"quant: whatsapp notification #{note['id']} failed: {err}"
+                    )
+                    if failures == 1 or log_line != last_log or failures % 10 == 0:
+                        print(log_line, flush=True)
+                        last_log = log_line
+            except (
+                HTTPException,
+                OSError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                TypeError,
+                AttributeError,
+                urllib.error.URLError,
+            ) as exc:
+                _WORKER_STATE["last_error"] = str(exc)
+                failures += 1
+                backoff = min(60.0, 2.0 * (2 ** min(failures - 1, 5)))
+                log_line = f"quant: whatsapp outbox poll skipped ({exc})"
+                if failures == 1 or log_line != last_log or failures % 10 == 0:
+                    print(log_line, flush=True)
+                    last_log = log_line
+    finally:
+        _WORKER_STATE["running"] = False
 
 
 def _start_notify_worker() -> bool:
@@ -194,7 +214,7 @@ def workspace_list() -> dict:
 
 @router.post("/workspaces/{workspace_id}/activate")
 def activate_workspace(workspace_id: int) -> dict:
-    return _post("/api/live/switch", {"workspace_id": workspace_id})
+    return _post(f"/api/workspaces/{int(workspace_id)}/activate", {})
 
 
 @router.post("/workspaces")
@@ -285,8 +305,9 @@ def reject_proposal(proposal_id: int) -> dict:
 
 
 @router.get("/trades")
-def trades() -> dict:
-    return _get("/api/trades?limit=15&scope=live")
+def trades(limit: int = 200) -> dict:
+    capped = max(1, min(int(limit), 1000))
+    return _get(f"/api/trades?limit={capped}&scope=live")
 
 
 @router.get("/positions")
@@ -295,8 +316,13 @@ def positions() -> dict:
 
 
 @router.get("/postmortems")
-def postmortems() -> dict:
-    return _get("/api/postmortems?limit=15")
+def postmortems(limit: int = 15) -> dict:
+    capped = max(1, min(int(limit), 200))
+    data = _get("/api/postmortems")
+    items = data.get("postmortems", [])
+    if not isinstance(items, list):
+        items = []
+    return {"postmortems": items[:capped]}
 
 
 @router.get("/macro-bias")
@@ -331,12 +357,12 @@ def set_canonical_symbol(canonical: str, payload: dict) -> dict:
 
 @router.get("/broker")
 def broker_status() -> dict:
-    return _get("/api/broker")
+    return _get("/api/broker", timeout=35.0)
 
 
 @router.post("/broker/settings")
 def update_broker_settings(payload: dict) -> dict:
-    return _post("/api/broker/settings", dict(payload or {}))
+    return _post("/api/broker/settings", dict(payload or {}), timeout=35.0)
 
 
 @router.get("/cursors")

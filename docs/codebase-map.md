@@ -20,7 +20,7 @@ src/                  Application source code (6 planes)
 
 | Bucket | Responsibility | Scripts |
 |---|---|---|
-| `scripts/ops/` | Live operations, health, alerting, backups & restores | `health.sh`, `watchdog.sh`, `daily-summary.sh`, `alert.sh`, `backup.sh`, `backup-loop.sh`, `restore.sh`, `restore-live.sh` |
+| `scripts/ops/` | Live operations, health, alerting, backups & restores | `health.sh`, `watchdog.sh`, `daily-summary.sh`, `alert.sh`, `backup.sh`, `backup-loop.sh`, `backup-healthcheck.sh`, `restore.sh`, `restore-live.sh`, `bootstrap-host.sh`, `ensure-hermes-plugins.sh` |
 | `scripts/verify/` | Static, security, theme, plugin & agent smoke gates | `verify.sh`, `verify-plugin.sh`, `check-theme.sh`, `security-check.sh`, `agent-smoke.sh` |
 | `scripts/test/` | E2E suites, offline unit runner, load tests & long-running soak harnesses | `unit.sh`, `e2e.sh`, `e2e-isolated.sh`, `e2e-safe.sh`, `loadtest.sh`, `loadtest-api.sh`, `loadtest-orders.sh`, `soak.sh` |
 | `scripts/agent/` | One-shot Hermes CLI helpers | `agent.sh` |

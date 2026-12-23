@@ -43,14 +43,73 @@ func TestAdminTokenEnforcedOnHumanOnlyRoutes(t *testing.T) {
 }
 
 func TestResumeRejectsMalformedJSON(t *testing.T) {
-	t.Setenv("CORE_ADMIN_TOKEN", "")
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
 	h := New(nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/resume", bytes.NewBufferString(`{bad json`))
+	req.Header.Set("X-Admin-Token", "secret-human-token")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("malformed resume payload: expected 400, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCheckAdminFailsClosedWithoutConfiguredToken(t *testing.T) {
+	t.Setenv("CORE_ADMIN_TOKEN", "")
+	h := New(nil, nil, nil, nil)
+	for _, header := range []string{"", "anything"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/settings/live", bytes.NewBufferString(`{"allow":true}`))
+		if header != "" {
+			req.Header.Set("X-Admin-Token", header)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("admin route with empty configured token (header %q): expected 403, got %d", header, rec.Code)
+		}
+	}
+}
+
+func TestResumeRejectsNonAdminCallerControlledSource(t *testing.T) {
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	h := New(nil, nil, nil, nil)
+	for _, body := range []string{
+		`{"source":"account-sync"}`,
+		`{"source":"account-daily"}`,
+		`{"source":"account-weekly"}`,
+		`{"source":"broker-account"}`,
+		`{"source":"human"}`,
+		`{"source":""}`,
+		`{}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/resume", bytes.NewBufferString(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("resume body %s without admin token: expected 403, got %d (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	if !resumeSourceAllowedWithoutAdmin("news") {
+		t.Fatal("fixed non-privileged news source must remain allowed for the news service")
+	}
+	for _, source := range []string{"", "human", "api", "account-sync", "account-daily", "broker-account", " NEWS "} {
+		if resumeSourceAllowedWithoutAdmin(source) {
+			t.Fatalf("source %q must require admin", source)
+		}
+	}
+}
+
+func TestIntentHTTPStatus(t *testing.T) {
+	cases := map[string]int{
+		"filled":   http.StatusOK,
+		"rejected": http.StatusUnprocessableEntity,
+		"unknown":  http.StatusServiceUnavailable,
+	}
+	for state, want := range cases {
+		if got := intentHTTPStatus(state); got != want {
+			t.Fatalf("intentHTTPStatus(%q) = %d, want %d", state, got, want)
+		}
 	}
 }
 
@@ -70,6 +129,12 @@ func TestValidateTradeInputs(t *testing.T) {
 		{Side: "hold", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, OpenPrice: 1, ClosePrice: 2},
 		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, OpenPrice: 0, ClosePrice: 2},
 		{Side: "buy", OpenedAt: 10, ClosedAt: 20, RMultiple: 1, OpenPrice: 1, ClosePrice: math.Inf(1)},
+	}
+	if err := validateTradeInputs([]tradeInput{
+		{Side: "buy", OpenedAt: 10, ClosedAt: 30, RMultiple: 1, OpenPrice: 1, ClosePrice: 2},
+		{Side: "buy", OpenedAt: 15, ClosedAt: 25, RMultiple: 1, OpenPrice: 1, ClosePrice: 2},
+	}); err == nil {
+		t.Fatal("out-of-order closed_at trades accepted")
 	}
 	for i, tr := range bad {
 		if err := validateTradeInputs([]tradeInput{tr}); err == nil {
@@ -104,5 +169,12 @@ func TestResolveUnknownIntentValidation(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad id: expected 400, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/intents/1/resolve-unknown", bytes.NewBufferString(`{"confirm_no_fill":true,"note":"verified no fill"}`))
+	req.Header.Set("X-Admin-Token", "secret-human-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("resolve-unknown without broker: expected 503 fail closed, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }

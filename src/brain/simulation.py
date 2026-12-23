@@ -7,6 +7,8 @@ no second execution model that can drift from the live risk contract.
 
 from __future__ import annotations
 
+import itertools
+import math
 from bisect import bisect_right
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -21,6 +23,28 @@ TIER2_LEAD = 30 * 60
 COOLDOWN = 30 * 60
 TIER1_VOL_EXTRA = 60 * 60
 VOLATILITY_LIMIT = 1.5
+
+
+class CostsUnavailable(RuntimeError):
+    pass
+
+
+def _number(
+    value, label: str, *, positive: bool = False, nonnegative: bool = False
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CostsUnavailable(f"costs: {label} must be numeric")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise CostsUnavailable(f"costs: {label} must be finite") from exc
+    if not math.isfinite(number):
+        raise CostsUnavailable(f"costs: {label} must be finite")
+    if positive and number <= 0:
+        raise CostsUnavailable(f"costs: {label} must be positive")
+    if nonnegative and number < 0:
+        raise CostsUnavailable(f"costs: {label} must be >= 0")
+    return number
 
 
 def _to_bars(rows: list[dict]) -> list[Bar]:
@@ -51,30 +75,34 @@ def _parse_ts(raw) -> int:
     return int(parsed.timestamp())
 
 
-def live_costs(client, symbol: str) -> Costs:
-    spread = 0.0
-    tick_size = 0.0
-    tick_value = 0.0
-    swap_est = 0.0
-    commission = 0.0
-    try:
-        tick = client.price(symbol)
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
-    except (OSError, ValueError, KeyError, RuntimeError):
-        spread = 0.0
-    try:
-        info = client.symbol(symbol)
-        tick_size = float(info.get("tick_size") or 0.0)
-        tick_value = float(info.get("tick_value") or 0.0)
-        commission = abs(float(info.get("commission") or 0.0))
-        raw_swap = max(
-            abs(float(info.get("swap_long") or 0.0)),
-            abs(float(info.get("swap_short") or 0.0)),
-        )
-        if raw_swap > 0 and tick_value > 0:
-            swap_est = round(0.25 * raw_swap * tick_value, 4)
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
+def costs_from_payloads(symbol: str, tick, info) -> Costs:
+    if not str(symbol or "").strip():
+        raise CostsUnavailable("costs: symbol is required")
+    if not isinstance(tick, dict):
+        raise CostsUnavailable(f"price payload invalid for {symbol}")
+    bid = _number(tick.get("bid"), "bid", positive=True)
+    ask = _number(tick.get("ask"), "ask", positive=True)
+    if ask < bid:
+        raise CostsUnavailable(f"crossed quote for {symbol}: bid={bid} ask={ask}")
+    spread = max(0.0, ask - bid)
+    if not isinstance(info, dict):
+        raise CostsUnavailable(f"symbol payload invalid for {symbol}")
+    tick_size = _number(info.get("tick_size"), "tick_size", positive=True)
+    tick_value = _number(info.get("tick_value"), "tick_value", positive=True)
+    raw_commission = info.get("commission", 0.0)
+    commission = abs(
+        _number(0.0 if raw_commission is None else raw_commission, "commission")
+    )
+    raw_swap_long = info.get("swap_long", 0.0)
+    raw_swap_short = info.get("swap_short", 0.0)
+    swap_long = _number(0.0 if raw_swap_long is None else raw_swap_long, "swap_long")
+    swap_short = _number(
+        0.0 if raw_swap_short is None else raw_swap_short, "swap_short"
+    )
+    raw_swap = max(abs(swap_long), abs(swap_short))
+    swap_est = round(0.25 * raw_swap * tick_value, 4) if raw_swap > 0 else 0.0
+    if not math.isfinite(swap_est) or not math.isfinite(spread):
+        raise CostsUnavailable("costs: non-finite derived cost")
     return Costs(
         spread=spread,
         commission=commission,
@@ -82,6 +110,20 @@ def live_costs(client, symbol: str) -> Costs:
         tick_size=tick_size,
         tick_value=tick_value,
     )
+
+
+def live_costs(client, symbol: str) -> Costs:
+    if not str(symbol or "").strip():
+        raise CostsUnavailable("costs: symbol is required")
+    try:
+        tick = client.price(symbol)
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        raise CostsUnavailable(f"price unavailable for {symbol}: {exc}") from exc
+    try:
+        info = client.symbol(symbol)
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        raise CostsUnavailable(f"symbol info unavailable for {symbol}: {exc}") from exc
+    return costs_from_payloads(symbol, tick, info)
 
 
 def _nth_sunday_utc(year: int, month: int, nth: int, hour_utc: int) -> datetime:
@@ -138,7 +180,16 @@ def news_blackout_windows(
     events: Sequence[dict], bars: Sequence[Bar] = ()
 ) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
-    bar_ts = [b.ts for b in bars]
+    bar_ts = [int(b.ts) for b in bars]
+    bar_span = 0
+    if len(bar_ts) >= 2:
+        positive_diffs = [
+            current - previous
+            for previous, current in itertools.pairwise(bar_ts)
+            if current > previous
+        ]
+        if positive_diffs:
+            bar_span = min(positive_diffs)
     for ev in events:
         tier = int(ev.get("tier") or 0)
         if tier not in (1, 2):
@@ -148,8 +199,8 @@ def news_blackout_windows(
         lead = TIER1_LEAD if tier == 1 else TIER2_LEAD
         start = at - lead
         end = at + COOLDOWN
-        if tier == 1 and bar_ts:
-            idx = bisect_right(bar_ts, end) - 1
+        if tier == 1 and bar_ts and bar_span > 0:
+            idx = bisect_right(bar_ts, end - bar_span) - 1
             if idx >= 20:
                 window = bars[max(0, idx - 39) : idx + 1]
                 fast = atr_last(window, 5)
@@ -171,16 +222,82 @@ def news_blackout_windows(
 
 
 def effective_risk_pct(workspace: dict, profile: dict) -> float:
-    params = workspace.get("params") or {}
+    if not isinstance(workspace, dict) or not isinstance(profile, dict):
+        return 0.0
+    params = workspace.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return 0.0
     requested = 0.25
+    if "risk_pct" in params and params.get("risk_pct") is not None:
+        raw_value = params.get("risk_pct")
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            return 0.0
+        try:
+            raw = float(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(raw) or raw <= 0:
+            return 0.0
+        requested = raw
+    raw_cap = profile.get("max_risk_pct")
+    if isinstance(raw_cap, bool) or not isinstance(raw_cap, (int, float)):
+        return 0.0
     try:
-        raw = float(params.get("risk_pct", 0) or 0)
-        if raw > 0:
-            requested = raw
-    except (TypeError, ValueError):
-        requested = 0.25
-    cap = float(profile.get("max_risk_pct") or 0)
-    return min(requested, cap) if cap > 0 else requested
+        cap = float(raw_cap)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(cap) or cap <= 0:
+        return 0.0
+    return min(requested, cap)
+
+
+def schedule_callbacks(
+    profile: dict,
+    *,
+    ignore_weekend_holding: bool = False,
+    ignore_overnight_holding: bool = False,
+):
+    if not isinstance(profile, dict):
+        profile = {}
+    no_weekend = (
+        False if ignore_weekend_holding else bool(profile.get("no_weekend_holding"))
+    )
+    no_overnight = (
+        False if ignore_overnight_holding else bool(profile.get("no_overnight_holding"))
+    )
+
+    def block_entry(ts: int) -> bool:
+        return schedule_block_entry(ts, no_weekend, no_overnight)
+
+    def force_exit(ts: int) -> bool:
+        return schedule_should_flatten(ts, no_weekend, no_overnight)
+
+    return block_entry, force_exit
+
+
+def profile_from_settings(settings: dict, *, profit_target_pct: float = 0.0) -> dict:
+    if not isinstance(settings, dict):
+        raise TypeError("settings must be an object")
+    return {
+        "profile": settings.get("profile", "custom"),
+        "max_risk_pct": settings.get("max_risk_pct"),
+        "daily_dd_pct": settings.get("daily_dd_pct"),
+        "weekly_dd_pct": settings.get("weekly_dd_pct"),
+        "kill_dd_pct": settings.get("kill_dd_pct"),
+        "max_positions": settings.get("max_positions"),
+        "max_consec_losses": settings.get("max_consec_losses"),
+        "dd_mode": settings.get("dd_mode", "trailing"),
+        "profit_target_pct": profit_target_pct,
+        "no_weekend_holding": bool(settings.get("no_weekend_holding")),
+        "no_overnight_holding": bool(settings.get("no_overnight_holding")),
+        "gate_target_trades": settings.get("gate_target_trades"),
+        "gate_min_expectancy_r": settings.get("gate_min_expectancy_r"),
+        "gate_min_profit_factor": settings.get("gate_min_profit_factor"),
+        "gate_max_drawdown_r": settings.get("gate_max_drawdown_r"),
+        "gate_min_last50_r": settings.get("gate_min_last50_r"),
+    }
 
 
 def simulate(
@@ -203,20 +320,12 @@ def simulate(
     strategy = make_strategy(params, family)
     spec = parse_strategy_spec(params, family)
     risk_pct = effective_risk_pct(workspace, profile)
-    no_weekend = (
-        False if ignore_weekend_holding else bool(profile.get("no_weekend_holding"))
+    block_entry, force_exit = schedule_callbacks(
+        profile,
+        ignore_weekend_holding=ignore_weekend_holding,
+        ignore_overnight_holding=ignore_overnight_holding,
     )
-    no_overnight = (
-        False if ignore_overnight_holding else bool(profile.get("no_overnight_holding"))
-    )
-
-    def block_entry(ts: int) -> bool:
-        return schedule_block_entry(ts, no_weekend, no_overnight)
-
-    def force_exit(ts: int) -> bool:
-        return schedule_should_flatten(ts, no_weekend, no_overnight)
-
-    replay_guardrails = dict(profile)
+    replay_guardrails = dict(profile) if isinstance(profile, dict) else {}
     if max_trades > 0:
         replay_guardrails["profit_target_pct"] = 0.0
     return run(

@@ -325,7 +325,7 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if profileChanged {
-		if err := gateway.RequeueDraftReplayTestsTx(r.Context(), tx, time.Now().UTC()); err != nil {
+		if err := s.gw.RequeueDraftReplayTestsTx(r.Context(), tx, time.Now().UTC()); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
@@ -334,7 +334,9 @@ func (s *Server) updateGuardrails(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE accounts
 			SET initial_equity = equity, peak_equity = equity,
-			    day_start_equity = equity, week_start_equity = equity
+			    day_start_equity = equity, week_start_equity = equity,
+			    day_pnl = 0, day_start_at = now(), week_start_at = now(),
+			    flow_cursor_ticket = NULL
 			WHERE id = 1`); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return

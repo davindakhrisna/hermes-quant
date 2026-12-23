@@ -7,4 +7,6 @@ Requires=docker.service
 Type=oneshot
 User=REPLACE_ME
 WorkingDirectory=/opt/hermes-quant
+EnvironmentFile=/opt/hermes-quant/.env
+TimeoutStartSec=120
 ExecStart=/bin/bash scripts/ops/daily-summary.sh

@@ -47,7 +47,6 @@ func TestResolveGuardrailsPresetsAndValidation(t *testing.T) {
 	}
 }
 
-
 func TestExecutionModeAssistFullValidation(t *testing.T) {
 	for _, mode := range []string{"assist", "full"} {
 		got, err := resolveGuardrailsUpdate(guardrailsUpdate{Profile: "prop-phase1", ExecutionMode: mode})

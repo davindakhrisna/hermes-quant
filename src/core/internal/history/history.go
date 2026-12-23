@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -107,15 +108,17 @@ func EnsureCanonical(ctx context.Context, pool *pgxpool.Pool, client *market.Cli
 		return errors.New("history: broker client is required")
 	}
 	if err := canonical.Refresh(ctx, pool, client); err != nil {
-		return err
+		log.Printf("history: canonical refresh incomplete: %v (continuing with resolved symbols)", err)
 	}
 	infos, err := canonical.List(ctx, pool)
 	if err != nil {
 		return err
 	}
+	var unresolved []string
 	for _, info := range infos {
 		if !info.Resolved {
-			log.Printf("history: canonical symbol %s is unresolved at broker; skipping", info.Canonical)
+			log.Printf("history: canonical symbol %s is unresolved at broker", info.Canonical)
+			unresolved = append(unresolved, info.Canonical)
 			continue
 		}
 		var barCount int
@@ -136,6 +139,9 @@ func EnsureCanonical(ctx context.Context, pool *pgxpool.Pool, client *market.Cli
 		}
 		log.Printf("history: bootstrapped %s/%s bars=%d cursor=%s", info.Canonical, info.BrokerSymbol, count, cursor.UTC().Format(time.RFC3339))
 	}
+	if len(unresolved) > 0 {
+		log.Printf("history: unresolved canonical symbols: %s (other symbols bootstrapped)", strings.Join(unresolved, ", "))
+	}
 	return nil
 }
 
@@ -149,13 +155,16 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, client *market.Client, o
 		err := EnsureCanonical(attemptCtx, pool, client)
 		cancel()
 		if err == nil {
-			log.Printf("history: canonical symbols and replay history ready")
-			if onReady != nil {
-				if err := onReady(ctx); err != nil {
-					log.Printf("history: bootstrap ready hook failed: %v", err)
-				}
+			if onReady == nil {
+				log.Printf("history: canonical symbols and replay history ready")
+				return
 			}
-			return
+			if hookErr := onReady(ctx); hookErr == nil {
+				log.Printf("history: canonical symbols and replay history ready")
+				return
+			} else {
+				err = fmt.Errorf("history: bootstrap ready hook: %w", hookErr)
+			}
 		}
 		log.Printf("history: bootstrap pending: %v (retry in %s)", err, delay)
 		select {

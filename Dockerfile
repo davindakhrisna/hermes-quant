@@ -4,12 +4,14 @@ ARG BUILD_DATE
 ARG VERSION
 LABEL build_version="hermes-quant-mt5:- ${VERSION} Build-date:- ${BUILD_DATE}"
 LABEL org.opencontainers.image.source="https://github.com/davindakhrisna/hermes-quant"
+LABEL org.opencontainers.image.title="hermes-quant-mt5"
 
 ENV TITLE=Metatrader5 \
     DISPLAY=:0 \
     HOME=/config \
     WINEPREFIX="/config/.wine" \
     WINEDEBUG=-all \
+    TZ=UTC \
     PATH="/opt/wine-staging/bin:${PATH}"
 
 ARG WINE_VERSIONS="wine-staging=11.10~bookworm-1 wine-staging-amd64=11.10~bookworm-1 wine-staging-i386=11.10~bookworm-1"

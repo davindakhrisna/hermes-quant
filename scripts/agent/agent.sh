@@ -4,8 +4,12 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-ENV_FILE="${ENV_FILE:-$( [ -f .env ] && echo .env || echo .env.example )}"
+ENV_FILE="${ENV_FILE:-.env}"
+[[ -f "$ENV_FILE" ]] || {
+	echo "agent: missing $ENV_FILE; copy .env.example to .env and set real secrets" >&2
+	exit 1
+}
 PROMPT="${1:-Reply with exactly: OK}"
 
-exec docker compose --env-file "$ENV_FILE" exec -T -u hermes -e HOME=/opt/data hermes \
-  timeout 180 hermes -z "$PROMPT"
+exec timeout 200 docker compose --env-file "$ENV_FILE" --profile hermes exec -T -u hermes -e HOME=/opt/data hermes \
+	timeout 180 hermes -z "$PROMPT"

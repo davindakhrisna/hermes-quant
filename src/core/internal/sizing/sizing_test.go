@@ -70,7 +70,6 @@ func TestStandardCentAndBtcActualRisk(t *testing.T) {
 	}
 }
 
-
 func TestViabilityStandardCentAndPropLowLeverage(t *testing.T) {
 	// 1. $15 Standard BTCUSDm (min lot 0.01, $300 stop, 1% max risk, 1:2000 leverage):
 	// min-lot risk = $3.00 (20% of $15) -> NOT viable on Standard!

@@ -131,3 +131,42 @@ func TestWeeklyMetricsFromSamples(t *testing.T) {
 		t.Fatalf("empty week not accounted correctly: %+v", m4)
 	}
 }
+
+func TestThresholdsFromProfileFallsBackToDefaultsForMissingFields(t *testing.T) {
+	def := DefaultThresholds()
+	if got := ThresholdsFromProfile(nil); got != def {
+		t.Fatalf("nil profile = %+v, want defaults %+v", got, def)
+	}
+	if got := ThresholdsFromProfile([]byte(`{}`)); got != def {
+		t.Fatalf("empty profile = %+v, want defaults %+v", got, def)
+	}
+	if got := ThresholdsFromProfile([]byte(`{"gate_target_trades":100}`)); got.TargetTrades != 100 || got.MinExpectancy != def.MinExpectancy || got.MinProfitFactor != def.MinProfitFactor || got.MaxDrawdownR != def.MaxDrawdownR {
+		t.Fatalf("partial profile did not keep defaults: %+v", got)
+	}
+	got := ThresholdsFromProfile([]byte(`{"gate_target_trades":50,"gate_min_expectancy_r":0,"gate_min_profit_factor":1.0,"gate_max_drawdown_r":5,"gate_min_last50_r":-0.2}`))
+	if got.TargetTrades != 50 || got.MinExpectancy != 0 || got.MinProfitFactor != 1.0 || got.MaxDrawdownR != 5 || got.MinLast50 != -0.2 {
+		t.Fatalf("explicit fields not preserved: %+v", got)
+	}
+}
+
+func TestComputeSamplesSortsChronologically(t *testing.T) {
+	base := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC).Unix()
+	unsorted := []Sample{
+		{R: 1, ClosedAt: base + 300},
+		{R: -1, ClosedAt: base + 100},
+		{R: 2, ClosedAt: base + 200},
+	}
+	sorted := []Sample{
+		{R: -1, ClosedAt: base + 100},
+		{R: 2, ClosedAt: base + 200},
+		{R: 1, ClosedAt: base + 300},
+	}
+	a := ComputeSamples(unsorted, "00:00")
+	b := ComputeSamples(sorted, "00:00")
+	if a != b {
+		t.Fatalf("chronological sorting mismatch: unsorted=%+v sorted=%+v", a, b)
+	}
+	if a.MaxDrawdownR != 1 {
+		t.Fatalf("chronological drawdown should be 1R after -1 then +2/+1, got %+v", a)
+	}
+}

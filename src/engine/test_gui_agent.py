@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import sys
+import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -128,7 +133,7 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(payload["ticket"], 42)
         self.assertEqual(payload["sl"], "44500.00")
         self.assertEqual(payload["current_sl_text"], "44400.00")
-        self.assertEqual(driver.dismissed, 0)
+        self.assertEqual(driver.dismissed, 1)
 
     def test_modify_failure_dismisses_dialog(self) -> None:
         driver = self.FakeDriver()
@@ -210,7 +215,9 @@ class PositionDialogTests(unittest.TestCase):
         def click(self, x: float, y: float, button: int = 1) -> None:
             self.clicks.append((x, y, button))
 
-        def ocr_box_abs(self, x1: float, y1: float, x2: float, y2: float, psm: int = 11):
+        def ocr_box_abs(
+            self, x1: float, y1: float, x2: float, y2: float, psm: int = 11
+        ):
             return list(self.ocr_tokens)
 
         def wait_new_dialog(self, previous: int, timeout: float = 5.0) -> int:
@@ -249,9 +256,7 @@ class PositionDialogTests(unittest.TestCase):
             driver._open_position_dialog(42, "modify")
         self.assertEqual(driver.dialog_queue, [99])
         self.assertEqual(driver.dismissed, 2)
-        self.assertEqual(
-            [button for _x, _y, button in driver.clicks], [3, 3]
-        )
+        self.assertEqual([button for _x, _y, button in driver.clicks], [3, 3])
 
     def test_dialog_timeout_fails_closed_after_retry(self) -> None:
         driver = self.FakeDriver(
@@ -263,3 +268,337 @@ class PositionDialogTests(unittest.TestCase):
             driver._open_position_dialog(42, "close")
         self.assertEqual(driver.dismissed, 2)
         self.assertEqual(len(driver.locate_calls), 2)
+
+    def test_ticket_42_does_not_match_ticket_420_dialog(self) -> None:
+        driver = self.FakeDriver(
+            titles={
+                10: "Position: #420 buy 0.01 BTCUSDm",
+                11: "Position: #42 buy 0.01 BTCUSDm",
+            },
+            dialogs=[10, 11],
+            ocr_tokens=[token("Modify", 230, 350, 30, 10)],
+        )
+        driver._trade_row = (0.2, 0.5)
+        driver._menu_offsets["modify"] = (30.0, -50.0)
+        dialog = driver._open_position_dialog(42, "modify")
+        self.assertEqual(dialog, 11)
+        self.assertEqual(driver.dismissed, 1)
+        self.assertEqual(driver.locate_calls, [True, False])
+
+
+class ValidationAndDeadlineTests(unittest.TestCase):
+    class FakeDriver(gui_agent.GuiDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.opened: list[tuple[int, str]] = []
+            self.focused: list[int] = []
+            self.dismissed = 0
+
+        def _open_position_dialog(self, ticket: int, menu_word: str) -> int:
+            self.opened.append((ticket, menu_word))
+            return 42
+
+        def _dismiss_safely(self) -> None:
+            self.dismissed += 1
+
+    def test_invalid_fields_are_rejected_before_opening_dialog(self) -> None:
+        driver = self.FakeDriver()
+        cases = [
+            (
+                "order",
+                {
+                    "symbol": "BTCUSDm",
+                    "side": "hold",
+                    "volume": "0.01",
+                    "sl": "1",
+                    "tp": "2",
+                },
+            ),
+            (
+                "order",
+                {
+                    "symbol": "BTCUSDm",
+                    "side": "buy",
+                    "volume": "0",
+                    "sl": "1",
+                    "tp": "2",
+                },
+            ),
+            ("close", {"ticket": 42, "volume": "0"}),
+            ("close", {"ticket": 0, "volume": "0.01"}),
+            (
+                "modify",
+                {
+                    "ticket": 42,
+                    "sl": "-1",
+                    "tp": "2",
+                    "current_sl": 1,
+                    "current_tp": 2,
+                },
+            ),
+            (
+                "modify",
+                {
+                    "ticket": 42,
+                    "sl": "1",
+                    "tp": "2",
+                    "current_sl": "nan",
+                    "current_tp": 2,
+                },
+            ),
+        ]
+        for method, body in cases:
+            with (
+                self.subTest(method=method, body=body),
+                self.assertRaises((ValueError, gui_agent.GuiError)),
+            ):
+                getattr(driver, method)(body)
+        self.assertEqual(driver.opened, [])
+
+    def test_expired_deadline_blocks_submit_before_calling_win_gui(self) -> None:
+        driver = self.FakeDriver()
+        token = gui_agent._REQUEST_DEADLINE_MS.set(int(time.time() * 1000) - 1000)
+        try:
+            with (
+                mock.patch.object(gui_agent, "win_gui_call") as win_call,
+                self.assertRaises(gui_agent.GuiError) as ctx,
+            ):
+                driver.order(
+                    {
+                        "symbol": "BTCUSDm",
+                        "side": "buy",
+                        "volume": "0.01",
+                        "sl": "89000.00",
+                        "tp": "92000.00",
+                    }
+                )
+            win_call.assert_not_called()
+            self.assertEqual(ctx.exception.code, "deadline_expired")
+            self.assertEqual(ctx.exception.status, 408)
+
+            with (
+                mock.patch.object(gui_agent, "win_gui_call") as win_call,
+                self.assertRaises(gui_agent.GuiError) as ctx2,
+            ):
+                driver.modify(
+                    {
+                        "ticket": 42,
+                        "sl": "90000.00",
+                        "tp": "91000.00",
+                        "current_sl": 89000.0,
+                        "current_tp": 92000.0,
+                    }
+                )
+            win_call.assert_not_called()
+            self.assertEqual(ctx2.exception.code, "deadline_expired")
+            self.assertEqual(driver.opened, [])
+        finally:
+            gui_agent._REQUEST_DEADLINE_MS.reset(token)
+
+    def test_win_gui_error_status_classification(self) -> None:
+        self.assertEqual(
+            gui_agent._gui_error_status(gui_agent.GuiError("bad", status=422)),
+            422,
+        )
+        self.assertEqual(
+            gui_agent._gui_error_status(
+                gui_agent.GuiError("late", code="deadline_expired")
+            ),
+            408,
+        )
+        self.assertEqual(
+            gui_agent._gui_error_status(gui_agent.GuiError("rejected", rejected=True)),
+            422,
+        )
+        self.assertEqual(
+            gui_agent._gui_error_status(gui_agent.GuiError("unknown", submitted=True)),
+            503,
+        )
+        self.assertEqual(
+            gui_agent._gui_error_status(
+                gui_agent.GuiError(
+                    "late after submit", code="deadline_expired", submitted=True
+                )
+            ),
+            503,
+        )
+        self.assertEqual(
+            gui_agent._gui_error_status(gui_agent.GuiError("unavailable")),
+            503,
+        )
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = json.dumps(payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self) -> bytes:
+        return self._body
+
+
+class WinGuiCallTests(unittest.TestCase):
+    def test_http_error_payload_classified(self) -> None:
+        def http_error(code: int, payload: dict) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(
+                "http://win-gui/order",
+                code,
+                "error",
+                {},
+                io.BytesIO(json.dumps(payload).encode()),
+            )
+
+        with (
+            mock.patch.object(
+                gui_agent.urllib.request,
+                "urlopen",
+                side_effect=http_error(
+                    422,
+                    {
+                        "ok": False,
+                        "error": "broker rejected",
+                        "submitted": True,
+                        "rejected": True,
+                    },
+                ),
+            ),
+            self.assertRaises(gui_agent.GuiError) as ctx,
+        ):
+            gui_agent.win_gui_call("/order", {"symbol": "BTCUSDm"})
+        self.assertEqual(ctx.exception.status, 422)
+        self.assertTrue(ctx.exception.rejected)
+        self.assertTrue(ctx.exception.submitted)
+
+        with (
+            mock.patch.object(
+                gui_agent.urllib.request,
+                "urlopen",
+                side_effect=http_error(
+                    503,
+                    {
+                        "ok": False,
+                        "error": "outcome unknown",
+                        "submitted": True,
+                        "ambiguous": True,
+                    },
+                ),
+            ),
+            self.assertRaises(gui_agent.GuiError) as ctx2,
+        ):
+            gui_agent.win_gui_call("/order", {"symbol": "BTCUSDm"})
+        self.assertEqual(ctx2.exception.status, 503)
+        self.assertTrue(ctx2.exception.ambiguous)
+        self.assertEqual(gui_agent._gui_error_status(ctx2.exception), 503)
+
+    def test_transport_timeout_on_mutation_is_ambiguous(self) -> None:
+        with (
+            mock.patch.object(
+                gui_agent.urllib.request,
+                "urlopen",
+                side_effect=TimeoutError("timed out"),
+            ),
+            self.assertRaises(gui_agent.GuiError) as ctx,
+        ):
+            gui_agent.win_gui_call("/order", {"symbol": "BTCUSDm"})
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertTrue(ctx.exception.ambiguous)
+
+        with (
+            mock.patch.object(
+                gui_agent.urllib.request,
+                "urlopen",
+                side_effect=TimeoutError("timed out"),
+            ),
+            self.assertRaises(gui_agent.GuiError) as ctx2,
+        ):
+            gui_agent.win_gui_call("/healthz")
+        self.assertEqual(ctx2.exception.status, 503)
+        self.assertFalse(ctx2.exception.ambiguous)
+
+    def test_deadline_and_operation_headers_forwarded(self) -> None:
+        captured = {}
+        request_deadline = int(time.time() * 1000.0) + 5000
+
+        def fake_urlopen(req, timeout):
+            captured["headers"] = {
+                key.lower(): value for key, value in req.headers.items()
+            }
+            captured["timeout"] = timeout
+            return _FakeResponse({"ok": True})
+
+        deadline_token = gui_agent._REQUEST_DEADLINE_MS.set(request_deadline)
+        operation_token = gui_agent._REQUEST_OPERATION_ID.set("op-9")
+        try:
+            with mock.patch.object(
+                gui_agent.urllib.request,
+                "urlopen",
+                side_effect=fake_urlopen,
+            ):
+                gui_agent.win_gui_call("/order", {"symbol": "BTCUSDm"})
+        finally:
+            gui_agent._REQUEST_DEADLINE_MS.reset(deadline_token)
+            gui_agent._REQUEST_OPERATION_ID.reset(operation_token)
+        forwarded = int(captured["headers"]["x-deadline-ms"])
+        self.assertGreater(forwarded, int(time.time() * 1000.0))
+        self.assertLessEqual(forwarded, request_deadline)
+        self.assertEqual(captured["headers"]["x-operation-id"], "op-9")
+        self.assertGreater(captured["timeout"], 0.0)
+        self.assertLessEqual(captured["timeout"], gui_agent.WIN_GUI_TIMEOUT)
+
+    def test_win_gui_deadline_is_capped_below_agent_http_timeout(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req, timeout):
+            captured["headers"] = {
+                key.lower(): value for key, value in req.headers.items()
+            }
+            captured["timeout"] = timeout
+            return _FakeResponse({"ok": True})
+
+        with mock.patch.object(
+            gui_agent.urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            gui_agent.win_gui_call("/order", {"symbol": "BTCUSDm"})
+        forwarded = int(captured["headers"]["x-deadline-ms"]) / 1000.0
+        self.assertLessEqual(forwarded, time.time() + gui_agent.WIN_GUI_TIMEOUT)
+        self.assertLessEqual(captured["timeout"], gui_agent.WIN_GUI_TIMEOUT)
+
+    def test_dismiss_safely_logs_failure_instead_of_silent_pass(self) -> None:
+        buf = io.StringIO()
+        with (
+            mock.patch.object(
+                gui_agent,
+                "win_gui_call",
+                side_effect=gui_agent.GuiError("dismiss borked"),
+            ),
+            contextlib.redirect_stderr(buf),
+        ):
+            gui_agent.GuiDriver._dismiss_safely()
+        output = buf.getvalue()
+        self.assertIn("dismiss_failed", output)
+        self.assertIn("dismiss borked", output)
+
+    def test_health_check_propagates_win_gui_failure(self) -> None:
+        with (
+            mock.patch.object(gui_agent.DRIVER, "_xdo", return_value=""),
+            mock.patch.object(
+                gui_agent,
+                "win_gui_call",
+                side_effect=gui_agent.GuiError("main not foreground", status=503),
+            ),
+            self.assertRaises(gui_agent.GuiError),
+        ):
+            gui_agent.health_check()
+
+        with (
+            mock.patch.object(gui_agent.DRIVER, "_xdo", return_value=""),
+            mock.patch.object(gui_agent, "win_gui_call", return_value={"ok": True}),
+        ):
+            out = gui_agent.health_check()
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["service"], "mt5-gui-agent")

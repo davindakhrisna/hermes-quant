@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-
-	"hermes-quant/core/internal/canonical"
 )
 
 // UpdateTradeWindow edits only the UTC trading session window in place.
@@ -61,9 +60,9 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 	oldStart, oldEnd := cfg.SessionStartUTC, cfg.SessionEndUTC
 	cfg.SessionStartUTC = start
 	cfg.SessionEndUTC = end
-	effectiveSymbol := canonical.WorkspaceBrokerSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
+	effectiveSymbol := g.resolveWorkspaceSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
 	if err := cfg.Validate(); err != nil {
-		return WorkspaceConfig{}, err
+		return WorkspaceConfig{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	if start == oldStart && end == oldEnd {
 		return cfg, tx.Commit(ctx)

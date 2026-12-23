@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import importlib
+import io
+import json
 import sys
+import time
 import types
 import unittest
 import unittest.mock
+import urllib.error
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -29,6 +33,9 @@ class FakeClient:
         self.copy_args: list[tuple[str, int, int, int]] = []
         self.orders_sent: list[dict] = []
         self.filling_mode = filling_mode
+        self.deal_rows: list[SimpleNamespace] = []
+        self._next_deal_ticket = 500
+        self._MetaTrader5__conn = SimpleNamespace(eval=self._eval_deals)
         self.positions = [
             SimpleNamespace(
                 ticket=42,
@@ -44,6 +51,57 @@ class FakeClient:
                 comment="hermes-quant",
             )
         ]
+
+    def _eval_deals(self, _code: str):
+        return list(self.deal_rows)
+
+    def _append_deal(
+        self,
+        *,
+        ticket: int,
+        position_id: int,
+        symbol: str,
+        entry: int,
+        volume: float,
+        price: float,
+        deal_type: int = 1,
+        magic: int = 0,
+    ) -> None:
+        self._next_deal_ticket += 1
+        self.deal_rows.append(
+            SimpleNamespace(
+                ticket=self._next_deal_ticket,
+                order=ticket,
+                symbol=symbol,
+                type=deal_type,
+                entry=entry,
+                volume=volume,
+                price=price,
+                profit=0.0,
+                commission=0.0,
+                swap=0.0,
+                position_id=position_id,
+                time=int(time.time()),
+                magic=magic,
+                comment="",
+            )
+        )
+
+    def account_info(self):
+        return SimpleNamespace(
+            login=123456,
+            server="FundedNext-Demo",
+            currency="USD",
+            balance=10000.0,
+            equity=10000.0,
+            margin=0.0,
+            margin_free=10000.0,
+            leverage=100,
+            margin_mode=0,
+        )
+
+    def terminal_info(self):
+        return SimpleNamespace(connected=True, trade_allowed=True)
 
     def symbol_select(self, name: str, enable: bool) -> bool:
         self.selected.append((name, enable))
@@ -86,8 +144,49 @@ class FakeClient:
 
     def order_send(self, request: dict):
         self.orders_sent.append(request)
+        action = request.get("action")
+        if action == bridge.TRADE_ACTION_SLTP:
+            ticket = int(request.get("position", 0))
+            for position in self.positions or []:
+                if int(position.ticket) == ticket:
+                    position.sl = float(request["sl"])
+                    position.tp = float(request["tp"])
+            return SimpleNamespace(
+                retcode=10009, order=ticket, price=0.0, comment="done"
+            )
+        if action == bridge.TRADE_ACTION_DEAL and "position" in request:
+            ticket = int(request["position"])
+            position = next(
+                (item for item in (self.positions or []) if int(item.ticket) == ticket),
+                None,
+            )
+            volume = float(request.get("volume", 0.0))
+            price = float(request.get("price", 0.0))
+            if position is not None:
+                self.positions = [
+                    item for item in self.positions if int(item.ticket) != ticket
+                ]
+                self._append_deal(
+                    ticket=ticket,
+                    position_id=ticket,
+                    symbol=str(position.symbol),
+                    entry=1,
+                    volume=volume,
+                    price=price,
+                    magic=int(getattr(position, "magic", 0) or 0),
+                )
+            return SimpleNamespace(
+                retcode=10009,
+                order=ticket,
+                price=price,
+                volume=volume,
+                comment="done",
+            )
         return SimpleNamespace(
-            retcode=10009, order=99, price=request.get("price", 0.0), comment="done"
+            retcode=10009,
+            order=99,
+            price=float(request.get("price", 0.0)),
+            comment="done",
         )
 
     def last_error(self):
@@ -206,6 +305,16 @@ class BridgeTests(unittest.TestCase):
         rows = bridge.positions_payload(FakeClient())
         self.assertEqual(rows[0]["sl"], 89000.0)
         self.assertEqual(rows[0]["tp"], 92000.0)
+
+    def test_symbol_payload_includes_runtime_volume_swap_and_tick_fields(self) -> None:
+        row = bridge.symbol_payload(FakeClient(), "BTCUSDm")
+        self.assertEqual(row["volume_min"], 0.01)
+        self.assertEqual(row["volume_max"], 100.0)
+        self.assertEqual(row["volume_step"], 0.01)
+        self.assertEqual(row["swap_long"], -12.5)
+        self.assertEqual(row["swap_short"], -5.0)
+        self.assertEqual(row["digits"], 2)
+        self.assertEqual(row["tick_size"], 0.01)
 
     def test_positions_none_raises_instead_of_empty_list(self) -> None:
         client = FakeClient()
@@ -399,6 +508,7 @@ class GuiBridgeTests(unittest.TestCase):
                 "ticket": 500,
                 "position": 42,
                 "entry": 1,
+                "volume": 0.05,
                 "price": 90005.5,
                 "time": 1700000100,
             }
@@ -481,3 +591,815 @@ class GuiTimeoutTests(unittest.TestCase):
         ):
             bridge.close_payload_gui(client, {"ticket": 42})
         self.assertEqual(client.orders_sent, [])
+
+
+def _order_body(**overrides):
+    body = {
+        "symbol": "BTCUSDm",
+        "side": "buy",
+        "volume": 0.01,
+        "sl": 89000.0,
+        "tp": 92000.0,
+    }
+    body.update(overrides)
+    return body
+
+
+class RetcodeContractTests(unittest.TestCase):
+    def test_order_non_done_retcodes_reject_or_ambiguous(self) -> None:
+        for retcode in (10014, 10016, 10018, 10006):
+            with self.subTest(retcode=retcode):
+                client = FakeClient()
+                client.order_send = lambda request, rc=retcode: SimpleNamespace(
+                    retcode=rc,
+                    order=0,
+                    price=0.0,
+                    comment=f"broker says {rc}",
+                )
+                with self.assertRaises(bridge.DefiniteRejection) as ctx:
+                    bridge.order_payload(client, _order_body())
+                self.assertIn(str(retcode), str(ctx.exception))
+                self.assertIn(f"broker says {retcode}", str(ctx.exception))
+                self.assertNotIsInstance(ctx.exception, bridge.AmbiguousExecution)
+
+        client = FakeClient()
+        client.order_send = lambda _request: SimpleNamespace(
+            retcode=10010, order=0, price=0.0, comment="placed pending"
+        )
+        with self.assertRaises(bridge.AmbiguousExecution) as ctx:
+            bridge.order_payload(client, _order_body())
+        self.assertIn("10010", str(ctx.exception))
+
+    def test_order_done_requires_ticket_price_and_volume_evidence(self) -> None:
+        client = FakeClient()
+        client.order_send = lambda _request: SimpleNamespace(
+            retcode=10009, order=0, price=0.0, comment="no evidence"
+        )
+        with self.assertRaises(bridge.AmbiguousExecution):
+            bridge.order_payload(client, _order_body())
+
+        client = FakeClient()
+        client.order_send = lambda request: SimpleNamespace(
+            retcode=10009,
+            order=77,
+            price=float(request["price"]),
+            volume=0.02,
+            comment="partial fill",
+        )
+        with self.assertRaises(bridge.AmbiguousExecution) as ctx:
+            bridge.order_payload(client, _order_body())
+        self.assertIn("volume evidence mismatch", str(ctx.exception))
+
+    def test_close_non_done_retcodes_reject_or_ambiguous(self) -> None:
+        for retcode in (10014, 10016, 10018, 10006):
+            with self.subTest(retcode=retcode):
+                client = FakeClient()
+                client.order_send = lambda request, rc=retcode: SimpleNamespace(
+                    retcode=rc,
+                    order=0,
+                    price=0.0,
+                    comment=f"close rejected {rc}",
+                )
+                with self.assertRaises(bridge.DefiniteRejection) as ctx:
+                    bridge.close_payload(client, {"ticket": 42})
+                self.assertIn(str(retcode), str(ctx.exception))
+                self.assertIn("close rejected", str(ctx.exception))
+
+        client = FakeClient()
+        client.order_send = lambda _request: SimpleNamespace(
+            retcode=10010, order=0, price=0.0, comment="placed pending"
+        )
+        with self.assertRaises(bridge.AmbiguousExecution):
+            bridge.close_payload(client, {"ticket": 42})
+
+    def test_modify_non_done_retcodes_reject_or_ambiguous(self) -> None:
+        for retcode in (10014, 10016, 10018, 10006):
+            with self.subTest(retcode=retcode):
+                client = FakeClient()
+                client.order_send = lambda request, rc=retcode: SimpleNamespace(
+                    retcode=rc,
+                    order=0,
+                    price=0.0,
+                    comment=f"modify rejected {rc}",
+                )
+                with self.assertRaises(bridge.DefiniteRejection) as ctx:
+                    bridge.modify_payload(client, {"ticket": 42, "sl": 90000.0})
+                self.assertIn(str(retcode), str(ctx.exception))
+                self.assertIn("modify rejected", str(ctx.exception))
+
+        client = FakeClient()
+        client.order_send = lambda _request: SimpleNamespace(
+            retcode=10010, order=0, price=0.0, comment="placed pending"
+        )
+        with self.assertRaises(bridge.AmbiguousExecution):
+            bridge.modify_payload(client, {"ticket": 42, "sl": 90000.0})
+
+    def test_close_never_invents_request_price_when_result_price_zero(self) -> None:
+        client = FakeClient()
+        requested = {}
+
+        def close_without_deal(request):
+            requested["price"] = request["price"]
+            client.positions = []
+            return SimpleNamespace(retcode=10009, order=42, price=0.0, comment="done")
+
+        client.order_send = close_without_deal
+        with (
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaises(bridge.AmbiguousExecution),
+        ):
+            bridge.close_payload(client, {"ticket": 42})
+        self.assertIn("price", requested)
+
+        client2 = FakeClient()
+
+        def close_with_deal(request):
+            client2.positions = []
+            client2._append_deal(
+                ticket=42,
+                position_id=42,
+                symbol="BTCUSDm",
+                entry=1,
+                volume=0.05,
+                price=90321.5,
+            )
+            return SimpleNamespace(retcode=10009, order=42, price=0.0, comment="done")
+
+        client2.order_send = close_with_deal
+        with (
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.05),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+        ):
+            res = bridge.close_payload(client2, {"ticket": 42})
+        self.assertEqual(res["price"], 90321.5)
+
+    def test_close_accepts_out_inout_and_out_by_deals(self) -> None:
+        for entry in (1, 2, 3):
+            with self.subTest(entry=entry):
+                client = FakeClient()
+
+                def close_with_entry(request, ent=entry, c=client):
+                    c.positions = []
+                    c._append_deal(
+                        ticket=42,
+                        position_id=42,
+                        symbol="BTCUSDm",
+                        entry=ent,
+                        volume=0.05,
+                        price=91000.0 + ent,
+                    )
+                    return SimpleNamespace(
+                        retcode=10009, order=42, price=0.0, comment="done"
+                    )
+
+                client.order_send = close_with_entry
+                with (
+                    unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.05),
+                    unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+                ):
+                    res = bridge.close_payload(client, {"ticket": 42})
+                self.assertEqual(res["price"], 91000.0 + entry)
+
+        client = FakeClient()
+
+        def close_with_in_deal(_request):
+            client.positions = []
+            client._append_deal(
+                ticket=42,
+                position_id=42,
+                symbol="BTCUSDm",
+                entry=0,
+                volume=0.05,
+                price=90000.0,
+            )
+            return SimpleNamespace(retcode=10009, order=42, price=0.0, comment="done")
+
+        client.order_send = close_with_in_deal
+        with (
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaises(bridge.AmbiguousExecution),
+        ):
+            bridge.close_payload(client, {"ticket": 42})
+
+    def test_close_requires_matching_deal_volume(self) -> None:
+        client = FakeClient()
+
+        def close_wrong_volume(_request):
+            client.positions = []
+            client._append_deal(
+                ticket=42,
+                position_id=42,
+                symbol="BTCUSDm",
+                entry=1,
+                volume=0.04,
+                price=90000.0,
+            )
+            return SimpleNamespace(retcode=10009, order=42, price=0.0, comment="done")
+
+        client.order_send = close_wrong_volume
+        with (
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaises(bridge.AmbiguousExecution),
+        ):
+            bridge.close_payload(client, {"ticket": 42})
+
+    def test_close_deal_lookup_retries_transient_transport_errors(self) -> None:
+        client = FakeClient()
+
+        def fake_gui(path, payload=None, timeout=None):
+            client.positions = []
+            return {"ok": True}
+
+        deals = [
+            {
+                "ticket": 500,
+                "position": 42,
+                "entry": 2,
+                "volume": 0.05,
+                "price": 90005.0,
+                "time": int(time.time()),
+            }
+        ]
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui),
+            unittest.mock.patch.object(
+                bridge, "deals_payload", side_effect=[RuntimeError("eof"), deals]
+            ),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.4),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+        ):
+            res = bridge.close_payload_gui(client, {"ticket": 42})
+        self.assertEqual(res["price"], 90005.0)
+
+        client2 = FakeClient()
+
+        def fake_gui2(path, payload=None, timeout=None):
+            client2.positions = []
+            return {"ok": True}
+
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui2),
+            unittest.mock.patch.object(
+                bridge, "deals_payload", side_effect=RuntimeError("eof")
+            ),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.05),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaises(bridge.AmbiguousExecution),
+        ):
+            bridge.close_payload_gui(client2, {"ticket": 42})
+
+    def test_modify_requires_position_readback_confirmation(self) -> None:
+        client = FakeClient()
+        client.order_send = lambda _request: SimpleNamespace(
+            retcode=10009, order=42, price=0.0, comment="done"
+        )
+        with (
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 0.03),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaisesRegex(bridge.AmbiguousExecution, "modify not confirmed"),
+        ):
+            bridge.modify_payload(client, {"ticket": 42, "sl": 90000.0})
+
+        client2 = FakeClient()
+        client2.order_send = lambda _request: SimpleNamespace(
+            retcode=10009, order=999, price=0.0, comment="wrong ticket"
+        )
+        with self.assertRaises(bridge.AmbiguousExecution) as ctx:
+            bridge.modify_payload(client2, {"ticket": 42, "sl": 90000.0})
+        self.assertIn("invalid evidence", str(ctx.exception))
+
+    def test_volume_validation_rejects_bad_volume_before_send(self) -> None:
+        for volume in (0, -0.01, 0.001, 0.015, 101.0):
+            with self.subTest(volume=volume):
+                client = FakeClient()
+                with self.assertRaises(ValueError):
+                    bridge.order_payload(client, _order_body(volume=volume))
+                self.assertEqual(client.orders_sent, [])
+
+        self.assertEqual(bridge._format_volume(0.3, 0.1), "0.3")
+        self.assertEqual(bridge._format_volume(0.01, 0.01), "0.01")
+        with self.assertRaises(ValueError):
+            bridge._format_volume(0.015, 0.01)
+
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call") as gui_call,
+            self.assertRaises(ValueError),
+        ):
+            bridge.order_payload_gui(FakeClient(), _order_body(volume=0.015))
+        gui_call.assert_not_called()
+
+
+class GuiContractTests(unittest.TestCase):
+    def test_gui_order_rejects_partial_fill_and_extra_positions(self) -> None:
+        client = FakeClient()
+        client.positions = []
+
+        def fake_gui(path, payload=None, timeout=None):
+            if path == "/order":
+                client.positions = [
+                    SimpleNamespace(
+                        ticket=7,
+                        symbol="BTCUSDm",
+                        type=0,
+                        volume=0.02,
+                        price_open=90010.0,
+                        sl=89000.0,
+                        tp=92000.0,
+                        magic=0,
+                        comment="",
+                    )
+                ]
+            return {"ok": True}
+
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui),
+            self.assertRaisesRegex(bridge.AmbiguousExecution, "volume mismatch"),
+        ):
+            bridge.order_payload_gui(client, _order_body())
+
+        client2 = FakeClient()
+        client2.positions = []
+
+        def fake_gui_two(path, payload=None, timeout=None):
+            if path == "/order":
+                client2.positions = [
+                    SimpleNamespace(
+                        ticket=8,
+                        symbol="BTCUSDm",
+                        type=0,
+                        volume=0.01,
+                        price_open=90010.0,
+                        sl=89000.0,
+                        tp=92000.0,
+                        magic=0,
+                        comment="",
+                    ),
+                    SimpleNamespace(
+                        ticket=9,
+                        symbol="BTCUSDm",
+                        type=0,
+                        volume=0.01,
+                        price_open=90010.0,
+                        sl=89000.0,
+                        tp=92000.0,
+                        magic=0,
+                        comment="",
+                    ),
+                ]
+            return {"ok": True}
+
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui_two),
+            self.assertRaisesRegex(bridge.AmbiguousExecution, "multiple new positions"),
+        ):
+            bridge.order_payload_gui(client2, _order_body())
+
+    def test_gui_order_sets_deadline_and_does_not_hold_rpyc_lock(self) -> None:
+        client = FakeClient()
+        client.positions = []
+        captured = {}
+
+        def fake_gui(path, payload=None, timeout=None):
+            if path == "/order":
+                acquired = bridge._RPYC_LOCK.acquire(timeout=0.2)
+                captured["lock_acquired"] = acquired
+                if acquired:
+                    bridge._RPYC_LOCK.release()
+                captured["deadline_ms"] = bridge._CALL_DEADLINE_MS.get()
+                captured["operation_id"] = bridge._CALL_OPERATION_ID.get()
+                captured["timeout"] = timeout
+                client.positions = [
+                    SimpleNamespace(
+                        ticket=55,
+                        symbol="BTCUSDm",
+                        type=0,
+                        volume=0.01,
+                        price_open=90010.0,
+                        sl=89000.0,
+                        tp=92000.0,
+                        magic=0,
+                        comment="",
+                    )
+                ]
+            return {"ok": True, "latency_ms": 4.0}
+
+        before_ms = time.time() * 1000.0
+        with unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui):
+            res = bridge.order_payload_gui(client, _order_body())
+        after_ms = time.time() * 1000.0
+        self.assertTrue(captured["lock_acquired"])
+        self.assertIsNotNone(captured["deadline_ms"])
+        self.assertGreater(captured["deadline_ms"], before_ms)
+        self.assertLessEqual(
+            captured["deadline_ms"],
+            after_ms + bridge.GUI_TIMEOUT * 1000.0,
+        )
+        self.assertTrue(captured["operation_id"])
+        self.assertLessEqual(captured["timeout"], bridge.GUI_TIMEOUT)
+        self.assertEqual(res["volume"], 0.01)
+
+    def test_gui_order_expired_deadline_never_calls_gui_agent(self) -> None:
+        client = FakeClient()
+        token = bridge._REQUEST_DEADLINE_MS.set(int(time.time() * 1000) - 1000)
+        try:
+            with (
+                unittest.mock.patch.object(bridge, "_gui_call") as gui_call,
+                self.assertRaises(bridge.DefiniteRejection),
+            ):
+                bridge.order_payload_gui(client, _order_body())
+            gui_call.assert_not_called()
+        finally:
+            bridge._REQUEST_DEADLINE_MS.reset(token)
+
+    def test_gui_order_fails_fast_on_error_dialog(self) -> None:
+        client = FakeClient()
+        client.positions = []
+        calls = []
+
+        def fake_gui(path, payload=None, timeout=None):
+            calls.append(path)
+            if path == "/status":
+                return {
+                    "ok": True,
+                    "dialogs": [
+                        {
+                            "category": "error",
+                            "title": "Alert",
+                            "text": "Not enough money",
+                        }
+                    ],
+                }
+            return {"ok": True}
+
+        started = time.monotonic()
+        with (
+            unittest.mock.patch.object(bridge, "_gui_call", side_effect=fake_gui),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 2.0),
+            unittest.mock.patch.object(bridge, "GUI_POLL_INTERVAL", 0.005),
+            self.assertRaises(bridge.DefiniteRejection) as ctx,
+        ):
+            bridge.order_payload_gui(client, _order_body())
+        elapsed = time.monotonic() - started
+        self.assertIn("Not enough money", str(ctx.exception))
+        self.assertLess(elapsed, 1.0)
+        self.assertIn("/status", calls)
+
+    def test_gui_close_and_modify_validate_before_gui_call(self) -> None:
+        with unittest.mock.patch.object(bridge, "_gui_call") as gui_call:
+            with self.assertRaises(ValueError):
+                bridge.close_payload_gui(FakeClient(), {"ticket": 0})
+            with self.assertRaises(ValueError):
+                bridge.modify_payload_gui(FakeClient(), {"ticket": 42, "sl": -1.0})
+            gui_call.assert_not_called()
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return self._body
+
+
+class GuiCallHttpTests(unittest.TestCase):
+    def test_gui_call_http_error_classification(self) -> None:
+        def error(code, payload):
+            return urllib.error.HTTPError(
+                "http://gui/order",
+                code,
+                "error",
+                {},
+                io.BytesIO(json.dumps(payload).encode()),
+            )
+
+        with (
+            unittest.mock.patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                side_effect=error(
+                    400,
+                    {
+                        "ok": False,
+                        "error": "bad volume",
+                        "submitted": False,
+                        "rejected": False,
+                    },
+                ),
+            ),
+            self.assertRaises(bridge.DefiniteRejection) as ctx,
+        ):
+            bridge._gui_call("/order", {"symbol": "BTCUSDm"})
+        self.assertIn("bad volume", str(ctx.exception))
+
+        with (
+            unittest.mock.patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                side_effect=error(
+                    422,
+                    {
+                        "ok": False,
+                        "error": "broker rejected",
+                        "submitted": True,
+                        "rejected": True,
+                    },
+                ),
+            ),
+            self.assertRaises(bridge.DefiniteRejection),
+        ):
+            bridge._gui_call("/order", {"symbol": "BTCUSDm"})
+
+        with (
+            unittest.mock.patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                side_effect=error(
+                    503,
+                    {
+                        "ok": False,
+                        "error": "outcome unknown",
+                        "submitted": True,
+                        "ambiguous": True,
+                    },
+                ),
+            ),
+            self.assertRaises(bridge.AmbiguousExecution),
+        ):
+            bridge._gui_call("/order", {"symbol": "BTCUSDm"})
+
+        with (
+            unittest.mock.patch.object(
+                bridge.urllib.request, "urlopen", side_effect=TimeoutError("slow")
+            ),
+            self.assertRaises(bridge.AmbiguousExecution),
+        ):
+            bridge._gui_call("/order", {"symbol": "BTCUSDm"})
+
+        with (
+            unittest.mock.patch.object(
+                bridge.urllib.request, "urlopen", side_effect=TimeoutError("slow")
+            ),
+            self.assertRaises(bridge.TransientFailure),
+        ):
+            bridge._gui_call("/healthz")
+
+    def test_gui_call_propagates_deadline_and_operation_headers(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req, timeout):
+            captured["headers"] = {
+                key.lower(): value for key, value in req.headers.items()
+            }
+            captured["timeout"] = timeout
+            return _FakeResponse({"ok": True, "latency_ms": 1.0})
+
+        deadline_token = bridge._CALL_DEADLINE_MS.set(123456789)
+        operation_token = bridge._CALL_OPERATION_ID.set("op-123")
+        try:
+            with unittest.mock.patch.object(
+                bridge.urllib.request, "urlopen", side_effect=fake_urlopen
+            ):
+                out = bridge._gui_call("/healthz", timeout=2.5)
+        finally:
+            bridge._CALL_DEADLINE_MS.reset(deadline_token)
+            bridge._CALL_OPERATION_ID.reset(operation_token)
+        self.assertTrue(out["ok"])
+        self.assertEqual(captured["headers"]["x-deadline-ms"], "123456789")
+        self.assertEqual(captured["headers"]["x-operation-id"], "op-123")
+        self.assertEqual(captured["timeout"], 2.5)
+
+
+class HealthProbeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._gui = unittest.mock.patch.object(
+            bridge, "_gui_call", return_value={"ok": True}
+        )
+        self._gui.start()
+        self.addCleanup(self._gui.stop)
+
+    def test_health_probe_normal_success(self) -> None:
+        client = FakeClient()
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(bridge, "connect", return_value=client),
+        ):
+            out = bridge.health_probe()
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["service"], "bridge")
+        self.assertEqual(out["trading_mode"], "NORMAL")
+
+    def test_health_probe_heretic_requires_gui_health(self) -> None:
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "HERETIC"),
+            unittest.mock.patch.object(
+                bridge,
+                "_gui_call",
+                side_effect=bridge.TransientFailure("gui down"),
+            ),
+            self.assertRaises(bridge.TransientFailure),
+        ):
+            bridge.health_probe()
+
+    def test_health_probe_requires_gui_health_in_normal_mode(self) -> None:
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(
+                bridge, "_gui_call", side_effect=bridge.TransientFailure("gui down")
+            ),
+            self.assertRaisesRegex(bridge.TransientFailure, "gui agent health failed"),
+        ):
+            bridge.health_probe()
+
+    def test_health_probe_lock_busy_fails(self) -> None:
+        class BusyLock:
+            def acquire(self, timeout=None):
+                return False
+
+            def release(self):
+                raise AssertionError("must not release unacquired lock")
+
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(bridge, "_RPYC_LOCK", BusyLock()),
+            self.assertRaisesRegex(bridge.TransientFailure, "rpyc lock busy"),
+        ):
+            bridge.health_probe()
+
+    def test_health_probe_fails_on_connect_account_and_terminal_errors(self) -> None:
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(
+                bridge, "connect", side_effect=RuntimeError("connect failed")
+            ),
+            self.assertRaises(bridge.TransientFailure),
+        ):
+            bridge.health_probe()
+
+        account_none = FakeClient()
+        account_none.account_info = lambda: None
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(bridge, "connect", return_value=account_none),
+            self.assertRaises(bridge.TransientFailure),
+        ):
+            bridge.health_probe()
+
+        terminal_none = FakeClient()
+        terminal_none.terminal_info = lambda: None
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(bridge, "connect", return_value=terminal_none),
+            self.assertRaises(bridge.TransientFailure),
+        ):
+            bridge.health_probe()
+
+        disconnected = FakeClient()
+        disconnected.terminal_info = lambda: SimpleNamespace(connected=False)
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(bridge, "connect", return_value=disconnected),
+            self.assertRaises(bridge.TransientFailure),
+        ):
+            bridge.health_probe()
+
+
+class TimeoutBudgetsAndDstTests(unittest.TestCase):
+    def test_validate_timeouts_enforces_core_budget(self) -> None:
+        with (
+            unittest.mock.patch.object(bridge, "GUI_TIMEOUT", 15.0),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 6.0),
+            unittest.mock.patch.object(bridge, "CORE_BROKER_TIMEOUT", 30.0),
+        ):
+            bridge.validate_timeouts()
+        with (
+            unittest.mock.patch.object(bridge, "GUI_TIMEOUT", 25.0),
+            unittest.mock.patch.object(bridge, "GUI_CONFIRM_TIMEOUT", 6.0),
+            unittest.mock.patch.object(bridge, "CORE_BROKER_TIMEOUT", 30.0),
+            self.assertRaises(RuntimeError),
+        ):
+            bridge.validate_timeouts()
+
+    @unittest.mock.patch.object(bridge, "BROKER_TZ_OFFSET_SECONDS", 7200)
+    @unittest.mock.patch.object(
+        bridge, "_BROKER_DST_ZONE", ZoneInfo("America/New_York")
+    )
+    def test_broker_time_spring_forward_gap_saturates_monotonically(self) -> None:
+        def wall(month, day, hour, minute):
+            return int(datetime(2026, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+        def utc(month, day, hour, minute):
+            return int(datetime(2026, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+        transition = utc(3, 8, 7, 0)
+        for minute in (0, 1, 30, 59):
+            self.assertEqual(bridge._to_utc_epoch(wall(3, 8, 9, minute)), transition)
+        self.assertEqual(bridge._to_utc_epoch(wall(3, 8, 8, 59)), utc(3, 8, 6, 59))
+        self.assertEqual(bridge._to_utc_epoch(wall(3, 8, 10, 0)), transition)
+        sequence = [
+            wall(3, 8, 8, 59),
+            wall(3, 8, 9, 0),
+            wall(3, 8, 9, 30),
+            wall(3, 8, 10, 0),
+            wall(3, 8, 10, 30),
+        ]
+        converted = [bridge._to_utc_epoch(item) for item in sequence]
+        self.assertEqual(converted, sorted(converted))
+
+    @unittest.mock.patch.object(bridge, "BROKER_TZ_OFFSET_SECONDS", 7200)
+    @unittest.mock.patch.object(
+        bridge, "_BROKER_DST_ZONE", ZoneInfo("America/New_York")
+    )
+    def test_broker_time_fall_back_repeated_hour_uses_earlier_utc(self) -> None:
+        def wall(month, day, hour, minute):
+            return int(datetime(2026, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+        def utc(month, day, hour, minute):
+            return int(datetime(2026, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+        self.assertEqual(bridge._to_utc_epoch(wall(11, 1, 8, 0)), utc(11, 1, 5, 0))
+        self.assertEqual(bridge._to_utc_epoch(wall(11, 1, 8, 59)), utc(11, 1, 5, 59))
+        self.assertEqual(bridge._to_utc_epoch(wall(11, 1, 9, 0)), utc(11, 1, 7, 0))
+
+    @unittest.mock.patch.object(bridge, "BROKER_TZ_OFFSET_SECONDS", 0)
+    @unittest.mock.patch.object(
+        bridge, "_BROKER_DST_ZONE", ZoneInfo("America/New_York")
+    )
+    def test_broker_time_zero_standard_offset_with_dst(self) -> None:
+        winter = int(datetime(2026, 12, 22, 12, 0, tzinfo=UTC).timestamp())
+        summer = int(datetime(2026, 7, 24, 12, 0, tzinfo=UTC).timestamp())
+        self.assertEqual(
+            bridge._to_utc_epoch(winter),
+            int(datetime(2026, 12, 22, 12, 0, tzinfo=UTC).timestamp()),
+        )
+        self.assertEqual(
+            bridge._to_utc_epoch(summer),
+            int(datetime(2026, 7, 24, 11, 0, tzinfo=UTC).timestamp()),
+        )
+        summer_wall = int(datetime(2026, 7, 24, 12, 0, tzinfo=UTC).timestamp())
+        self.assertEqual(
+            bridge._to_utc_epoch(summer_wall, dst_zone=ZoneInfo("America/New_York")),
+            int(datetime(2026, 7, 24, 11, 0, tzinfo=UTC).timestamp()),
+        )
+
+
+class ClientSessionTests(unittest.TestCase):
+    def test_session_forwards_methods_for_normal_payloads(self) -> None:
+        client = FakeClient()
+        with unittest.mock.patch.object(bridge, "connect", return_value=client):
+            session = bridge._ClientSession()
+        try:
+            res = bridge.order_payload(session, _order_body())
+        finally:
+            session.close()
+        self.assertEqual(res["retcode"], 10009)
+        self.assertEqual(client.orders_sent[-1]["symbol"], "BTCUSDm")
+
+    def test_session_retries_idempotent_reads_but_never_retries_order_send(
+        self,
+    ) -> None:
+        class FlakyPositions(FakeClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.position_calls = 0
+
+            def positions_get(self):
+                self.position_calls += 1
+                if self.position_calls == 1:
+                    raise EOFError("dropped")
+                return self.positions
+
+        client = FlakyPositions()
+        with unittest.mock.patch.object(bridge, "connect", return_value=client):
+            session = bridge._ClientSession()
+            try:
+                rows = session.positions_get()
+            finally:
+                session.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(client.position_calls, 2)
+
+        attempts = []
+
+        class EofOnOrder(FakeClient):
+            def order_send(self, request):
+                attempts.append(request)
+                raise EOFError("dropped during send")
+
+        client2 = EofOnOrder()
+        with unittest.mock.patch.object(bridge, "connect", return_value=client2):
+            session2 = bridge._ClientSession()
+        try:
+            with self.assertRaises(bridge.AmbiguousExecution):
+                bridge.order_payload(session2, _order_body())
+        finally:
+            session2.close()
+        self.assertEqual(len(attempts), 1)

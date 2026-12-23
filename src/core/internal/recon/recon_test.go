@@ -34,7 +34,6 @@ func TestMatchReportsMissingFills(t *testing.T) {
 	}
 }
 
-
 func TestMatchCountsOnlyEntryDealsButSumsExitProfit(t *testing.T) {
 	deals := []market.Deal{
 		{Order: 11, Type: 0, Entry: 0, Commission: -0.5},

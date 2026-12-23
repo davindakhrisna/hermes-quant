@@ -89,10 +89,11 @@ func TestBarTimestampWarning(t *testing.T) {
 }
 
 func TestBrokerSettingsRejectsMalformedJSON(t *testing.T) {
-	t.Setenv("CORE_ADMIN_TOKEN", "")
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
 	h := New(nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/broker/settings", bytes.NewBufferString(`{bad json`))
+	req.Header.Set("X-Admin-Token", "secret-human-token")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {

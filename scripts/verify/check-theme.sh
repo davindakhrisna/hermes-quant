@@ -5,12 +5,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 js="src/dashboard/dashboard/dist/index.js"
 css="src/dashboard/dashboard/dist/style.css"
-for file in "$js" "$css"; do
+webapp_js="src/dashboard/webapp/plugin.js"
+files=("$js" "$css")
+if [[ -f "$webapp_js" ]]; then
+	files+=("$webapp_js")
+fi
+for file in "${files[@]}"; do
 	[[ -f "$file" ]] || {
 		echo "missing $file" >&2
 		exit 1
 	}
-	if grep -nE "#[0-9a-fA-F]{3,8}([^0-9a-fA-F]|$)|rgba?\(|(^|[^-a-zA-Z])(red|blue|green|black|white|orange|purple)([^-a-zA-Z]|$)" "$file"; then
+	if grep -niE '#[0-9a-fA-F]{3,8}([^0-9a-fA-F]|$)|(rgba?|hsla?|hwb|oklch|oklab|lch|lab)\(|(^|[^-a-zA-Z])(red|blue|green|black|white|orange|purple|gray|grey|yellow|cyan|magenta|pink|brown|violet|indigo|gold|silver|navy|teal|lime|maroon|olive|aqua|fuchsia|beige|ivory|coral|salmon|crimson|turquoise|lavender)([^-a-zA-Z]|$)' "$file"; then
 		echo "FAIL theme: hardcoded colour found in $file" >&2
 		exit 1
 	fi

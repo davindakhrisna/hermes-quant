@@ -228,7 +228,9 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 		}
 	}
 	if len(failures) > 0 {
-		log.Printf("canonical: unresolved broker symbols: %s", strings.Join(failures, ", "))
+		msg := strings.Join(failures, ", ")
+		log.Printf("canonical: unresolved broker symbols: %s", msg)
+		return fmt.Errorf("canonical: unresolved broker symbols: %s", msg)
 	}
 	return nil
 }
@@ -305,6 +307,26 @@ func ClearManual(ctx context.Context, pool *pgxpool.Pool, client *market.Client,
 // preserving an explicitly configured selectable symbol (for example USTEC.c
 // on a cent account) and falling back to the current canonical mapping only
 // when the configured symbol is no longer selectable at the broker.
+func probeSelectableAtBroker(ctx context.Context, client *market.Client, symbol string) (bool, error) {
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" || client == nil {
+		return false, nil
+	}
+	info, err := client.Symbol(ctx, symbol)
+	if err != nil {
+		if he, ok := market.AsHTTPError(err); ok && he.Rejected() {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.EqualFold(strings.TrimSpace(info.Name), symbol), nil
+}
+
+func selectableAtBroker(ctx context.Context, client *market.Client, symbol string) bool {
+	ok, err := probeSelectableAtBroker(ctx, client, symbol)
+	return err == nil && ok
+}
+
 func ResolveWorkspaceSymbol(
 	ctx context.Context,
 	q Querier,
@@ -313,25 +335,63 @@ func ResolveWorkspaceSymbol(
 	stored string,
 ) (string, bool) {
 	stored = strings.TrimSpace(stored)
-	selectable := false
-	if stored != "" && client != nil {
-		info, err := client.Symbol(ctx, stored)
-		if err == nil && strings.EqualFold(strings.TrimSpace(info.Name), stored) {
-			selectable = true
-		}
-	}
-	resolved, err := BrokerSymbol(ctx, q, instrument)
-	if err != nil {
-		return stored, selectable
-	}
+	resolved, resolveErr := BrokerSymbol(ctx, q, instrument)
 	resolved = strings.TrimSpace(resolved)
-	if resolved == "" || resolved == stored {
-		return stored, stored != ""
+	if stored == "" {
+		if resolveErr != nil || resolved == "" {
+			return "", false
+		}
+		return resolved, true
+	}
+	if resolveErr == nil && resolved != "" && strings.EqualFold(resolved, stored) {
+		return stored, true
+	}
+	selectable, probeErr := probeSelectableAtBroker(ctx, client, stored)
+	if probeErr != nil {
+		return stored, true
 	}
 	if selectable {
 		return stored, true
 	}
-	return resolved, true
+	if resolveErr == nil && resolved != "" {
+		return resolved, true
+	}
+	return stored, true
+}
+
+// ResolveSymbol resolves an API-supplied symbol with the same precedence as a
+// workspace's configured broker symbol: an explicitly supplied broker symbol
+// that is selectable at the broker wins over the canonical mapping; otherwise
+// the canonical mapping is authoritative. Unknown symbols are custom broker
+// symbols and pass through unchanged for broker validation.
+func ResolveSymbol(ctx context.Context, q Querier, client *market.Client, input string) (string, error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", errors.New("canonical: symbol is required")
+	}
+	canonicalName, ok := CanonicalOf(input)
+	if !ok {
+		return input, nil
+	}
+	resolved, resolveErr := BrokerSymbol(ctx, q, canonicalName)
+	resolved = strings.TrimSpace(resolved)
+	if resolveErr == nil && resolved != "" && strings.EqualFold(resolved, input) {
+		return input, nil
+	}
+	selectable, probeErr := probeSelectableAtBroker(ctx, client, input)
+	if probeErr != nil {
+		return "", fmt.Errorf("canonical: probe symbol %s: %w", input, probeErr)
+	}
+	if selectable {
+		return input, nil
+	}
+	if resolveErr != nil {
+		return "", resolveErr
+	}
+	if resolved == "" {
+		return "", fmt.Errorf("canonical: broker symbol for %s is not resolved", canonicalName)
+	}
+	return resolved, nil
 }
 
 // WorkspaceBrokerSymbol returns the current canonical broker mapping for a

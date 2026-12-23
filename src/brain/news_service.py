@@ -54,7 +54,11 @@ def _write_calendar(events: list[Event]) -> None:
     path = Path(CALENDAR_CACHE)
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = [
-        {"name": event.name, "at": event.at.astimezone(UTC).isoformat(), "tier": event.tier}
+        {
+            "name": event.name,
+            "at": event.at.astimezone(UTC).isoformat(),
+            "tier": event.tier,
+        }
         for event in sorted(events, key=lambda item: (item.at, item.name, item.tier))
     ]
     tmp = path.with_name(f".{path.name}.tmp")
@@ -92,16 +96,16 @@ def events_now() -> list[Event]:
         return events
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"news: feed unavailable ({exc}), keeping the last calendar", flush=True)
-        _cache_loaded = True
-        _next_refresh_at = now + RETRY_SECONDS
         if not _cache_events:
             try:
                 _cache_events = load(CALENDAR_CACHE)
             except (OSError, ValueError, KeyError, TypeError):
                 _cache_events = []
-        if _cache_events:
-            return _cache_events
-    return load(CALENDAR)
+        if not _cache_events:
+            _cache_events = load(CALENDAR)
+        _cache_loaded = True
+        _next_refresh_at = now + RETRY_SECONDS
+        return _cache_events
 
 
 def needs_atr_ratio(now_utc: datetime, events: list[Event]) -> bool:
@@ -355,6 +359,7 @@ def main(
             KeyError,
             RuntimeError,
             TypeError,
+            ArithmeticError,
             zlib.error,
         ) as exc:
             print(f"news: {exc}", flush=True)

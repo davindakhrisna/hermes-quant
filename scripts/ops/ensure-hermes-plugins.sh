@@ -2,16 +2,32 @@
 # Idempotently ensure the quant dashboard/mt5-tools plugins and Gateway Webapp
 # listener are enabled in Hermes's config.yaml. Prints "changed" on stdout if updated.
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+command -v python3 >/dev/null 2>&1 || {
+	echo "ensure-hermes-plugins: python3 is required" >&2
+	exit 1
+}
+
+ENV_FILE="${ENV_FILE:-.env}"
+env_value() {
+	sed -n "s/^[[:space:]]*$1=//p" "$ENV_FILE" 2>/dev/null | tail -n 1 |
+		sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
 
 cfg="${1:-data/hermes/config.yaml}"
 wait_secs="${HERMES_CONFIG_WAIT_SECONDS:-45}"
 webapp_host="${HERMES_WEBAPP_HOST:-0.0.0.0}"
-webapp_port="${HERMES_PORT:-9119}"
+webapp_port="${HERMES_PORT:-$(env_value HERMES_PORT)}"
+webapp_port="${webapp_port:-9119}"
 webapp_public_url_set=0
 webapp_public_url=""
 if [ "${HERMES_WEBAPP_PUBLIC_URL+set}" = "set" ]; then
 	webapp_public_url_set=1
 	webapp_public_url="$HERMES_WEBAPP_PUBLIC_URL"
+elif [ -n "$(env_value HERMES_WEBAPP_PUBLIC_URL)" ]; then
+	webapp_public_url_set=1
+	webapp_public_url="$(env_value HERMES_WEBAPP_PUBLIC_URL)"
 fi
 
 elapsed=0
@@ -103,5 +119,13 @@ if [ -f "$plugin_src" ]; then
 	install -d -m 0755 "$target_dir"
 	rm -f "$target_dir/.hermes-package.json" "$target_dir/.hermes-catalog.json"
 	install -m 0644 "$plugin_src" "$target_dir/plugin.js"
-	chown 1000:1000 "$target_dir" "$target_dir/plugin.js" 2>/dev/null || true
+	owner_uid="${HERMES_UID:-$(env_value UID)}"
+	owner_uid="${owner_uid:-$(stat -c %u "$home_dir" 2>/dev/null || echo 1000)}"
+	owner_gid="${HERMES_GID:-$(env_value GID)}"
+	owner_gid="${owner_gid:-$(stat -c %g "$home_dir" 2>/dev/null || echo 1000)}"
+	if [ "$(stat -c %u "$target_dir")" != "$owner_uid" ] || [ "$(stat -c %g "$target_dir")" != "$owner_gid" ]; then
+		if ! chown "$owner_uid:$owner_gid" "$target_dir" "$target_dir/plugin.js" 2>/dev/null; then
+			printf 'ensure-hermes-plugins: warning: could not chown %s to %s:%s\n' "$target_dir" "$owner_uid" "$owner_gid" >&2
+		fi
+	fi
 fi

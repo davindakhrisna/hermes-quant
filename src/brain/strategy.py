@@ -8,8 +8,8 @@ from collections import deque
 from collections.abc import Sequence
 
 from engine import Bar
-from indicators.common import atr_last, atr_series, ema_last, ema_last_at, ema_series
-from indicators.technical import rsi_last, rsi_series
+from indicators.common import atr_series, ema_last, ema_series
+from indicators.technical import rsi_series
 from strategies.families import (
     ALL_FAMILIES,
     DVZScoreRegime,
@@ -62,34 +62,12 @@ class DonchianBreakout:
     def _ema(self, bars: Sequence[Bar]) -> float:
         if self.ema_period <= 0 or len(bars) < self.ema_period + 1:
             return 0.0
-        # Warm up across up to 3x ema_period bars (or all available) for accurate EMA.
-        window = bars[-(self.ema_period * 3) :]
-        weight = 2.0 / (self.ema_period + 1)
-        seed = window[: self.ema_period]
-        value = sum(b.close for b in seed) / len(seed)
-        for bar in window[self.ema_period :]:
-            value = bar.close * weight + value * (1.0 - weight)
-        return value
+        return ema_last([float(bar.close) for bar in bars], self.ema_period)
 
     def signal(self, bars: Sequence[Bar]) -> int:
-        if len(bars) < max(self.lookback, self.exit_lookback) + 1:
+        if not bars:
             return 0
-        history = bars[-self.lookback - 1 : -1]
-        prior_high = max(b.high for b in history)
-        prior_low = min(b.low for b in history)
-        close = bars[-1].close
-        side = 0
-        if close > prior_high:
-            side = 1
-        elif close < prior_low:
-            side = -1
-        if side and self.ema_period > 0:
-            trend = self._ema(bars)
-            if trend > 0 and (
-                (side == 1 and close <= trend) or (side == -1 and close >= trend)
-            ):
-                side = 0
-        return side
+        return self.signals(bars)[-1]
 
     def signals(self, bars: Sequence[Bar]) -> list[int]:
         n = len(bars)
@@ -97,6 +75,7 @@ class DonchianBreakout:
         need = max(self.lookback, self.exit_lookback) + 1
         if n < need:
             return out
+        ema = ema_series([float(bar.close) for bar in bars], self.ema_period)
         high_q: deque[int] = deque()
         low_q: deque[int] = deque()
         for i in range(n):
@@ -124,7 +103,7 @@ class DonchianBreakout:
             elif close < prior_low:
                 side = -1
             if side and self.ema_period > 0:
-                trend = ema_last_at(bars, i, self.ema_period)
+                trend = ema[i]
                 if trend > 0 and (
                     (side == 1 and close <= trend) or (side == -1 and close >= trend)
                 ):
@@ -151,10 +130,18 @@ class MeanReversion:
     ) -> None:
         if period < 5:
             raise ValueError("strategy: mean-reversion period must be >= 5")
-        if z_entry <= 0:
+        if not math.isfinite(z_entry) or z_entry <= 0:
             raise ValueError("strategy: z_entry must be > 0")
         if trend_ema < 0 or rsi_period < 2:
             raise ValueError("strategy: invalid mean-reversion filter parameters")
+        for label, value in (
+            ("rsi_buy_max", rsi_buy_max),
+            ("rsi_sell_min", rsi_sell_min),
+        ):
+            if not math.isfinite(value) or not 0.0 <= value <= 100.0:
+                raise ValueError(f"strategy: {label} must be in [0, 100]")
+        if not math.isfinite(atr_ratio_cap) or atr_ratio_cap < 0:
+            raise ValueError("strategy: atr_ratio_cap must be >= 0")
         self.period = period
         self.z_entry = z_entry
         self.atr_period = atr_period
@@ -185,43 +172,9 @@ class MeanReversion:
         return self._atr(bars) * self.stop_atr
 
     def signal(self, bars: Sequence[Bar]) -> int:
-        if len(bars) < self.period + 1:
+        if not bars:
             return 0
-        window = bars[-self.period :]
-        closes = [bar.close for bar in window]
-        mean = sum(closes) / len(closes)
-        variance = sum((close - mean) ** 2 for close in closes) / len(closes)
-        if variance <= 0:
-            return 0
-        z_score = (bars[-1].close - mean) / variance**0.5
-        side = 0
-        if z_score <= -self.z_entry:
-            side = 1
-        elif z_score >= self.z_entry:
-            side = -1
-        if side == 0:
-            return 0
-        if self.trend_ema > 0:
-            trend = ema_last([float(bar.close) for bar in bars], self.trend_ema)
-            if trend > 0 and (
-                (side == 1 and bars[-1].close < trend)
-                or (side == -1 and bars[-1].close > trend)
-            ):
-                return 0
-        if self.rsi_buy_max < 100.0 or self.rsi_sell_min > 0.0:
-            rsi = rsi_last([float(bar.close) for bar in bars], self.rsi_period)
-            if not math.isfinite(rsi):
-                return 0
-            if side == 1 and rsi > self.rsi_buy_max:
-                return 0
-            if side == -1 and rsi < self.rsi_sell_min:
-                return 0
-        if self.atr_ratio_cap > 0:
-            fast_atr = atr_last(bars, 14)
-            slow_atr = atr_last(bars, 96)
-            if slow_atr > 0 and fast_atr / slow_atr >= self.atr_ratio_cap:
-                return 0
-        return side
+        return self.signals(bars)[-1]
 
     def signals(self, bars: Sequence[Bar]) -> list[int]:
         n = len(bars)
@@ -294,7 +247,7 @@ class ScalpMomentum:
     ) -> None:
         if fast < 2 or slow <= fast:
             raise ValueError("strategy: scalp needs 2 <= fast < slow")
-        if min_atr_ratio < 0:
+        if not math.isfinite(min_atr_ratio) or min_atr_ratio < 0:
             raise ValueError("strategy: min_atr_ratio must be >= 0")
         self.fast = fast
         self.slow = slow
@@ -324,64 +277,36 @@ class ScalpMomentum:
     def _ema(self, bars: Sequence[Bar], period: int) -> float:
         if len(bars) < period + 1:
             return 0.0
-        window = bars[-(period * 3) :]
-        weight = 2.0 / (period + 1)
-        seed = window[:period]
-        value = sum(b.close for b in seed) / len(seed)
-        for bar in window[period:]:
-            value = bar.close * weight + value * (1.0 - weight)
-        return value
+        return ema_last([float(bar.close) for bar in bars], period)
 
     def signal(self, bars: Sequence[Bar]) -> int:
-        if len(bars) < self.slow + 2:
+        if not bars:
             return 0
-        if (
-            self.min_atr_ratio > 0
-            and bars[-1].close > 0
-            and self._atr(bars) / bars[-1].close < self.min_atr_ratio
-        ):
-            return 0
-        fast_now = self._ema(bars, self.fast)
-        slow_now = self._ema(bars, self.slow)
-        fast_prev = self._ema(bars[:-1], self.fast)
-        slow_prev = self._ema(bars[:-1], self.slow)
-        if fast_prev <= slow_prev and fast_now > slow_now:
-            return 1
-        if fast_prev >= slow_prev and fast_now < slow_now:
-            return -1
-        return 0
+        return self.signals(bars)[-1]
 
     def signals(self, bars: Sequence[Bar]) -> list[int]:
         n = len(bars)
         out = [0] * n
         if n < self.slow + 2:
             return out
-        trs = [0.0] * n
-        for i in range(1, n):
-            prev = bars[i - 1]
-            cur = bars[i]
-            trs[i] = max(
-                cur.high - cur.low,
-                abs(cur.high - prev.close),
-                abs(cur.low - prev.close),
-            )
-        tr_sum = sum(trs[1 : self.atr_period + 1])
-        for i in range(n):
-            if i >= self.atr_period + 1:
-                tr_sum += trs[i] - trs[i - self.atr_period]
-            if i < self.slow + 1:
-                continue
-            atr = tr_sum / self.atr_period if self.atr_period > 0 else 0.0
+        closes = [float(bar.close) for bar in bars]
+        fast_series = ema_series(closes, self.fast)
+        slow_series = ema_series(closes, self.slow)
+        atr_s = atr_series(bars, self.atr_period)
+        for i in range(self.slow + 1, n):
+            atr = atr_s[i]
             if (
                 self.min_atr_ratio > 0
                 and bars[i].close > 0
                 and atr / bars[i].close < self.min_atr_ratio
             ):
                 continue
-            fast_now = ema_last_at(bars, i, self.fast)
-            slow_now = ema_last_at(bars, i, self.slow)
-            fast_prev = ema_last_at(bars, i - 1, self.fast)
-            slow_prev = ema_last_at(bars, i - 1, self.slow)
+            fast_now = fast_series[i]
+            slow_now = slow_series[i]
+            fast_prev = fast_series[i - 1]
+            slow_prev = slow_series[i - 1]
+            if fast_now <= 0 or slow_now <= 0 or fast_prev <= 0 or slow_prev <= 0:
+                continue
             if fast_prev <= slow_prev and fast_now > slow_now:
                 out[i] = 1
             elif fast_prev >= slow_prev and fast_now < slow_now:

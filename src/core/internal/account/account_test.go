@@ -3,6 +3,8 @@ package account
 import (
 	"testing"
 	"time"
+
+	"hermes-quant/core/internal/market"
 )
 
 func TestBrokerAccountChanged(t *testing.T) {
@@ -55,5 +57,16 @@ func TestTradingDayStartBoundariesAndDst(t *testing.T) {
 	wantNewYear := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
 	if got := TradingDayStart("00:00", newYear); !got.Equal(wantNewYear) {
 		t.Fatalf("year rollover: got %v, want %v", got, wantNewYear)
+	}
+}
+
+func TestUntrackedBrokerTicketsDetectsLedgerMismatch(t *testing.T) {
+	positions := []market.Position{{Ticket: 1}, {Ticket: 2}, {Ticket: 3}}
+	got := UntrackedBrokerTickets(positions, []string{"1", "3"})
+	if len(got) != 1 || got[0] != "2" {
+		t.Fatalf("UntrackedBrokerTickets = %v, want [2]", got)
+	}
+	if got := UntrackedBrokerTickets(positions, []string{"1", "2", "3"}); len(got) != 0 {
+		t.Fatalf("expected no mismatch, got %v", got)
 	}
 }

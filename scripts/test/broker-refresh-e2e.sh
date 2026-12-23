@@ -4,7 +4,11 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
+ENV_FILE="${ENV_FILE:-.env}"
+[[ -f "$ENV_FILE" ]] || {
+	echo "broker-refresh-e2e: missing $ENV_FILE; copy .env.example to .env and set real secrets" >&2
+	exit 1
+}
 if docker compose version >/dev/null 2>&1; then
 	DC=(docker compose --env-file "$ENV_FILE")
 else

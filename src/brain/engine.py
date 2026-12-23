@@ -9,12 +9,46 @@ Rules that keep it honest:
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from indicators.common import atr_last
+from macro.bias import MACRO_MIN_CONFIDENCE, macro_opposes
+
+
+def _finite_number(
+    value,
+    label: str,
+    *,
+    positive: bool = False,
+    nonnegative: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"engine: {label} must be a number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"engine: {label} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"engine: {label} must be finite")
+    if positive and number <= 0:
+        raise ValueError(f"engine: {label} must be positive")
+    if nonnegative and number < 0:
+        raise ValueError(f"engine: {label} must be >= 0")
+    return number
+
+
+def _finite_int(value, label: str, *, minimum: int | None = None) -> int:
+    number = _finite_number(value, label)
+    if number != math.trunc(number):
+        raise ValueError(f"engine: {label} must be an integer")
+    result = int(number)
+    if minimum is not None and result < minimum:
+        raise ValueError(f"engine: {label} must be >= {minimum}")
+    return result
 
 
 @dataclass(frozen=True)
@@ -205,16 +239,7 @@ def _signal_series(bars: Sequence[Bar], strategy) -> list[int]:
 
 
 def _in_utc_session(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
-    start_m = _session_start_minutes(start_hhmm) if start_hhmm else 0
-    end_m = _session_start_minutes(end_hhmm) if end_hhmm else 0
-    if not start_hhmm or not end_hhmm:
-        return True
-    if start_m == end_m:
-        return True
-    minute_of_day = (int(ts) % 86400) // 60
-    if end_m > start_m:
-        return start_m <= minute_of_day < end_m
-    return minute_of_day >= start_m or minute_of_day < end_m
+    return session_contains(ts, start_hhmm, end_hhmm)
 
 
 def _close_position(
@@ -249,6 +274,8 @@ def _close_position(
         r = 0.0
     risk_dollars = equity * (risk_pct / 100.0)
     new_equity = max(0.0, equity + r * risk_dollars)
+    if not math.isfinite(r) or not math.isfinite(new_equity):
+        raise ValueError("engine: non-finite trade result")
     result.trades.append(
         Trade(
             entry_ts=filled["ts"],
@@ -273,33 +300,49 @@ def _macro_allows_entry(
     mode: str,
     threshold: float,
 ) -> bool:
-    if mode != "filter_opposing" or not snap or snap.get("stale"):
+    if mode != "filter_opposing":
         return True
-    bias = float(snap.get("directional_bias", 0.0) or 0.0)
-    conf = float(snap.get("confidence", 0.0) or 0.0)
-    if conf < 0.35:
-        return True
-    if want == 1 and bias <= -threshold:
-        return False
-    return not (want == -1 and bias >= threshold)
+    return not macro_opposes(
+        want,
+        snap,
+        threshold,
+        min_confidence=MACRO_MIN_CONFIDENCE,
+        stale_blocks=True,
+    )
 
 
-def _session_start_minutes(session_start_utc: str) -> int:
-    text = str(session_start_utc or "").strip()
+def _parse_session_hhmm(value: str, label: str) -> int | None:
+    text = str(value or "").strip()
     if not text:
-        return 0
+        return None
     parts = text.split(":")
     if len(parts) != 2:
-        raise ValueError(f"engine: invalid session_start_utc {session_start_utc!r}")
+        raise ValueError(f"engine: invalid {label} {value!r}")
     try:
         hours, minutes = int(parts[0]), int(parts[1])
     except ValueError as exc:
-        raise ValueError(
-            f"engine: invalid session_start_utc {session_start_utc!r}"
-        ) from exc
+        raise ValueError(f"engine: invalid {label} {value!r}") from exc
     if not (0 <= hours < 24 and 0 <= minutes < 60):
-        raise ValueError(f"engine: invalid session_start_utc {session_start_utc!r}")
+        raise ValueError(f"engine: invalid {label} {value!r}")
     return hours * 60 + minutes
+
+
+def _session_start_minutes(session_start_utc: str) -> int:
+    result = _parse_session_hhmm(session_start_utc, "session_start_utc")
+    return 0 if result is None else result
+
+
+def session_contains(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
+    start_m = _parse_session_hhmm(start_hhmm, "session_start_utc")
+    end_m = _parse_session_hhmm(end_hhmm, "session_end_utc")
+    if start_m is None or end_m is None:
+        return True
+    if start_m == end_m:
+        return True
+    minute_of_day = (int(ts) % 86400) // 60
+    if end_m > start_m:
+        return start_m <= minute_of_day < end_m
+    return minute_of_day >= start_m or minute_of_day < end_m
 
 
 def _trading_day(ts: int, session_start_minutes: int = 0) -> int:
@@ -337,33 +380,111 @@ def run(
 ) -> Result:
     if len(bars) < 3:
         raise ValueError("engine: need at least 3 bars")
-    if initial_equity <= 0 or risk_pct <= 0:
-        raise ValueError("engine: initial_equity and risk_pct must be positive")
+    for index, bar in enumerate(bars):
+        for field_name in ("open", "high", "low", "close"):
+            value = _finite_number(
+                getattr(bar, field_name), f"bar[{index}].{field_name}", positive=True
+            )
+            if field_name == "high" and value < float(bar.low):
+                raise ValueError(f"engine: bar[{index}] high < low")
+        _finite_number(
+            getattr(bar, "volume", 0), f"bar[{index}].volume", nonnegative=True
+        )
+        _finite_number(getattr(bar, "ts", None), f"bar[{index}].ts")
+    initial_equity = _finite_number(initial_equity, "initial_equity", positive=True)
+    risk_pct = _finite_number(risk_pct, "risk_pct", positive=True)
+    if not math.isfinite(initial_equity * risk_pct / 100.0):
+        raise ValueError("engine: risk budget overflow")
+    for cost_field in (
+        "spread",
+        "commission",
+        "lot",
+        "swap",
+        "tick_size",
+        "tick_value",
+    ):
+        cost_value = _finite_number(
+            getattr(costs, cost_field, 0.0), f"costs.{cost_field}"
+        )
+        if (
+            cost_field in ("spread", "commission", "tick_size", "tick_value")
+            and cost_value < 0
+        ):
+            raise ValueError(f"engine: costs.{cost_field} must be >= 0")
+        if cost_field == "lot" and cost_value <= 0:
+            raise ValueError("engine: costs.lot must be positive")
     if isinstance(max_trades_per_day, bool) or not isinstance(max_trades_per_day, int):
         raise TypeError("engine: max_trades_per_day must be a non-negative integer")
     if max_trades_per_day < 0:
         raise ValueError("engine: max_trades_per_day must be >= 0")
+    if isinstance(max_trades, bool) or not isinstance(max_trades, int):
+        raise TypeError("engine: max_trades must be a non-negative integer")
+    if max_trades < 0:
+        raise ValueError("engine: max_trades must be >= 0")
+    macro_bias_mode = str(macro_bias_mode or "off")
+    if macro_bias_mode not in ("off", "none", "filter_opposing"):
+        raise ValueError(f"engine: invalid macro_bias_mode {macro_bias_mode!r}")
+    if macro_bias_mode == "filter_opposing":
+        if macro_bias_series is None or len(macro_bias_series) < len(bars):
+            raise ValueError(
+                "engine: complete macro_bias_series required for filter_opposing"
+            )
+        if not any(item is not None for item in macro_bias_series):
+            raise ValueError("engine: macro_bias_series is empty for filter_opposing")
+    macro_bias_threshold = _finite_number(
+        macro_bias_threshold, "macro_bias_threshold", nonnegative=True
+    )
+    reward_ratio = _finite_number(
+        getattr(strategy, "reward_ratio", None), "strategy.reward_ratio", positive=True
+    )
+    be_trigger_r = _finite_number(
+        getattr(strategy, "be_trigger_r", 0.0),
+        "strategy.be_trigger_r",
+        nonnegative=True,
+    )
+    trail_atr = _finite_number(
+        getattr(strategy, "trail_atr", 0.0), "strategy.trail_atr", nonnegative=True
+    )
+    max_hold_bars = _finite_int(
+        getattr(strategy, "max_hold_bars", 0), "strategy.max_hold_bars", minimum=0
+    )
+    atr_period = _finite_int(
+        getattr(strategy, "atr_period", 14), "strategy.atr_period", minimum=1
+    )
     signals = _signal_series(bars, strategy)
     result = Result()
     equity = initial_equity
     result.equity.append(equity)
 
     exit_on_reverse = bool(getattr(strategy, "exit_on_reverse", True))
-    be_trigger_r = float(getattr(strategy, "be_trigger_r", 0.0) or 0.0)
-    trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
-    max_hold_bars = int(getattr(strategy, "max_hold_bars", 0) or 0)
-    atr_period = int(getattr(strategy, "atr_period", 14) or 14)
-    guard = guardrails or {}
-    daily_dd = float(guard.get("daily_dd_pct") or 0.0)
-    weekly_dd = float(guard.get("weekly_dd_pct") or 0.0)
-    kill_dd = float(guard.get("kill_dd_pct") or 0.0)
+    guard = guardrails if guardrails is not None else {}
+    if not isinstance(guard, dict):
+        raise TypeError("engine: guardrails must be an object")
+    daily_dd = _finite_number(
+        guard.get("daily_dd_pct") or 0.0, "guardrails.daily_dd_pct", nonnegative=True
+    )
+    weekly_dd = _finite_number(
+        guard.get("weekly_dd_pct") or 0.0, "guardrails.weekly_dd_pct", nonnegative=True
+    )
+    kill_dd = _finite_number(
+        guard.get("kill_dd_pct") or 0.0, "guardrails.kill_dd_pct", nonnegative=True
+    )
     dd_mode = str(guard.get("dd_mode") or "trailing")
-    profit_target = float(guard.get("profit_target_pct") or 0.0)
-    max_consec = int(guard.get("max_consec_losses") or 0)
+    profit_target = _finite_number(
+        guard.get("profit_target_pct") or 0.0,
+        "guardrails.profit_target_pct",
+        nonnegative=True,
+    )
+    max_consec = _finite_int(
+        guard.get("max_consec_losses") or 0,
+        "guardrails.max_consec_losses",
+        minimum=0,
+    )
     peak_eq = equity
     day_start_eq = equity
     week_start_eq = equity
     start_minutes = _session_start_minutes(session_start_utc)
+    _parse_session_hhmm(session_end_utc, "session_end_utc")
     cur_day = _trading_day(bars[0].ts, start_minutes)
     cur_week = _week_key(bars[0].ts, start_minutes)
     trades_by_day: dict[int, int] = {}
@@ -527,6 +648,7 @@ def run(
             )
         ):
             stop_distance = strategy.stop_distance(bars[: i + 1])
+            stop_distance = _finite_number(stop_distance, "strategy.stop_distance")
             if stop_distance > 0:
                 entry_day = _trading_day(nxt.ts, start_minutes)
                 trades_by_day[entry_day] = trades_by_day.get(entry_day, 0) + 1
@@ -539,7 +661,7 @@ def run(
                     "entry": entry,
                     "initial_stop": init_stop,
                     "stop": init_stop,
-                    "target": entry + strategy.reward_ratio * stop_distance * want,
+                    "target": entry + reward_ratio * stop_distance * want,
                 }
                 # Entry bar itself can hit SL or TP intrabar (conservative: SL first).
                 hit_stop = (

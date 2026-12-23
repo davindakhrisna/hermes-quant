@@ -20,6 +20,7 @@ import (
 	"hermes-quant/core/internal/broker"
 	"hermes-quant/core/internal/canonical"
 	"hermes-quant/core/internal/gate"
+	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/risk"
 	"hermes-quant/core/internal/trade"
 )
@@ -34,6 +35,7 @@ var (
 	ErrWorkspaceStatus  = errors.New("gateway: workspace status does not allow this action")
 	ErrGateNotPassed    = errors.New("gateway: workspace gate is not passed")
 	ErrIntentNotUnknown = errors.New("gateway: intent state is not unknown")
+	ErrInvalidConfig    = errors.New("gateway: invalid workspace config")
 )
 
 // ResolveUnknownIntent is an explicit human-confirmed reconciliation for an
@@ -59,16 +61,23 @@ func (g *Gateway) ResolveUnknownIntent(ctx context.Context, id int64, note strin
 	if state != "unknown" && state != "proposed" && state != "sent" {
 		return fmt.Errorf("%w: %s", ErrIntentNotUnknown, state)
 	}
+	var openPositions int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM positions`).Scan(&openPositions); err != nil {
+		return err
+	}
+	if openPositions > 0 {
+		return fmt.Errorf("%w: account has %d open position(s) in ledger; resolve-unknown requires flat ledger", ErrNotFlat, openPositions)
+	}
 	var fills int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM fills WHERE intent_id = $1`, id).Scan(&fills); err != nil {
 		return err
 	}
 	if fills > 0 {
-		return errors.New("gateway: intent has fills; manual reconciliation required")
+		return fmt.Errorf("%w: intent has fills; manual reconciliation required", ErrNotFlat)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE intents
-		SET state = 'rejected', resolution_note = $2, resolved_at = now()
+		SET state = 'rejected', resolution_note = $2, reject_reason = $2, resolved_at = now()
 		WHERE id = $1`, id, note); err != nil {
 		return err
 	}
@@ -338,13 +347,49 @@ type PnlView struct {
 }
 
 type Gateway struct {
-	pool   *pgxpool.Pool
-	broker broker.Broker
-	now    func() time.Time
+	pool                *pgxpool.Pool
+	broker              broker.Broker
+	now                 func() time.Time
+	symbolResolver      func(context.Context, canonical.Querier, string, string) string
+	brokerOpenPositions func(context.Context) (int, error)
+	positionCosts       func(context.Context, int64, int) (market.PositionCosts, error)
 }
 
 func New(pool *pgxpool.Pool, b broker.Broker) *Gateway {
 	return &Gateway{pool: pool, broker: b, now: time.Now}
+}
+
+// SetSymbolResolver wires the same broker-selectable symbol precedence used by
+// API/recorder into gateway sizing, activation and execution paths.
+func (g *Gateway) SetSymbolResolver(fn func(context.Context, canonical.Querier, string, string) string) {
+	g.symbolResolver = fn
+}
+
+// SetBrokerPositionCounter lets the gateway fail closed on broker positions
+// that local ledger checks cannot see.
+func (g *Gateway) SetBrokerPositionCounter(fn func(context.Context) (int, error)) {
+	g.brokerOpenPositions = fn
+}
+
+// SetPositionCosts wires broker deal-cost lookup for emergency flattens.
+func (g *Gateway) SetPositionCosts(fn func(context.Context, int64, int) (market.PositionCosts, error)) {
+	g.positionCosts = fn
+}
+
+func (g *Gateway) resolveWorkspaceSymbol(ctx context.Context, q canonical.Querier, instrument, stored string) string {
+	if g.symbolResolver != nil {
+		if symbol := strings.TrimSpace(g.symbolResolver(ctx, q, instrument, stored)); symbol != "" {
+			return symbol
+		}
+	}
+	return canonical.WorkspaceBrokerSymbol(ctx, q, instrument, stored)
+}
+
+func (g *Gateway) brokerPositionCount(ctx context.Context) (int, error) {
+	if g.brokerOpenPositions == nil {
+		return 0, nil
+	}
+	return g.brokerOpenPositions(ctx)
 }
 
 // SeedAccount makes the single account row idempotent.
@@ -367,7 +412,7 @@ func (g *Gateway) SeedAccount(ctx context.Context, equity float64, mode string) 
 		return fmt.Errorf("gateway: seed account: %w", err)
 	}
 	_, err = g.pool.Exec(ctx, `
-		INSERT INTO account_guardrails (account_id) VALUES (1)
+		INSERT INTO account_guardrails (account_id, allow_live) VALUES (1, false)
 		ON CONFLICT (account_id) DO NOTHING`)
 	if err != nil {
 		return fmt.Errorf("gateway: seed guardrails: %w", err)
@@ -417,9 +462,9 @@ func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg Workspac
 	if name == "" || createdBy == "" {
 		return 0, errors.New("gateway: name and created_by are required")
 	}
-	cfg.BrokerSymbol = canonical.WorkspaceBrokerSymbol(ctx, g.pool, cfg.Instrument, cfg.BrokerSymbol)
+	cfg.BrokerSymbol = g.resolveWorkspaceSymbol(ctx, g.pool, cfg.Instrument, cfg.BrokerSymbol)
 	if err := cfg.Validate(); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	if cfg.DailyDDPct == 0 {
 		cfg.DailyDDPct = 20
@@ -529,11 +574,15 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 	if openTotal > 0 || pendingTotal > 0 {
 		return ErrNotFlat
 	}
+	brokerOpen, err := g.brokerPositionCount(ctx)
+	if err != nil {
+		return fmt.Errorf("gateway: verify broker flatness: %w", err)
+	}
+	if brokerOpen > 0 {
+		return ErrNotFlat
+	}
 	now := g.now().UTC()
 	if currentLiveID != 0 && currentLiveID != id {
-		if instrument == "" {
-			_ = tx.QueryRow(ctx, `SELECT instrument FROM workspaces WHERE id = $2`, currentLiveID).Scan(&instrument)
-		}
 		var oldInstrument string
 		if err := tx.QueryRow(ctx, `SELECT instrument FROM workspaces WHERE id = $1`, currentLiveID).Scan(&oldInstrument); err != nil {
 			return err
@@ -573,6 +622,16 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 		if isUniqueViolation(err) {
 			return ErrWorkspaceNotLive
 		}
+		return err
+	}
+	var cfgInstrument, cfgSymbol, cfgTimeframe string
+	if err := tx.QueryRow(ctx, `
+		SELECT instrument, broker_symbol, timeframe FROM workspace_configs WHERE workspace_id = $1`, id).
+		Scan(&cfgInstrument, &cfgSymbol, &cfgTimeframe); err != nil {
+		return err
+	}
+	effectiveSymbol := g.resolveWorkspaceSymbol(ctx, tx, cfgInstrument, cfgSymbol)
+	if err := startPaperTrackTx(ctx, tx, id, effectiveSymbol, cfgTimeframe, now); err != nil {
 		return err
 	}
 	// Manual activation burns any unfinished historical window permanently.
@@ -649,18 +708,30 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			// Existing key: same payload returns the recorded result, a different
 			// payload is a conflict. Never a second order.
 			var storedPayload []byte
-			var state string
+			var state, rejectReason string
 			if err := tx.QueryRow(ctx, `
-				SELECT id, payload, state FROM intents WHERE idem_key = $1`, req.IdemKey).
-				Scan(&intentID, &storedPayload, &state); err != nil {
+				SELECT id, payload, state, reject_reason FROM intents WHERE idem_key = $1`, req.IdemKey).
+				Scan(&intentID, &storedPayload, &state, &rejectReason); err != nil {
 				return IntentResult{}, err
 			}
 			if !samePayload(storedPayload, payload) {
 				return IntentResult{}, ErrIntentConflict
 			}
-			return IntentResult{IntentID: intentID, State: state}, nil
+			return IntentResult{IntentID: intentID, State: state, Reason: rejectReason}, nil
 		}
 		return IntentResult{}, err
+	}
+
+	reject := func(reason string) (IntentResult, error) {
+		if _, err := tx.Exec(ctx, `
+			UPDATE intents SET state = 'rejected', reject_reason = $2 WHERE id = $1`,
+			intentID, reason); err != nil {
+			return IntentResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return IntentResult{}, err
+		}
+		return IntentResult{IntentID: intentID, State: "rejected", Reason: reason}, nil
 	}
 
 	cfg, limits, equity, dayPnL, open, consecLosses, halted, allowLive, err := g.loadContext(ctx, tx, req.WorkspaceID, intentID)
@@ -668,51 +739,23 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 	if livePausedAt != nil {
-		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
-			return IntentResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return IntentResult{}, err
-		}
-		return IntentResult{IntentID: intentID, State: "rejected", Reason: "workspace:paused"}, nil
+		return reject("workspace:paused")
 	}
 	if halted {
-		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
-			return IntentResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return IntentResult{}, err
-		}
-		return IntentResult{IntentID: intentID, State: "rejected", Reason: "account:halted"}, nil
+		return reject("account:halted")
 	}
 	// Execution is always real (demo or live account); the account-level switch
 	// decides whether an order is allowed to reach the broker at all.
 	if !allowLive {
-		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
-			return IntentResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return IntentResult{}, err
-		}
-		return IntentResult{IntentID: intentID, State: "rejected", Reason: "live trading disabled (enable it in the dashboard)"}, nil
+		return reject("live trading disabled (enable it in the dashboard)")
 	}
 	if req.Symbol != cfg.BrokerSymbol && !sameCanonicalInstrument(req.Symbol, cfg.BrokerSymbol) {
-		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
-			return IntentResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return IntentResult{}, err
-		}
-		return IntentResult{
-			IntentID: intentID,
-			State:    "rejected",
-			Reason:   fmt.Sprintf("symbol:mismatch %q != workspace %q", req.Symbol, cfg.BrokerSymbol),
-		}, nil
+		return reject(fmt.Sprintf("symbol:mismatch %q != workspace %q", req.Symbol, cfg.BrokerSymbol))
 	}
 
 	session, err := buildSession(cfg, g.now())
 	if err != nil {
-		return IntentResult{}, err
+		return reject(fmt.Sprintf("session:invalid-config %v", err))
 	}
 	tradesToday := 0
 	if limits.MaxTradesPerDay > 0 {
@@ -737,18 +780,15 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		Limits:        limits,
 	}, risk.Order{RiskPct: req.RiskPct, EffectiveRiskPct: req.EffectiveRiskPct, RequiredMargin: req.RequiredMargin})
 	if !decision.Allow {
-		if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'rejected' WHERE id = $1`, intentID); err != nil {
-			return IntentResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return IntentResult{}, err
-		}
-		return IntentResult{IntentID: intentID, State: "rejected", Reason: decision.Reason}, nil
+		return reject(decision.Reason)
 	}
 
-	// Commit the intent row BEFORE calling the external broker HTTP bridge so a
-	// caller timeout/cancel or crash can never roll back the idem_key and cause
-	// a duplicate order on retry.
+	// Commit the intent row as sent BEFORE calling the external broker HTTP
+	// bridge so a caller timeout/cancel or crash can never roll back the
+	// idem_key and cause a duplicate order on retry.
+	if _, err := tx.Exec(ctx, `UPDATE intents SET state = 'sent', reject_reason = '' WHERE id = $1`, intentID); err != nil {
+		return IntentResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return IntentResult{}, err
 	}
@@ -760,7 +800,18 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer postCancel()
 	if placeErr != nil {
-		if _, uerr := g.pool.Exec(postCtx, `UPDATE intents SET state = 'unknown' WHERE id = $1`, intentID); uerr != nil {
+		if broker.IsRejection(placeErr) {
+			reason := placeErr.Error()
+			if _, uerr := g.pool.Exec(postCtx, `
+				UPDATE intents SET state = 'rejected', reject_reason = $2 WHERE id = $1`,
+				intentID, reason); uerr != nil {
+				return IntentResult{}, uerr
+			}
+			return IntentResult{IntentID: intentID, State: "rejected", Reason: reason}, nil
+		}
+		if _, uerr := g.pool.Exec(postCtx, `
+			UPDATE intents SET state = 'unknown', reject_reason = $2 WHERE id = $1`,
+			intentID, placeErr.Error()); uerr != nil {
 			return IntentResult{}, uerr
 		}
 		return IntentResult{IntentID: intentID, State: "unknown", Reason: placeErr.Error()}, nil
@@ -771,6 +822,37 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 	defer func() { _ = tx2.Rollback(postCtx) }()
+
+	var wsStatus string
+	var pausedAt *time.Time
+	var accountHalted, liveAllowed bool
+	if err := tx2.QueryRow(postCtx, `
+		SELECT w.status, w.paused_at, a.halted, gr.allow_live
+		FROM workspaces w
+		JOIN accounts a ON a.id = 1
+		JOIN account_guardrails gr ON gr.account_id = 1
+		WHERE w.id = $1
+		FOR UPDATE OF w, a, gr`, req.WorkspaceID).Scan(
+		&wsStatus, &pausedAt, &accountHalted, &liveAllowed); err != nil {
+		if _, uerr := g.pool.Exec(postCtx, `
+			UPDATE intents SET state = 'unknown', reject_reason = $2 WHERE id = $1`,
+			intentID, "post-fill revalidation failed: "+err.Error()); uerr != nil {
+			return IntentResult{}, errors.Join(err, uerr)
+		}
+		return IntentResult{}, fmt.Errorf("gateway: post-fill revalidation: %w", err)
+	}
+	guardReason := ""
+	switch {
+	case wsStatus != "live":
+		guardReason = "workspace:no-longer-live after fill"
+	case pausedAt != nil:
+		guardReason = "workspace:paused after fill"
+	case accountHalted:
+		guardReason = "account:halted after fill"
+	case !liveAllowed:
+		guardReason = "live trading disabled after fill"
+	}
+
 	if _, err := tx2.Exec(postCtx, `
 		INSERT INTO fills (intent_id, ticket, price, volume, commission, swap)
 		VALUES ($1, $2, $3, $4, 0, 0)`, intentID, fill.Ticket, fill.Price, req.Volume); err != nil {
@@ -783,12 +865,85 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		req.SL, req.SL, req.TP, normalize(req.ContractSize), normalize(req.TickSize), normalize(req.TickValue)); err != nil {
 		return IntentResult{}, err
 	}
-	if _, err := tx2.Exec(postCtx, `UPDATE intents SET state = 'filled' WHERE id = $1`, intentID); err != nil {
-		return IntentResult{}, err
+	if guardReason == "" {
+		if _, err := tx2.Exec(postCtx, `UPDATE intents SET state = 'filled', reject_reason = '' WHERE id = $1`, intentID); err != nil {
+			return IntentResult{}, err
+		}
+	} else {
+		if _, err := tx2.Exec(postCtx, `
+			UPDATE intents SET state = 'rejected', reject_reason = $2 WHERE id = $1`,
+			intentID, guardReason); err != nil {
+			return IntentResult{}, err
+		}
 	}
 	if err := tx2.Commit(postCtx); err != nil {
 		return IntentResult{}, err
 	}
+
+	if guardReason != "" {
+		// The workspace/account changed between the pre-trade check and broker
+		// fill. Fail closed: immediately flatten the untracked-risk position.
+		closer, canClose := g.broker.(broker.Closer)
+		var closePrice float64
+		var closeErr error
+		if !canClose {
+			closeErr = errors.New("broker does not support emergency close")
+		} else {
+			closePrice, closeErr = closer.Close(postCtx, fill.Ticket)
+		}
+		if closeErr != nil {
+			finalReason := fmt.Sprintf("%s; emergency close failed: %v", guardReason, closeErr)
+			if _, uerr := g.pool.Exec(postCtx, `
+				UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
+				intentID, finalReason); uerr != nil {
+				return IntentResult{}, errors.Join(closeErr, uerr)
+			}
+			if herr := account.HaltNow(postCtx, g.pool, finalReason, "post-fill-guard"); herr != nil {
+				return IntentResult{}, errors.Join(closeErr, herr)
+			}
+			return IntentResult{IntentID: intentID, State: "filled", Reason: finalReason, Ticket: fill.Ticket, Price: fill.Price}, nil
+		}
+		var brokerProfit, commission, swap float64
+		hasBrokerProfit := false
+		if g.positionCosts != nil {
+			ticketID, perr := strconv.ParseInt(fill.Ticket, 10, 64)
+			if perr != nil {
+				finalReason := fmt.Sprintf("%s; emergency close at %.5f cost reconciliation pending: %v", guardReason, closePrice, perr)
+				if _, uerr := g.pool.Exec(postCtx, `
+					UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
+					intentID, finalReason); uerr != nil {
+					return IntentResult{}, uerr
+				}
+				return IntentResult{IntentID: intentID, State: "filled", Reason: finalReason, Ticket: fill.Ticket, Price: closePrice}, nil
+			}
+			costs, cerr := g.positionCosts(postCtx, ticketID, 7)
+			if cerr != nil || !costs.HasExit {
+				if cerr == nil {
+					cerr = errors.New("closing deal not found")
+				}
+				finalReason := fmt.Sprintf("%s; emergency close at %.5f cost reconciliation pending: %v", guardReason, closePrice, cerr)
+				if _, uerr := g.pool.Exec(postCtx, `
+					UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
+					intentID, finalReason); uerr != nil {
+					return IntentResult{}, uerr
+				}
+				return IntentResult{IntentID: intentID, State: "filled", Reason: finalReason, Ticket: fill.Ticket, Price: closePrice}, nil
+			}
+			brokerProfit, commission, swap = costs.Profit, costs.Commission, costs.Swap
+			hasBrokerProfit = true
+		}
+		if _, cerr := g.RecordCloseWithCosts(postCtx, fill.Ticket, closePrice, "post_fill_guard", brokerProfit, commission, swap, hasBrokerProfit); cerr != nil {
+			finalReason := fmt.Sprintf("%s; emergency close at %.5f failed to reconcile: %v", guardReason, closePrice, cerr)
+			if _, uerr := g.pool.Exec(postCtx, `
+				UPDATE intents SET state = 'filled', reject_reason = $2 WHERE id = $1`,
+				intentID, finalReason); uerr != nil {
+				return IntentResult{}, errors.Join(cerr, uerr)
+			}
+			return IntentResult{IntentID: intentID, State: "filled", Reason: finalReason, Ticket: fill.Ticket, Price: closePrice}, nil
+		}
+		return IntentResult{IntentID: intentID, State: "rejected", Reason: guardReason}, nil
+	}
+
 	nctx, ncancel := notifyCtx(postCtx)
 	defer ncancel()
 	g.notifyIfFullMode(
@@ -900,7 +1055,14 @@ func normalize(v float64) float64 {
 
 func (g *Gateway) State(ctx context.Context) (StateView, error) {
 	var v StateView
-	v.GateTarget = GateTargetTrades
+	configuredTarget := GateTargetTrades
+	if err := g.pool.QueryRow(ctx, `SELECT gate_target_trades FROM account_guardrails WHERE account_id = 1`).Scan(&configuredTarget); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return v, err
+	}
+	if configuredTarget <= 0 {
+		configuredTarget = GateTargetTrades
+	}
+	v.GateTarget = configuredTarget
 	var id *int64
 	var pausedAt *time.Time
 	var pauseReason string
@@ -924,7 +1086,7 @@ func (g *Gateway) State(ctx context.Context) (StateView, error) {
 			if err != nil {
 				return v, err
 			}
-			v.GateTarget = gate.EffectiveTargetTrades(GateTargetTrades, capPerDay)
+			v.GateTarget = gate.EffectiveTargetTrades(configuredTarget, capPerDay)
 		}
 	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return v, err
@@ -990,7 +1152,7 @@ func (g *Gateway) loadContext(ctx context.Context, tx pgx.Tx, workspaceID, curre
 		return cfg, limits, 0, 0, 0, 0, false, false, err
 	}
 	limits.MaxTradesPerDay = maxTradesPerDay
-	cfg.BrokerSymbol = canonical.WorkspaceBrokerSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
+	cfg.BrokerSymbol = g.resolveWorkspaceSymbol(ctx, tx, cfg.Instrument, cfg.BrokerSymbol)
 	if err := tx.QueryRow(ctx, `
 		SELECT max_risk_pct, daily_dd_pct, max_positions, max_consec_losses, allow_live, no_weekend_holding, no_overnight_holding FROM account_guardrails WHERE account_id = 1`).
 		Scan(&limits.MaxRiskPct, &limits.DailyDDPct, &limits.MaxPositions, &limits.MaxConsecLosses, &allowLive, &limits.NoWeekendHolding, &limits.NoOvernightHolding); err != nil {

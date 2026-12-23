@@ -1,0 +1,2 @@
+ALTER TABLE intents
+    ADD COLUMN IF NOT EXISTS reject_reason TEXT NOT NULL DEFAULT '';

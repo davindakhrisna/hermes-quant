@@ -7,11 +7,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 
 from engine import Bar, Costs, run
 from strategy import DonchianBreakout
+
+
+def t_stat(rs: list[float]) -> float:
+    if len(rs) < 2:
+        return 0.0
+    sd = statistics.pstdev(rs)
+    if not math.isfinite(sd) or sd <= 0.0:
+        return 0.0
+    return statistics.mean(rs) / (sd / len(rs) ** 0.5)
 
 
 def load(path: str) -> list[Bar]:
@@ -50,11 +60,27 @@ def main(argv: list[str]) -> int:
     if len(bars) < 200:
         print("not enough bars", file=sys.stderr)
         return 1
+    if (
+        not math.isfinite(args.split)
+        or not 0.0 < args.split < 1.0
+        or not math.isfinite(args.spread)
+        or args.spread < 0
+        or not math.isfinite(args.commission)
+        or args.commission < 0
+    ):
+        print("invalid spread/commission/split arguments", file=sys.stderr)
+        return 1
 
     costs = Costs(spread=args.spread, commission=args.commission, lot=1.0)
     strategy = DonchianBreakout()
 
     cut = int(len(bars) * args.split)
+    if cut < 3 or len(bars) - cut < 3:
+        print(
+            f"split={cut} leaves fewer than 3 bars on one side (bars={len(bars)})",
+            file=sys.stderr,
+        )
+        return 1
     cap = args.max_trades_per_day
     full = run(bars, strategy, costs, max_trades_per_day=cap)
     in_sample = run(bars[:cut], strategy, costs, max_trades_per_day=cap)
@@ -67,10 +93,8 @@ def main(argv: list[str]) -> int:
 
     if full.trades:
         rs = [t.r_multiple for t in full.trades]
-        print(
-            f"r_mean={statistics.mean(rs):.3f} r_sd={statistics.pstdev(rs):.3f} "
-            f"t_stat={statistics.mean(rs) / (statistics.pstdev(rs) / len(rs) ** 0.5):.2f}"
-        )
+        sd = statistics.pstdev(rs) if len(rs) > 1 else 0.0
+        print(f"r_mean={statistics.mean(rs):.3f} r_sd={sd:.3f} t_stat={t_stat(rs):.2f}")
     return 0
 
 

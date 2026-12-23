@@ -747,6 +747,12 @@
   stroke-linecap: round;
 }
 
+.q-chart-dot {
+  fill: var(--q-primary);
+  stroke: var(--q-surface);
+  stroke-width: 1.5;
+}
+
 .q-chart-area {
   fill: color-mix(in srgb, var(--q-primary) 10%, transparent);
   stroke: none;

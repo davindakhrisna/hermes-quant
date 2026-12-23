@@ -14,6 +14,25 @@ port_is_open() {
 	(exec 3<>"/dev/tcp/$host/$port") >/dev/null 2>&1
 }
 
+http_health() {
+	local host="$1"
+	local port="$2"
+	local path="$3"
+	local name="$4"
+	local url="http://${host}:${port}${path}"
+	local response status body
+	if ! response="$(curl --silent --show-error --max-time 4 --write-out $'\n%{http_code}' "$url" 2>&1)"; then
+		printf '%s health endpoint unreachable at %s: %s\n' "$name" "$url" "$response" >&2
+		return 1
+	fi
+	status="${response##*$'\n'}"
+	body="${response%$'\n'*}"
+	if [[ "$status" != "200" ]]; then
+		printf '%s unhealthy at %s: HTTP %s %s\n' "$name" "$url" "$status" "$body" >&2
+		return 1
+	fi
+}
+
 status=0
 case "$MT5_ENABLE_VNC" in
 1 | true | TRUE | True | yes | YES | Yes)
@@ -30,9 +49,13 @@ fi
 if ! port_is_open 127.0.0.1 "$MT5_GUI_AGENT_PORT"; then
 	printf 'MT5 GUI agent is not listening on port %s\n' "$MT5_GUI_AGENT_PORT" >&2
 	status=1
+elif ! http_health 127.0.0.1 "$MT5_GUI_AGENT_PORT" /healthz "MT5 GUI agent"; then
+	status=1
 fi
 if ! port_is_open 127.0.0.1 "$MT5_WIN_GUI_PORT"; then
 	printf 'MT5 Win32 GUI helper is not listening on port %s\n' "$MT5_WIN_GUI_PORT" >&2
+	status=1
+elif ! http_health 127.0.0.1 "$MT5_WIN_GUI_PORT" /healthz "MT5 Win32 GUI helper"; then
 	status=1
 fi
 if ! pgrep -fi 'terminal64\.exe' >/dev/null 2>&1; then

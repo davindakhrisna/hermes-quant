@@ -3,6 +3,8 @@ package canonical
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -166,5 +168,69 @@ func TestWorkspaceBrokerSymbolFallsBackToStoredSymbol(t *testing.T) {
 	otherBroker := "EURUSD"
 	if got := WorkspaceBrokerSymbol(ctx, stubQuerier{broker: &otherBroker}, "EURUSD", "EURUSDm"); got != "EURUSDm" {
 		t.Fatalf("WorkspaceBrokerSymbol non-canonical instrument = %q, want EURUSDm", got)
+	}
+}
+
+func TestResolveSymbolPrefersSelectableBrokerSymbolOverMapping(t *testing.T) {
+	ctx := context.Background()
+	canonicalBroker := "NDX100"
+	q := stubQuerier{broker: &canonicalBroker}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if name != "USTEC.c" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"USTEC.c","description":"US Tech 100 cent"}`))
+	}))
+	defer srv.Close()
+	client := market.New(srv.URL)
+
+	got, err := ResolveSymbol(ctx, q, client, "USTEC.c")
+	if err != nil || got != "USTEC.c" {
+		t.Fatalf("ResolveSymbol(USTEC.c) = %q/%v, want USTEC.c", got, err)
+	}
+	got, err = ResolveSymbol(ctx, q, client, "USTEC")
+	if err != nil || got != "NDX100" {
+		t.Fatalf("ResolveSymbol(USTEC) = %q/%v, want NDX100 fallback", got, err)
+	}
+	if got, err := ResolveSymbol(ctx, q, client, "EURUSD"); err != nil || got != "EURUSD" {
+		t.Fatalf("custom symbol = %q/%v, want pass-through", got, err)
+	}
+	symbol, ok := ResolveWorkspaceSymbol(ctx, q, client, "USTEC", "USTEC.c")
+	if !ok || symbol != "USTEC.c" {
+		t.Fatalf("ResolveWorkspaceSymbol = %q/%v, want selectable USTEC.c", symbol, ok)
+	}
+}
+
+func TestResolveSymbolFailsWhenMappingMissingAndSymbolUnselectable(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := market.New(srv.URL)
+	if _, err := ResolveSymbol(ctx, stubQuerier{err: pgx.ErrNoRows}, client, "USTEC.c"); err == nil {
+		t.Fatal("expected error when symbol is unselectable and canonical mapping is missing")
+	}
+}
+
+func TestResolveWorkspaceSymbolPreservesStoredOnTransientProbe(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"bridge down"}`))
+	}))
+	defer srv.Close()
+	client := market.New(srv.URL)
+	canonicalBroker := "NDX100"
+	q := stubQuerier{broker: &canonicalBroker}
+	symbol, ok := ResolveWorkspaceSymbol(ctx, q, client, "USTEC", "USTEC.c")
+	if !ok || symbol != "USTEC.c" {
+		t.Fatalf("ResolveWorkspaceSymbol transient probe = %q/%v, want stored USTEC.c fail-closed", symbol, ok)
+	}
+	if _, err := ResolveSymbol(ctx, q, client, "USTEC"); err == nil {
+		t.Fatal("ResolveSymbol must fail closed on transient probe error")
 	}
 }

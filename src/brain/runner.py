@@ -16,13 +16,16 @@ from datetime import UTC, datetime, timedelta, timezone
 import core_client
 import postmortem
 import rsi
-from engine import Bar, compute_managed_sl
+from engine import Bar, compute_managed_sl, session_contains
 from indicators.common import atr_last
+from macro.bias import MACRO_MIN_CONFIDENCE, macro_opposes
 from strategies.spec import parse_strategy_spec
 from strategy import make_strategy
 
 INTERVAL_SECONDS = float(os.environ.get("RUNNER_INTERVAL", "30"))
 RISK_PCT = 0.25
+MAX_MIN_VOLUME_OVERSHOOT = 1.15
+VALID_EXECUTION_MODES = ("auto", "assist", "full")
 TIMEFRAME_SECONDS = {
     "M1": 60,
     "M5": 300,
@@ -37,10 +40,12 @@ WIB = timezone(timedelta(hours=7))
 
 
 def normalize_execution_mode(value: str | None) -> str:
-    mode = str(value or "auto").strip().lower()
+    if value is None:
+        return "blocked"
+    mode = str(value).strip().lower()
     if mode == "copilot":
         return "assist"
-    return mode if mode in ("auto", "assist", "full") else "auto"
+    return mode if mode in VALID_EXECUTION_MODES else "blocked"
 
 
 def enqueue_whatsapp_notification(
@@ -71,18 +76,33 @@ def schedule_guard_flags(guardrails: dict | None) -> tuple[bool, bool, str]:
     daily 16:45 ET pre-close / 15m before USTEC/XAUUSD 17:00 ET close) using
     embedded tzdata so Go and Python share a single source of truth.
     """
-    if not guardrails:
-        return False, False, ""
+    if not isinstance(guardrails, dict):
+        return True, True, "guardrails_missing"
+    if (
+        "no_weekend_holding" not in guardrails
+        or "no_overnight_holding" not in guardrails
+    ):
+        return True, True, "schedule_settings_missing"
     weekend_on = bool(guardrails.get("no_weekend_holding"))
     daily_on = bool(guardrails.get("no_overnight_holding"))
     if not weekend_on and not daily_on:
         return False, False, ""
-    if "schedule_block_entry" in guardrails or "schedule_should_flatten" in guardrails:
+    if "schedule_block_entry" in guardrails and "schedule_should_flatten" in guardrails:
         return (
             bool(guardrails.get("schedule_block_entry")),
             bool(guardrails.get("schedule_should_flatten")),
             str(guardrails.get("schedule_flatten_reason") or ""),
         )
+    if weekend_on and (
+        "weekend_block_entry" not in guardrails
+        or "weekend_should_flatten" not in guardrails
+    ):
+        return True, True, "weekend_settings_missing"
+    if daily_on and (
+        "daily_block_entry" not in guardrails
+        or "daily_should_flatten" not in guardrails
+    ):
+        return True, True, "daily_settings_missing"
     w_block = weekend_on and bool(guardrails.get("weekend_block_entry"))
     w_flat = weekend_on and bool(guardrails.get("weekend_should_flatten"))
     d_block = daily_on and bool(guardrails.get("daily_block_entry"))
@@ -122,23 +142,10 @@ def signal_for(rows: list[dict], strategy) -> int:
 
 
 def in_utc_session(ts: int, start_hhmm: str, end_hhmm: str) -> bool:
-    start_text = str(start_hhmm or "").strip()
-    end_text = str(end_hhmm or "").strip()
-    if not start_text or not end_text:
-        return True
     try:
-        sh, sm = (int(x) for x in start_text.split(":"))
-        eh, em = (int(x) for x in end_text.split(":"))
-    except ValueError:
-        return True
-    start_m = sh * 60 + sm
-    end_m = eh * 60 + em
-    if start_m == end_m:
-        return True
-    minute_of_day = (int(ts) % 86400) // 60
-    if end_m > start_m:
-        return start_m <= minute_of_day < end_m
-    return minute_of_day >= start_m or minute_of_day < end_m
+        return session_contains(ts, start_hhmm, end_hhmm)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def poll_seconds(workspace: dict) -> float:
@@ -166,6 +173,19 @@ def bars_fresh(last_ts: int, now_ts: int, timeframe: str, grace: float = 2.0) ->
     return age <= span * grace + 120
 
 
+def _positive_finite(*values: float) -> bool:
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return False
+        if not math.isfinite(number):
+            return False
+    return True
+
+
 def position_size(
     equity: float,
     risk_pct: float,
@@ -174,15 +194,46 @@ def position_size(
     tick_value: float,
     volume_step: float,
     volume_min: float,
+    volume_max: float = 0.0,
 ) -> float:
     """Lots that risk exactly risk_pct of equity at the given stop distance."""
-    if min(equity, risk_pct, stop_distance, tick_size, tick_value, volume_step) <= 0:
+    values = (
+        equity,
+        risk_pct,
+        stop_distance,
+        tick_size,
+        tick_value,
+        volume_step,
+        volume_min,
+    )
+    if not _positive_finite(*values):
+        return 0.0
+    if not _positive_finite(volume_max) and volume_max != 0:
+        return 0.0
+    if isinstance(volume_max, bool) or not math.isfinite(volume_max) or volume_max < 0:
+        return 0.0
+    if min(values) <= 0:
+        return 0.0
+    if stop_distance < tick_size:
         return 0.0
     risk_money = equity * risk_pct / 100.0
     risk_per_lot = stop_distance / tick_size * tick_value
+    if (
+        not math.isfinite(risk_money)
+        or not math.isfinite(risk_per_lot)
+        or risk_per_lot <= 0
+    ):
+        return 0.0
     raw = risk_money / risk_per_lot
+    if not math.isfinite(raw) or raw <= 0:
+        return 0.0
     stepped = math.floor(raw / volume_step) * volume_step
-    return round(max(stepped, volume_min), 8)
+    volume = max(stepped, volume_min)
+    if volume_max > 0:
+        volume = min(volume, volume_max)
+    if not math.isfinite(volume) or volume <= 0:
+        return 0.0
+    return round(volume, 8)
 
 
 def should_act(
@@ -201,17 +252,35 @@ def should_act(
 
 def effective_risk_pct(workspace: dict, guardrails: dict | None = None) -> float:
     """Resolve per-trade risk_pct bounded by account_guardrails.max_risk_pct."""
-    params = workspace.get("params") or {}
+    if not isinstance(workspace, dict) or not isinstance(guardrails, dict):
+        return 0.0
+    params = workspace.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return 0.0
     requested = RISK_PCT
+    if "risk_pct" in params and params.get("risk_pct") is not None:
+        try:
+            raw = params["risk_pct"]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return 0.0
+            raw_value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(raw_value) or raw_value <= 0:
+            return 0.0
+        requested = raw_value
+    raw_cap = guardrails.get("max_risk_pct")
     try:
-        if float(params.get("risk_pct", 0)) > 0:
-            requested = float(params["risk_pct"])
-    except (TypeError, ValueError):
-        requested = RISK_PCT
-    if guardrails and float(guardrails.get("max_risk_pct", 0)) > 0:
-        cap = float(guardrails["max_risk_pct"])
-        return min(requested, cap)
-    return requested
+        if isinstance(raw_cap, bool) or not isinstance(raw_cap, (int, float)):
+            return 0.0
+        cap = float(raw_cap)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(cap) or cap <= 0:
+        return 0.0
+    return min(requested, cap)
 
 
 def build_intent(
@@ -225,42 +294,110 @@ def build_intent(
     signal: int,
     fallback_close: float,
     risk_pct: float,
+    max_risk_pct: float | None = None,
 ) -> dict | None:
     """Build an order intent using live broker tick and configured reward_ratio."""
-    volume = position_size(
-        current["equity"],
-        risk_pct,
-        stop_distance,
-        symbol["tick_size"],
-        symbol["tick_value"],
-        symbol["volume_step"],
-        symbol["volume_min"],
-    )
-    if volume <= 0:
+    if not isinstance(workspace, dict) or not isinstance(current, dict):
+        return None
+    if not isinstance(symbol, dict):
+        return None
+    if signal not in (1, -1):
+        return None
+    try:
+        equity = float(current["equity"])
+        stop = float(stop_distance)
+        risk = float(risk_pct)
+        tick_size = float(symbol["tick_size"])
+        tick_value = float(symbol["tick_value"])
+        volume_step = float(symbol["volume_step"])
+        volume_min = float(symbol["volume_min"])
+        volume_max_raw = symbol.get("volume_max", 0.0)
+        volume_max = float(0.0 if volume_max_raw is None else volume_max_raw)
+        digits = int(symbol["digits"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not _positive_finite(
+        equity,
+        stop,
+        risk,
+        tick_size,
+        tick_value,
+        volume_step,
+        volume_min,
+    ):
+        return None
+    if (
+        not math.isfinite(volume_max)
+        or volume_max < 0
+        or digits < 0
+        or stop < tick_size
+    ):
+        return None
+    budget = risk if max_risk_pct is None else float(max_risk_pct)
+    if not math.isfinite(budget) or budget <= 0 or risk > budget:
         return None
     side = "buy" if signal > 0 else "sell"
     direction = 1 if side == "buy" else -1
-    if tick is not None:
-        entry = float(tick["ask"]) if side == "buy" else float(tick["bid"])
-    else:
-        entry = fallback_close
-    if entry <= 0:
+    try:
+        if tick is not None:
+            entry = float(tick["ask"]) if side == "buy" else float(tick["bid"])
+        else:
+            entry = float(fallback_close)
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    rr = float(
-        getattr(strategy, "reward_ratio", 0.0) or workspace.get("target_rr", 2.0)
-    )
-    if rr <= 0:
+    if not math.isfinite(entry) or entry <= 0:
+        return None
+    try:
+        rr = float(
+            getattr(strategy, "reward_ratio", 0.0) or workspace.get("target_rr", 2.0)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(rr) or rr <= 0:
         rr = 2.0
-    digits = int(symbol["digits"])
+    sl = round(entry - direction * stop, digits)
+    tp = round(entry + direction * rr * stop, digits)
+    if (
+        not math.isfinite(sl)
+        or not math.isfinite(tp)
+        or sl <= 0
+        or tp <= 0
+        or sl == entry
+        or tp == entry
+    ):
+        return None
+    if side == "buy" and (sl >= entry or tp <= entry):
+        return None
+    if side == "sell" and (sl <= entry or tp >= entry):
+        return None
+    submitted_stop = abs(entry - sl)
+    volume = position_size(
+        equity,
+        risk,
+        submitted_stop,
+        tick_size,
+        tick_value,
+        volume_step,
+        volume_min,
+        volume_max,
+    )
+    if volume <= 0 or not math.isfinite(volume):
+        return None
+    effective_risk = submitted_stop / tick_size * tick_value * volume / equity * 100.0
+    if (
+        not math.isfinite(effective_risk)
+        or effective_risk > budget * MAX_MIN_VOLUME_OVERSHOOT
+    ):
+        return None
     return {
         "workspace_id": current["live_workspace_id"],
         "idem_key": f"runner-{last_ts}-{side}",
         "symbol": workspace["symbol"],
         "side": side,
         "volume": volume,
-        "risk_pct": risk_pct,
-        "sl": round(entry - direction * stop_distance, digits),
-        "tp": round(entry + direction * rr * stop_distance, digits),
+        "risk_pct": risk,
+        "sl": sl,
+        "tp": tp,
     }
 
 
@@ -269,7 +406,7 @@ def apply_macro_bias_filter(
     macro_snapshot: dict | None,
     mode: str = "none",
     threshold: float = 0.45,
-    min_confidence: float = 0.30,
+    min_confidence: float = MACRO_MIN_CONFIDENCE,
 ) -> tuple[int, str]:
     """Gate opposing entries when fresh, high-confidence macro bias contradicts signal.
 
@@ -278,17 +415,49 @@ def apply_macro_bias_filter(
     """
     if signal == 0 or mode != "filter_opposing" or not macro_snapshot:
         return signal, ""
-    if macro_snapshot.get("stale"):
+    if not macro_opposes(
+        signal,
+        macro_snapshot,
+        threshold,
+        min_confidence=min_confidence,
+        stale_blocks=False,
+    ):
         return signal, ""
-    conf = float(macro_snapshot.get("confidence") or 0.0)
-    if conf < min_confidence:
-        return signal, ""
-    bias = float(macro_snapshot.get("directional_bias") or 0.0)
-    if signal == 1 and bias <= -abs(threshold):
-        return 0, f"macro_filter_blocked_long(bias={bias:+.2f}, conf={conf:.2f})"
-    if signal == -1 and bias >= abs(threshold):
-        return 0, f"macro_filter_blocked_short(bias={bias:+.2f}, conf={conf:.2f})"
-    return signal, ""
+    bias = macro_snapshot.get("directional_bias", 0.0)
+    conf = macro_snapshot.get("confidence", 0.0)
+    side = "long" if signal == 1 else "short"
+    return (
+        0,
+        f"macro_filter_blocked_{side}(bias={float(bias):+.2f}, conf={float(conf):.2f})",
+    )
+
+
+def _opened_seconds(pos: dict, now_epoch: int) -> int | None:
+    raw = pos.get("opened_at")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)):
+            opened = float(raw)
+        elif isinstance(raw, str) and raw.strip().lstrip("+-").isdigit():
+            opened = float(int(raw.strip()))
+        else:
+            text = str(raw).strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            opened = parsed.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if not math.isfinite(opened) or opened <= 0:
+        return None
+    if opened > now_epoch:
+        return 0
+    return max(0, int(now_epoch - opened))
 
 
 def manage_open_positions(
@@ -301,10 +470,24 @@ def manage_open_positions(
     now_ts: int | None = None,
 ) -> int:
     """Apply BE/ATR trailing stops plus exit_on_reverse and max_hold_bars parity."""
-    be_trigger_r = float(getattr(strategy, "be_trigger_r", 0.0) or 0.0)
-    trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
+    try:
+        be_trigger_r = float(getattr(strategy, "be_trigger_r", 0.0) or 0.0)
+        trail_atr = float(getattr(strategy, "trail_atr", 0.0) or 0.0)
+        atr_period_raw = getattr(strategy, "atr_period", 14)
+        atr_period = int(14 if atr_period_raw is None else atr_period_raw)
+        max_hold_bars = int(getattr(strategy, "max_hold_bars", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if (
+        not math.isfinite(be_trigger_r)
+        or be_trigger_r < 0
+        or not math.isfinite(trail_atr)
+        or trail_atr < 0
+        or atr_period < 1
+        or max_hold_bars < 0
+    ):
+        return 0
     exit_on_reverse = bool(getattr(strategy, "exit_on_reverse", True))
-    max_hold_bars = int(getattr(strategy, "max_hold_bars", 0) or 0)
     if (
         be_trigger_r <= 0
         and trail_atr <= 0
@@ -315,77 +498,139 @@ def manage_open_positions(
     positions = client.positions()
     if not positions:
         return 0
-    symbol_info = client.symbol(workspace["symbol"])
-    digits = int(symbol_info["digits"])
-    atr_period = int(getattr(strategy, "atr_period", 14) or 14)
-    curr_atr = atr_last(bars, atr_period) if trail_atr > 0 else 0.0
-    ref_close = bars[-1].close
-    span = TIMEFRAME_SECONDS.get(str(workspace.get("timeframe", "M15")), 900)
+    span = max(1, TIMEFRAME_SECONDS.get(str(workspace.get("timeframe", "M15")), 900))
     now_epoch = int(now_ts if now_ts is not None else time.time())
+    try:
+        ref_close = float(bars[-1].close) if bars else 0.0
+    except (TypeError, ValueError, OverflowError):
+        ref_close = 0.0
+    if not math.isfinite(ref_close):
+        ref_close = 0.0
+    curr_atr = atr_last(bars, atr_period) if trail_atr > 0 and ref_close > 0 else 0.0
+    if not math.isfinite(curr_atr) or curr_atr < 0:
+        curr_atr = 0.0
+    symbol_info: dict | None = None
+    digits = 0
+    tick_size = 0.0
     updated = 0
     for pos in positions:
-        if pos.get("symbol") != workspace["symbol"]:
+        if not isinstance(pos, dict):
             continue
-        ticket = str(pos["ticket"])
-        side = 1 if int(pos.get("type", 0)) == 0 else -1
+        if pos.get("symbol") != workspace.get("symbol"):
+            continue
+        ticket = str(pos.get("ticket", ""))
+        if not ticket:
+            continue
+        try:
+            side = 1 if int(pos.get("type", 0)) == 0 else -1
 
-        # 1. Parity with engine.py: deterministic exit_on_reverse or max_hold_bars.
-        # Enforce a 35s minimum hold on reverse exits to stay compliant with
-        # prop-firm Quick Strike rules (<30s closes capped at 30% of profit).
-        held_seconds: int | None = None
-        if pos.get("opened_at"):
-            try:
-                opened = datetime.fromisoformat(str(pos["opened_at"])).astimezone(UTC)
-                held_seconds = max(0, now_epoch - int(opened.timestamp()))
-            except ValueError:
-                held_seconds = None
-
-        should_close = False
-        if (
-            exit_on_reverse
-            and signal == -side
-            and (held_seconds is None or held_seconds >= 35)
-        ):
-            should_close = True
-        elif max_hold_bars > 0 and held_seconds is not None:
-            held_bars = held_seconds // max(1, span)
-            if held_bars >= max_hold_bars:
+            # 1. Parity with engine.py: deterministic exit_on_reverse or max_hold_bars.
+            # Enforce a 35s minimum hold on reverse exits to stay compliant with
+            # prop-firm Quick Strike rules (<30s closes capped at 30% of profit).
+            held_seconds = _opened_seconds(pos, now_epoch)
+            should_close = False
+            if (
+                exit_on_reverse
+                and signal == -side
+                and held_seconds is not None
+                and held_seconds >= 35
+            ):
                 should_close = True
-        if should_close and hasattr(client, "close_position"):
-            client.close_position(ticket)
-            initial_stops.pop(ticket, None)
-            updated += 1
-            continue
+            if max_hold_bars > 0 and (
+                held_seconds is None or held_seconds // span >= max_hold_bars
+            ):
+                should_close = True
+            if should_close and hasattr(client, "close_position"):
+                client.close_position(ticket)
+                initial_stops.pop(ticket, None)
+                updated += 1
+                continue
 
-        # 2. BE & ATR trailing stop management
-        if be_trigger_r <= 0 and trail_atr <= 0:
-            continue
-        entry = float(pos.get("price_open", 0.0) or 0.0)
-        cur_sl = float(pos.get("sl", 0.0) or 0.0)
-        if entry <= 0 or cur_sl <= 0:
-            continue
-        persisted_init = float(pos.get("initial_sl", 0.0) or 0.0)
-        init_stop = (
-            persisted_init
-            if persisted_init > 0
-            else initial_stops.setdefault(ticket, cur_sl)
-        )
-        new_sl = compute_managed_sl(
-            side=side,
-            entry=entry,
-            initial_stop=init_stop,
-            current_sl=cur_sl,
-            reference_price=ref_close,
-            current_atr=curr_atr,
-            be_trigger_r=be_trigger_r,
-            trail_atr=trail_atr,
-        )
-        if new_sl is not None:
+            # 2. BE & ATR trailing stop management (lazy symbol lookup).
+            if be_trigger_r <= 0 and trail_atr <= 0:
+                continue
+            if ref_close <= 0:
+                continue
+            raw_entry = pos.get("price_open", 0.0)
+            raw_sl = pos.get("sl", 0.0)
+            entry = float(0.0 if raw_entry is None else raw_entry)
+            cur_sl = float(0.0 if raw_sl is None else raw_sl)
+            if not (
+                math.isfinite(entry)
+                and math.isfinite(cur_sl)
+                and entry > 0
+                and cur_sl > 0
+            ):
+                continue
+            raw_init = pos.get("initial_sl", 0.0)
+            try:
+                persisted_init = float(0.0 if raw_init is None else raw_init)
+            except (TypeError, ValueError, OverflowError):
+                persisted_init = 0.0
+            if not math.isfinite(persisted_init) or persisted_init <= 0:
+                persisted_init = 0.0
+            init_stop = (
+                persisted_init
+                if persisted_init > 0
+                else initial_stops.setdefault(ticket, cur_sl)
+            )
+            if not math.isfinite(init_stop) or init_stop <= 0:
+                continue
+            new_sl = compute_managed_sl(
+                side=side,
+                entry=entry,
+                initial_stop=init_stop,
+                current_sl=cur_sl,
+                reference_price=ref_close,
+                current_atr=curr_atr,
+                be_trigger_r=be_trigger_r,
+                trail_atr=trail_atr,
+            )
+            if new_sl is None or not math.isfinite(new_sl):
+                continue
+            if symbol_info is None:
+                fetched = client.symbol(workspace["symbol"])
+                if not isinstance(fetched, dict):
+                    raise ValueError("symbol payload invalid")
+                fetched_digits = int(fetched["digits"])
+                fetched_tick = float(fetched["tick_size"])
+                if (
+                    fetched_digits < 0
+                    or not math.isfinite(fetched_tick)
+                    or fetched_tick <= 0
+                ):
+                    raise ValueError("symbol tick/digits invalid")
+                symbol_info = fetched
+                digits = fetched_digits
+                tick_size = fetched_tick
             rounded = round(new_sl, digits)
-            if abs(rounded - cur_sl) >= float(symbol_info["tick_size"]):
+            if not math.isfinite(rounded):
+                continue
+            if abs(rounded - cur_sl) >= tick_size:
                 client.modify_position(ticket, sl=rounded)
                 updated += 1
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            print(f"runner: position {ticket} skipped ({exc})", flush=True)
+            continue
     return updated
+
+
+def _intent_http_error(exc: urllib.error.HTTPError) -> tuple[int, str, str]:
+    detail, payload = core_client.http_error_info(exc)
+    state = str(payload.get("state") or "") if isinstance(payload, dict) else ""
+    reason = ""
+    if isinstance(payload, dict):
+        reason = str(payload.get("reason") or payload.get("error") or "")
+    if not reason:
+        reason = detail or str(getattr(exc, "reason", "") or "")
+    return int(exc.code), state, reason
 
 
 def _wait(stop_event: threading.Event | None, seconds: float) -> bool:
@@ -460,7 +705,63 @@ def main(
                     print(f"runner: rsi check skipped ({exc})", flush=True)
             current = core_client.state()
             workspace = core_client.workspace()
+            if not isinstance(current, dict) or not isinstance(workspace, dict):
+                print(
+                    "runner: invalid state/workspace payload, skipping cycle",
+                    flush=True,
+                )
+                if _wait(stop_event, INTERVAL_SECONDS):
+                    break
+                continue
             interval = poll_seconds(workspace)
+            try:
+                guardrails = core_client.settings()
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                TypeError,
+                ArithmeticError,
+            ) as exc:
+                print(
+                    f"runner: settings unavailable, skipping cycle ({exc})", flush=True
+                )
+                if _wait(stop_event, interval):
+                    break
+                continue
+            if not isinstance(guardrails, dict):
+                print("runner: invalid settings payload, skipping cycle", flush=True)
+                if _wait(stop_event, interval):
+                    break
+                continue
+            execution_mode = normalize_execution_mode(guardrails.get("execution_mode"))
+            if execution_mode not in VALID_EXECUTION_MODES:
+                print(
+                    f"runner: blocked — invalid or missing execution_mode "
+                    f"{guardrails.get('execution_mode')!r}",
+                    flush=True,
+                )
+                if _wait(stop_event, interval):
+                    break
+                continue
+            risk_cap_raw = guardrails.get("max_risk_pct")
+            try:
+                if isinstance(risk_cap_raw, bool) or not isinstance(
+                    risk_cap_raw, (int, float)
+                ):
+                    raise TypeError("max_risk_pct must be numeric")
+                risk_cap = float(risk_cap_raw)
+            except (TypeError, ValueError, OverflowError):
+                risk_cap = 0.0
+            if not math.isfinite(risk_cap) or risk_cap <= 0:
+                print("runner: blocked — max_risk_pct missing or invalid", flush=True)
+                if _wait(stop_event, interval):
+                    break
+                continue
+            schedule_block_entry, schedule_should_flatten, flatten_reason = (
+                schedule_guard_flags(guardrails)
+            )
             snapshot = core_client.bars(
                 workspace["symbol"], workspace["timeframe"], 500
             )
@@ -486,16 +787,6 @@ def main(
                 if _wait(stop_event, interval):
                     break
                 continue
-            try:
-                guardrails = core_client.settings()
-            except (OSError, ValueError, KeyError, RuntimeError):
-                guardrails = None
-            execution_mode = normalize_execution_mode(
-                (guardrails or {}).get("execution_mode")
-            )
-            schedule_block_entry, schedule_should_flatten, flatten_reason = (
-                schedule_guard_flags(guardrails)
-            )
             if (
                 execution_mode in ("assist", "full")
                 and schedule_should_flatten
@@ -605,6 +896,7 @@ def main(
                     signal,
                     float(snapshot[-1]["close"]),
                     risk_pct,
+                    max_risk_pct=risk_cap,
                 )
                 if intent is not None:
                     if execution_mode in ("assist", "full"):
@@ -685,20 +977,66 @@ def main(
                     else:
                         try:
                             result = core_client.place(intent)
-                            print(
-                                f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> {result.get('state')}",
-                                flush=True,
-                            )
-                            last_acted = last_ts
-                        except urllib.error.HTTPError as exc:
-                            if exc.code == 422:
+                            if not isinstance(result, dict):
                                 print(
-                                    f"runner: intent rejected (422) bar={last_ts}, skipping retries",
+                                    f"runner: malformed intent response bar={last_ts}, not treating as filled",
                                     flush=True,
                                 )
                                 last_acted = last_ts
                             else:
-                                raise
+                                state = str(result.get("state") or "")
+                                reason = str(result.get("reason") or "")
+                                if state == "filled":
+                                    print(
+                                        f"runner: {intent['side']} vol={intent['volume']} bar={last_ts} -> filled",
+                                        flush=True,
+                                    )
+                                    last_acted = last_ts
+                                elif state == "rejected":
+                                    print(
+                                        f"runner: intent rejected bar={last_ts} reason={reason or 'unspecified'}, skipping retries",
+                                        flush=True,
+                                    )
+                                    last_acted = last_ts
+                                elif state == "unknown":
+                                    print(
+                                        f"runner: intent unknown/ambiguous bar={last_ts} reason={reason or 'unspecified'}; reconciliation required, skipping same-bar retry",
+                                        flush=True,
+                                    )
+                                    last_acted = last_ts
+                                else:
+                                    print(
+                                        f"runner: intent state={state or 'missing'} bar={last_ts} reason={reason or 'unspecified'}; not treating as filled",
+                                        flush=True,
+                                    )
+                                    last_acted = last_ts
+                        except urllib.error.HTTPError as exc:
+                            code, state, reason = _intent_http_error(exc)
+                            if code == 422 or state == "rejected":
+                                print(
+                                    f"runner: intent rejected (422) bar={last_ts} reason={reason or 'unspecified'}, skipping retries",
+                                    flush=True,
+                                )
+                                last_acted = last_ts
+                            elif state == "unknown" or (
+                                code == 503 and "unknown" in reason.lower()
+                            ):
+                                print(
+                                    f"runner: intent unknown/ambiguous ({code}) bar={last_ts} reason={reason or 'unspecified'}; reconciliation required, skipping same-bar retry",
+                                    flush=True,
+                                )
+                                last_acted = last_ts
+                            elif 400 <= code < 500:
+                                print(
+                                    f"runner: intent client error ({code}) bar={last_ts} reason={reason or 'unspecified'}, skipping retries",
+                                    flush=True,
+                                )
+                                last_acted = last_ts
+                            else:
+                                print(
+                                    f"runner: intent service error ({code}) bar={last_ts} reason={reason or 'unspecified'}; will retry same idempotency key",
+                                    flush=True,
+                                )
             elif (
                 not schedule_block_entry
                 and not workspace.get("paused")
@@ -720,8 +1058,14 @@ def main(
                     lead_sec = int(wa.get("lead_seconds") or 0)
                     forming_open_ts = last_ts + span
                     sec_left = (last_ts + 2 * span) - int(time.time())
+                    pre_session_open = in_utc_session(
+                        forming_open_ts,
+                        str(workspace.get("session_start_utc") or ""),
+                        str(workspace.get("session_end_utc") or ""),
+                    )
                     if (
-                        wa.get("verified")
+                        pre_session_open
+                        and wa.get("verified")
                         and lead_sec > 0
                         and 10 <= sec_left <= min(lead_sec, span - 15)
                         and last_pre_alerted != forming_open_ts
@@ -782,6 +1126,7 @@ def main(
                                         pre_sig,
                                         float(forming_snap[-1]["close"]),
                                         effective_risk_pct(workspace, guardrails),
+                                        max_risk_pct=risk_cap,
                                     )
                                     if est is not None:
                                         est_side = est["side"].upper()
@@ -812,7 +1157,14 @@ def main(
                                 f"runner: [{execution_mode}] pre-alert skipped ({exc})",
                                 flush=True,
                             )
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
             print(f"runner: {exc}", flush=True)
         if _wait(stop_event, interval):
             break

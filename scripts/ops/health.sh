@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Operations probe: every container healthy, the control plane answering, the
-# live feed fresh. Exits non-zero with a reason so a cron job or watchdog can
-# act on it. Read-only.
+# live workspace feed fresh. Exits non-zero with a stable reason code so a cron
+# job or watchdog can act on it. Read-only.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-ENV_FILE="${ENV_FILE:-$([ -f .env ] && echo .env || echo .env.example)}"
-DC=(docker compose --env-file "$ENV_FILE")
+ENV_FILE="${ENV_FILE:-.env}"
+export ENV_FILE
+DC=(docker compose --env-file "$ENV_FILE" --profile hermes)
+EXPECTED_SERVICES="${EXPECTED_SERVICES:-postgres mt5 bridge core qdrant brain backup hermes}"
+TIMEOUT="${HEALTH_TIMEOUT:-15}"
 MAX_BAR_AGE="${MAX_BAR_AGE:-}"
 
 fail() {
@@ -14,23 +17,60 @@ fail() {
 	exit 1
 }
 
-for name in $("${DC[@]}" ps --services); do
-	id=$("${DC[@]}" ps -q "$name" 2>/dev/null || true)
-	[[ -n "$id" ]] || fail "service $name is not running"
-	state=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")
+for cmd in docker jq timeout date; do
+	command -v "$cmd" >/dev/null 2>&1 || fail "prerequisite: $cmd is not installed"
+done
+docker compose version >/dev/null 2>&1 || fail "prerequisite: docker compose v2 is not available"
+[[ -f "$ENV_FILE" ]] || fail "env: missing $ENV_FILE; copy .env.example to .env and set real secrets"
+env_value() {
+	sed -n "s/^[[:space:]]*$1=//p" "$ENV_FILE" | tail -n 1 |
+		sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+[[ -n "$MAX_BAR_AGE" ]] || MAX_BAR_AGE="$(env_value MAX_BAR_AGE)"
+[[ -n "${MARKET_HOLIDAYS:-}" ]] || MARKET_HOLIDAYS="$(env_value MARKET_HOLIDAYS)"
+[[ -n "${MARKET_MONDAY_OPEN_UTC:-}" ]] || MARKET_MONDAY_OPEN_UTC="$(env_value MARKET_MONDAY_OPEN_UTC)"
+
+service_count=0
+for name in $EXPECTED_SERVICES; do
+	id=$(timeout "$TIMEOUT" "${DC[@]}" ps -a -q "$name" 2>/dev/null || true)
+	[[ -n "$id" ]] || fail "service_down: $name container missing"
+	state=$(timeout "$TIMEOUT" docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null || true)
 	case "$state" in
 	healthy | running) ;;
-	*) fail "service $name is $state" ;;
+	*) fail "service_unhealthy: $name is ${state:-unknown}" ;;
 	esac
+	service_count=$((service_count + 1))
 done
 
-metrics=$("${DC[@]}" exec -T core curl -sS --max-time 5 http://127.0.0.1:8080/api/metrics) || fail "core metrics unreachable"
-echo "$metrics" | jq -e . >/dev/null || fail "core metrics are not JSON"
+metrics=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 http://127.0.0.1:8080/api/metrics 2>/dev/null) ||
+	fail "core_metrics: unreachable"
+jq -e . >/dev/null <<<"$metrics" || fail "core_metrics: not JSON"
 
-ws_json=$("${DC[@]}" exec -T core curl -sS --max-time 5 http://127.0.0.1:8080/api/workspace 2>/dev/null || echo '{}')
-inst=$(echo "$ws_json" | jq -r '.instrument // "BTCUSD"' 2>/dev/null || echo "BTCUSD")
+ws_resp=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -sS --max-time 5 --write-out $'\n%{http_code}' http://127.0.0.1:8080/api/workspace 2>/dev/null) ||
+	fail "workspace: unreachable"
+ws_code="${ws_resp##*$'\n'}"
+ws_json="${ws_resp%$'\n'*}"
+if [[ "$ws_code" == "404" ]]; then
+	echo "warning: no live workspace yet; skipping live bar freshness" >&2
+	echo "ok: ${service_count} services, core metrics reachable, no live workspace"
+	exit 0
+fi
+[[ "$ws_code" == "200" ]] || fail "workspace: HTTP $ws_code"
+jq -e 'type == "object" and (.symbol | type == "string") and (.symbol | length > 0) and (.timeframe | type == "string") and (.timeframe | length > 0)' >/dev/null <<<"$ws_json" ||
+	fail "workspace: invalid response"
+sym=$(jq -r '.symbol' <<<"$ws_json")
+tf=$(jq -r '.timeframe' <<<"$ws_json")
+sess_start=$(jq -r '.session_start_utc // ""' <<<"$ws_json")
+sess_end=$(jq -r '.session_end_utc // ""' <<<"$ws_json")
+paused=$(jq -r '.paused // false' <<<"$ws_json")
+
+bars_json=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 --get \
+	--data-urlencode "symbol=$sym" --data-urlencode "timeframe=$tf" --data-urlencode "limit=1" \
+	http://127.0.0.1:8080/api/bars 2>/dev/null) || fail "bars: unreachable"
+last_bar=$(jq -r '.bars[-1].ts // empty' <<<"$bars_json" 2>/dev/null || true)
+[[ "$last_bar" =~ ^[0-9]+$ ]] || fail "bars_missing: no bars for $sym/$tf"
+
 if [[ -z "$MAX_BAR_AGE" ]]; then
-	tf=$(echo "$ws_json" | jq -r '.timeframe // "M15"' 2>/dev/null || echo "M15")
 	case "$tf" in
 	M1) MAX_BAR_AGE=600 ;;
 	M5) MAX_BAR_AGE=900 ;;
@@ -39,27 +79,96 @@ if [[ -z "$MAX_BAR_AGE" ]]; then
 	H1) MAX_BAR_AGE=8100 ;;
 	H4) MAX_BAR_AGE=30000 ;;
 	D1) MAX_BAR_AGE=180000 ;;
-	*) MAX_BAR_AGE=2400 ;;
+	W1) MAX_BAR_AGE=900000 ;;
+	*) fail "timeframe: unsupported $tf" ;;
 	esac
 fi
+[[ "$MAX_BAR_AGE" =~ ^[0-9]+$ ]] || fail "config: MAX_BAR_AGE must be an integer"
 
-last_bar=$(echo "$metrics" | jq -r '.last_bar_at // empty')
-[[ -n "$last_bar" ]] || fail "no bars recorded"
-age=$(($(date -u +%s) - $(date -u -d "$last_bar" +%s)))
+now=$(date -u +%s)
+age=$((now - last_bar))
+if ((age < -300)); then
+	fail "bar_timestamp: last bar is in the future (${age}s)"
+fi
+if ((age < 0)); then
+	age=0
+fi
+
+parse_hhmm() {
+	local value="$1" hour minute
+	[[ "$value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || return 1
+	hour="${value%%:*}"
+	minute="${value##*:}"
+	echo $((10#$hour * 60 + 10#$minute))
+}
+
+[[ -n "$sess_start" && -n "$sess_end" ]] || fail "workspace: missing session window"
+start_min=$(parse_hhmm "$sess_start") || fail "workspace: invalid session_start_utc '$sess_start'"
+end_min=$(parse_hhmm "$sess_end") || fail "workspace: invalid session_end_utc '$sess_end'"
+now_min=$(((now % 86400) / 60))
 dow=$(date -u +%u)
-is_crypto=0
-[[ "$inst" == "BTCUSD" || "$inst" == "ETHUSD" ]] && is_crypto=1
-if ((is_crypto == 0 && (dow == 6 || dow == 7))); then
-	bar_note="market closed (weekend, last bar ${age}s old)"
+today=$(date -u +%F)
+
+in_session=0
+if ((start_min == end_min)); then
+	in_session=1
+elif ((start_min < end_min)); then
+	if ((now_min >= start_min && now_min < end_min)); then in_session=1; fi
 else
-	((age <= MAX_BAR_AGE)) || fail "last bar is ${age}s old (limit ${MAX_BAR_AGE}s)"
+	if ((now_min >= start_min || now_min < end_min)); then in_session=1; fi
+fi
+
+history_json=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 --get \
+	--data-urlencode "symbol=$sym" --data-urlencode "timeframe=$tf" --data-urlencode "limit=5000" \
+	http://127.0.0.1:8080/api/bars 2>/dev/null) || fail "bars_history: unreachable"
+trades_weekends=$(jq -r '[.bars[].ts | strftime("%u") | tonumber] | any(. == 6)' <<<"$history_json" 2>/dev/null || true)
+case "$trades_weekends" in
+true) weekend_trader=1 ;;
+false) weekend_trader=0 ;;
+*) fail "bars_history: invalid response" ;;
+esac
+
+holiday=0
+if [[ -n "${MARKET_HOLIDAYS:-}" ]]; then
+	IFS=',' read -r -a holiday_list <<<"$MARKET_HOLIDAYS"
+	for entry in "${holiday_list[@]}"; do
+		entry="${entry//[[:space:]]/}"
+		if [[ "$entry" == "$today" ]]; then holiday=1; fi
+	done
+fi
+
+monday_open="${MARKET_MONDAY_OPEN_UTC:-06:00}"
+monday_open_min=$(parse_hhmm "$monday_open") || fail "config: MARKET_MONDAY_OPEN_UTC must be HH:MM"
+monday_grace=0
+if ((dow == 1 && weekend_trader == 0 && now_min < monday_open_min)); then
+	monday_grace=1
+fi
+
+if ((holiday == 1)); then
+	bar_note="market closed (holiday $today, last bar ${age}s old)"
+elif ((dow == 6 || dow == 7)) && ((weekend_trader == 0)); then
+	bar_note="market closed (weekend, last bar ${age}s old)"
+elif ((monday_grace == 1)); then
+	bar_note="market opening (Monday before ${monday_open} UTC, last bar ${age}s old)"
+elif ((in_session == 0)); then
+	bar_note="market closed (outside session ${sess_start}-${sess_end} UTC, last bar ${age}s old)"
+else
+	((age <= MAX_BAR_AGE)) || fail "bar_stale: last bar is ${age}s old (limit ${MAX_BAR_AGE}s)"
 	bar_note="last bar ${age}s old"
 fi
 
-connections=$(echo "$metrics" | jq -r '.db_connections // 0')
-((connections <= 80)) || fail "database has ${connections} connections"
+connections=$(jq -r '.db_connections // 0' <<<"$metrics")
+[[ "$connections" =~ ^[0-9]+$ ]] || fail "core_metrics: invalid db_connections"
+((connections <= 80)) || fail "db_connections: ${connections} exceeds 80"
 
-halted=$(echo "$metrics" | jq -r '.halted')
-[[ "$halted" == "false" ]] || echo "warning: account is halted" >&2
+halted=$(jq -r '.halted' <<<"$metrics")
+if [[ "$halted" == "true" ]]; then
+	echo "warning: account is halted" >&2
+elif [[ "$halted" != "false" ]]; then
+	fail "core_metrics: invalid halted flag"
+fi
+if [[ "$paused" == "true" ]]; then
+	echo "warning: live workspace is paused" >&2
+fi
 
-echo "ok: $("${DC[@]}" ps --services | wc -l) services, metrics fresh, ${bar_note}"
+echo "ok: ${service_count} services, metrics fresh, ${bar_note}"

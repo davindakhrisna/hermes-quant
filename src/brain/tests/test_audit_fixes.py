@@ -403,11 +403,13 @@ class AuditRegressionTests(unittest.TestCase):
     def test_execution_modes_legacy_copilot_maps_to_assist(self) -> None:
         import runner
 
+        self.assertEqual(runner.normalize_execution_mode("auto"), "auto")
         self.assertEqual(runner.normalize_execution_mode("copilot"), "assist")
         self.assertEqual(runner.normalize_execution_mode("assist"), "assist")
         self.assertEqual(runner.normalize_execution_mode("full"), "full")
-        self.assertEqual(runner.normalize_execution_mode("auto"), "auto")
-        self.assertEqual(runner.normalize_execution_mode("bogus"), "auto")
+        self.assertEqual(runner.normalize_execution_mode("bogus"), "blocked")
+        self.assertEqual(runner.normalize_execution_mode(None), "blocked")
+        self.assertEqual(runner.normalize_execution_mode(""), "blocked")
 
     def test_copilot_timestamp_formats_wib_and_utc(self) -> None:
         import runner
@@ -418,11 +420,16 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(formatted, "2026-12-06 22:30:02 WIB (15:30:02 UTC)")
 
     def test_weekend_guard_flags_respects_toggle(self) -> None:
-        self.assertEqual(runner.weekend_guard_flags(None), (False, False))
+        self.assertEqual(runner.weekend_guard_flags(None), (True, True))
+        self.assertEqual(
+            runner.schedule_guard_flags({"execution_mode": "auto"}),
+            (True, True, "schedule_settings_missing"),
+        )
         self.assertEqual(
             runner.weekend_guard_flags(
                 {
                     "no_weekend_holding": False,
+                    "no_overnight_holding": False,
                     "weekend_block_entry": True,
                     "weekend_should_flatten": True,
                 }
@@ -433,6 +440,7 @@ class AuditRegressionTests(unittest.TestCase):
             runner.weekend_guard_flags(
                 {
                     "no_weekend_holding": True,
+                    "no_overnight_holding": False,
                     "weekend_block_entry": True,
                     "weekend_should_flatten": False,
                 }
@@ -443,6 +451,7 @@ class AuditRegressionTests(unittest.TestCase):
             runner.weekend_guard_flags(
                 {
                     "no_weekend_holding": True,
+                    "no_overnight_holding": False,
                     "weekend_block_entry": True,
                     "weekend_should_flatten": True,
                 }

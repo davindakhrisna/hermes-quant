@@ -301,6 +301,19 @@ func startPaperTrackTx(
 // RequeueDraftReplayTestsTx cancels running/passed replay tests and queues
 // fresh ones with the updated profile snapshot.
 func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	return requeueDraftReplayTestsTx(ctx, tx, now, func(ctx context.Context, q canonical.Querier, instrument, stored string) string {
+		return canonical.WorkspaceBrokerSymbol(ctx, q, instrument, stored)
+	})
+}
+
+func (g *Gateway) RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	return requeueDraftReplayTestsTx(ctx, tx, now, g.resolveWorkspaceSymbol)
+}
+
+func requeueDraftReplayTestsTx(
+	ctx context.Context, tx pgx.Tx, now time.Time,
+	resolve func(context.Context, canonical.Querier, string, string) string,
+) error {
 	rows, err := tx.Query(ctx, `
 		SELECT w.id, c.instrument, c.broker_symbol, c.timeframe
 		FROM workspaces w
@@ -330,7 +343,7 @@ func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) er
 	}
 	rows.Close()
 	for i := range drafts {
-		drafts[i].symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, drafts[i].instrument, drafts[i].symbol)
+		drafts[i].symbol = resolve(ctx, tx, drafts[i].instrument, drafts[i].symbol)
 	}
 	for _, d := range drafts {
 		if _, err := tx.Exec(ctx, `
@@ -352,6 +365,10 @@ func RequeueDraftReplayTestsTx(ctx context.Context, tx pgx.Tx, now time.Time) er
 	}
 	for _, d := range drafts {
 		if _, err := prepareReplayTestTx(ctx, tx, d.id, d.symbol, d.tf, now); err != nil {
+			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) {
+				log.Printf("gateway: replay requeue for workspace %d skipped: %v", d.id, err)
+				continue
+			}
 			return err
 		}
 	}
@@ -423,7 +440,7 @@ func (g *Gateway) EnsureActiveSlotHistoricalPaper(ctx context.Context, now time.
 		return nil
 	}
 	for i := range slots {
-		slots[i].symbol = canonical.WorkspaceBrokerSymbol(ctx, tx, slots[i].instrument, slots[i].symbol)
+		slots[i].symbol = g.resolveWorkspaceSymbol(ctx, tx, slots[i].instrument, slots[i].symbol)
 	}
 	for _, s := range slots {
 		if _, err := prepareReplayTestTx(ctx, tx, s.id, s.symbol, s.tf, now); err != nil {
