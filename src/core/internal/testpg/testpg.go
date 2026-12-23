@@ -32,6 +32,13 @@ func Open(t *testing.T) *store.Store {
 	dir := t.TempDir()
 	data := filepath.Join(dir, "data")
 	logPath := filepath.Join(dir, "postgres.log")
+	// Unix-domain socket paths are limited to ~104 bytes; CI temp roots plus
+	// long test names exceed that, so keep the socket directory short.
+	socketDir, err := os.MkdirTemp("/tmp", "hqpg-")
+	if err != nil {
+		socketDir = t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	run := func(name string, args ...string) error {
 		cmd := exec.Command(name, args...)
 		out, err := cmd.CombinedOutput()
@@ -43,13 +50,14 @@ func Open(t *testing.T) *store.Store {
 	if err := run("initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-locale", "--encoding=UTF8", "--no-sync"); err != nil {
 		t.Skipf("testpg: initdb failed: %v", err)
 	}
-	if err := run("pg_ctl", "-D", data, "-l", logPath, "-o", fmt.Sprintf("-k %s -h '' -c fsync=off -c synchronous_commit=off -c full_page_writes=off", dir), "-w", "start"); err != nil {
-		t.Fatalf("testpg: start postgres: %v", err)
+	if err := run("pg_ctl", "-D", data, "-l", logPath, "-o", fmt.Sprintf("-k %s -h '' -c fsync=off -c synchronous_commit=off -c full_page_writes=off", socketDir), "-w", "start"); err != nil {
+		logContent, _ := os.ReadFile(logPath)
+		t.Fatalf("testpg: start postgres: %v (postgres.log: %s)", err, strings.TrimSpace(string(logContent)))
 	}
 	t.Cleanup(func() {
 		_ = exec.Command("pg_ctl", "-D", data, "-m", "fast", "-w", "stop").Run()
 	})
-	dsn := fmt.Sprintf("postgres://postgres@/postgres?host=%s&sslmode=disable", dir)
+	dsn := fmt.Sprintf("postgres://postgres@/postgres?host=%s&sslmode=disable", socketDir)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	st, err := store.Open(ctx, dsn, migrationsDir(t))
