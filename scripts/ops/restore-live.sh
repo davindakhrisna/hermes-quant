@@ -49,8 +49,9 @@ DB=$("${DC[@]}" exec -T postgres sh -c "printf %s \"\$POSTGRES_DB\"")
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 STAGING="${DB}_restore_${STAMP}"
 OLD="${DB}_old_${STAMP}"
-if ((${#STAGING} > 63 || ${#OLD} > 63)); then
-	echo "restore-live: database name is too long for staging/old suffix" >&2
+FAILED="${STAGING}_failed"
+if ((${#STAGING} > 63 || ${#OLD} > 63 || ${#FAILED} > 63)); then
+	echo "restore-live: database name is too long for staging/old/rollback suffix" >&2
 	exit 1
 fi
 mkdir -p "$BACKUP_DIR"
@@ -94,14 +95,25 @@ cleanup() {
 	if ((rc != 0)); then
 		if ((swapped == 1 && old_exists == 1)); then
 			echo "restore-live: rolling back to previous database" >&2
-			psql_admin "ALTER DATABASE \"$DB\" RENAME TO \"${STAGING}_failed\"" >/dev/null 2>&1 || true
-			psql_admin "ALTER DATABASE \"$OLD\" RENAME TO \"$DB\"" >/dev/null 2>&1 || true
-			psql_admin "DROP DATABASE IF EXISTS \"${STAGING}_failed\"" >/dev/null 2>&1 || true
-			swapped=0
-			old_exists=0
+			if psql_admin "ALTER DATABASE \"$DB\" RENAME TO \"$FAILED\"" >/dev/null 2>&1; then
+				if psql_admin "ALTER DATABASE \"$OLD\" RENAME TO \"$DB\"" >/dev/null 2>&1; then
+					if ! psql_admin "DROP DATABASE IF EXISTS \"$FAILED\"" >/dev/null 2>&1; then
+						echo "restore-live: warning: rolled back but could not drop $FAILED" >&2
+					fi
+					swapped=0
+					old_exists=0
+				else
+					echo "restore-live: rollback failed: could not rename $OLD to $DB; restored copy remains in $FAILED" >&2
+				fi
+			else
+				echo "restore-live: rollback failed: could not rename $DB to $FAILED; previous database remains as $OLD" >&2
+			fi
 		elif ((old_exists == 1)); then
-			psql_admin "ALTER DATABASE \"$OLD\" RENAME TO \"$DB\"" >/dev/null 2>&1 || true
-			old_exists=0
+			if psql_admin "ALTER DATABASE \"$OLD\" RENAME TO \"$DB\"" >/dev/null 2>&1; then
+				old_exists=0
+			else
+				echo "restore-live: rollback failed: could not rename $OLD to $DB" >&2
+			fi
 		fi
 		if ((staging_exists == 1)); then
 			psql_admin "DROP DATABASE IF EXISTS \"$STAGING\"" >/dev/null 2>&1 || true

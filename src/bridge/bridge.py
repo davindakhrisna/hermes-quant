@@ -60,6 +60,44 @@ OPERATION_ID_HEADER = "X-Operation-Id"
 DONE_RETCODE = 10009
 FILLED_RETCODES = (DONE_RETCODE,)
 PENDING_RETCODES = (10008, 10010)
+DEFINITE_REJECT_RETCODES = frozenset(
+    {
+        10004,
+        10006,
+        10007,
+        10013,
+        10014,
+        10015,
+        10016,
+        10017,
+        10018,
+        10019,
+        10020,
+        10021,
+        10022,
+        10023,
+        10024,
+        10025,
+        10026,
+        10027,
+        10028,
+        10029,
+        10030,
+        10032,
+        10033,
+        10034,
+        10035,
+        10036,
+        10038,
+        10039,
+        10040,
+        10041,
+        10042,
+        10043,
+        10044,
+        10045,
+    }
+)
 EXIT_DEAL_ENTRIES = (1, 2, 3)
 MUTATION_PATHS = ("/order", "/close", "/modify")
 
@@ -886,8 +924,14 @@ def order_payload(client: MetaTrader5, body: dict) -> dict:
             comment=comment,
         )
     if retcode != DONE_RETCODE:
-        raise BrokerRejected(
-            f"order rejected retcode={retcode} comment={comment}",
+        if retcode in DEFINITE_REJECT_RETCODES:
+            raise BrokerRejected(
+                f"order rejected retcode={retcode} comment={comment}",
+                retcode=retcode,
+                comment=comment,
+            )
+        raise AmbiguousExecution(
+            f"order ambiguous retcode={retcode} comment={comment}",
             retcode=retcode,
             comment=comment,
         )
@@ -1050,8 +1094,14 @@ def close_payload(client: MetaTrader5, body: dict) -> dict:
             comment=comment,
         )
     if retcode != DONE_RETCODE:
-        raise BrokerRejected(
-            f"close rejected retcode={retcode} comment={comment}",
+        if retcode in DEFINITE_REJECT_RETCODES:
+            raise BrokerRejected(
+                f"close rejected retcode={retcode} comment={comment}",
+                retcode=retcode,
+                comment=comment,
+            )
+        raise AmbiguousExecution(
+            f"close ambiguous retcode={retcode} comment={comment}",
             retcode=retcode,
             comment=comment,
         )
@@ -1161,8 +1211,14 @@ def modify_payload(client: MetaTrader5, body: dict) -> dict:
             comment=comment,
         )
     if retcode != DONE_RETCODE:
-        raise BrokerRejected(
-            f"modify rejected retcode={retcode} comment={comment}",
+        if retcode in DEFINITE_REJECT_RETCODES:
+            raise BrokerRejected(
+                f"modify rejected retcode={retcode} comment={comment}",
+                retcode=retcode,
+                comment=comment,
+            )
+        raise AmbiguousExecution(
+            f"modify ambiguous retcode={retcode} comment={comment}",
             retcode=retcode,
             comment=comment,
         )

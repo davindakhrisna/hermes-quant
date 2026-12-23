@@ -630,6 +630,20 @@ class RetcodeContractTests(unittest.TestCase):
             bridge.order_payload(client, _order_body())
         self.assertIn("10010", str(ctx.exception))
 
+        for retcode in (10011, 10012, 10031, 10099):
+            with self.subTest(ambiguous_retcode=retcode):
+                client = FakeClient()
+                client.order_send = lambda request, rc=retcode: SimpleNamespace(
+                    retcode=rc,
+                    order=0,
+                    price=0.0,
+                    comment=f"unknown outcome {rc}",
+                )
+                with self.assertRaises(bridge.AmbiguousExecution) as ctx:
+                    bridge.order_payload(client, _order_body())
+                self.assertIn(str(retcode), str(ctx.exception))
+                self.assertNotIsInstance(ctx.exception, bridge.BrokerRejected)
+
     def test_order_done_requires_ticket_price_and_volume_evidence(self) -> None:
         client = FakeClient()
         client.order_send = lambda _request: SimpleNamespace(
@@ -671,6 +685,18 @@ class RetcodeContractTests(unittest.TestCase):
         )
         with self.assertRaises(bridge.AmbiguousExecution):
             bridge.close_payload(client, {"ticket": 42})
+        for retcode in (10011, 10012, 10031):
+            with self.subTest(ambiguous_retcode=retcode):
+                client = FakeClient()
+                client.order_send = lambda request, rc=retcode: SimpleNamespace(
+                    retcode=rc,
+                    order=0,
+                    price=0.0,
+                    comment=f"unknown close outcome {rc}",
+                )
+                with self.assertRaises(bridge.AmbiguousExecution) as ctx:
+                    bridge.close_payload(client, {"ticket": 42})
+                self.assertNotIsInstance(ctx.exception, bridge.BrokerRejected)
 
     def test_modify_non_done_retcodes_reject_or_ambiguous(self) -> None:
         for retcode in (10014, 10016, 10018, 10006):
@@ -693,6 +719,18 @@ class RetcodeContractTests(unittest.TestCase):
         )
         with self.assertRaises(bridge.AmbiguousExecution):
             bridge.modify_payload(client, {"ticket": 42, "sl": 90000.0})
+        for retcode in (10011, 10012, 10031):
+            with self.subTest(ambiguous_retcode=retcode):
+                client = FakeClient()
+                client.order_send = lambda request, rc=retcode: SimpleNamespace(
+                    retcode=rc,
+                    order=0,
+                    price=0.0,
+                    comment=f"unknown modify outcome {rc}",
+                )
+                with self.assertRaises(bridge.AmbiguousExecution) as ctx:
+                    bridge.modify_payload(client, {"ticket": 42, "sl": 90000.0})
+                self.assertNotIsInstance(ctx.exception, bridge.BrokerRejected)
 
     def test_close_never_invents_request_price_when_result_price_zero(self) -> None:
         client = FakeClient()

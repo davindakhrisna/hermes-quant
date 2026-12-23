@@ -15,13 +15,18 @@ FAIL_MARKER="$DEST/.backup-failed"
 IN_PROGRESS_MARKER="$DEST/.backup-in-progress"
 TMP_SQL=""
 TMP_GZ=""
+DUMP_PID=""
 
 cleanup_tmp() {
-	[ -n "$TMP_SQL" ] && rm -f "$TMP_SQL"
-	[ -n "$TMP_GZ" ] && rm -f "$TMP_GZ"
+	if [ -n "$TMP_SQL" ]; then rm -f "$TMP_SQL"; fi
+	if [ -n "$TMP_GZ" ]; then rm -f "$TMP_GZ"; fi
+	return 0
 }
 
 on_signal() {
+	if [ -n "$DUMP_PID" ]; then
+		kill "$DUMP_PID" 2>/dev/null || true
+	fi
 	cleanup_tmp
 	rm -f "$IN_PROGRESS_MARKER"
 	exit 0
@@ -56,7 +61,7 @@ if ! touch "$DEST/.write-test.$$" 2>/dev/null; then
 	echo "backup: $DEST is not writable by uid $(id -u):$(id -g); run scripts/ops/bootstrap-host.sh and check UID/GID in .env" >&2
 	exit 1
 fi
-rm -f "$DEST/.write-test.$$"
+rm -f "$DEST/.write-test.$$" "$IN_PROGRESS_MARKER"
 
 trap cleanup_tmp 0
 trap on_signal TERM INT
@@ -75,7 +80,13 @@ attempt_dump() {
 	out="$DEST/hermes-quant-$stamp.sql.gz"
 	# Dump to an uncompressed temp file first so pg_dump failures are never
 	# masked by a missing pipefail in POSIX /bin/sh.
-	if pg_dump >"$sql_tmp" && [ -s "$sql_tmp" ] && gzip -c "$sql_tmp" >"$tmp" && gzip -t "$tmp"; then
+	pg_dump >"$sql_tmp" &
+	dump_pid=$!
+	DUMP_PID="$dump_pid"
+	printf '%s\n' "$dump_pid" >"$IN_PROGRESS_MARKER"
+	if wait "$dump_pid" && [ -s "$sql_tmp" ] && gzip -c "$sql_tmp" >"$tmp" && gzip -t "$tmp"; then
+		DUMP_PID=""
+		rm -f "$IN_PROGRESS_MARKER"
 		rm -f "$sql_tmp"
 		TMP_SQL=""
 		if ! mv "$tmp" "$out"; then
@@ -89,7 +100,8 @@ attempt_dump() {
 		echo "backup: wrote $out"
 		return 0
 	fi
-	rm -f "$sql_tmp" "$tmp"
+	DUMP_PID=""
+	rm -f "$IN_PROGRESS_MARKER" "$sql_tmp" "$tmp"
 	TMP_SQL=""
 	TMP_GZ=""
 	echo "backup: dump failed integrity check" >&2
@@ -97,11 +109,8 @@ attempt_dump() {
 }
 
 while true; do
-	touch "$IN_PROGRESS_MARKER"
-	rm -f "$FAIL_MARKER"
 	if attempt_dump; then
 		prune
-		rm -f "$IN_PROGRESS_MARKER"
 		if [ "$ONCE" = "1" ]; then
 			exit 0
 		fi
@@ -112,10 +121,9 @@ while true; do
 	delay="$RETRY_SECONDS"
 	while [ "$attempt" -lt "$MAX_RETRIES" ]; do
 		sleep_for "$delay"
-		touch "$IN_PROGRESS_MARKER"
 		if attempt_dump; then
 			prune
-			rm -f "$IN_PROGRESS_MARKER" "$FAIL_MARKER"
+			rm -f "$FAIL_MARKER"
 			attempt=0
 			break
 		fi
@@ -132,7 +140,6 @@ while true; do
 		sleep_for "$INTERVAL"
 		continue
 	fi
-	rm -f "$IN_PROGRESS_MARKER"
 	printf '%s dump failed after %s attempts\n' "$(date -u +%FT%TZ)" "$MAX_RETRIES" >"$FAIL_MARKER" 2>/dev/null || true
 	if [ "$ONCE" = "1" ]; then
 		exit 1

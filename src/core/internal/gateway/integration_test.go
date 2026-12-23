@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hermes-quant/core/internal/broker"
+	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/store"
 	"hermes-quant/core/internal/testpg"
 )
@@ -316,13 +317,24 @@ func TestGatewayIntegrationPlaceIntentPostFillGuardFlattens(t *testing.T) {
 					mustExec(t, st.Pool, tc.mutateSQL)
 					return broker.Fill{Ticket: "777", Price: 100}, nil
 				},
-				close: func(_ context.Context, ticket string) (float64, error) {
+				close: func(ctx context.Context, ticket string) (float64, error) {
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) < 20*time.Second {
+						t.Errorf("emergency close deadline = %v ok=%v, want >=20s broker budget", deadline, ok)
+					}
 					closeCalls++
 					closedTicket = ticket
 					return 99, nil
 				},
 			}
 			gw := resetGW(t, st, b)
+			gw.SetPositionCosts(func(ctx context.Context, _ int64, _ int) (market.PositionCosts, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) < 20*time.Second {
+					t.Errorf("emergency close costs deadline = %v ok=%v, want >=20s broker budget", deadline, ok)
+				}
+				return market.PositionCosts{HasExit: true, Profit: 50, Commission: -1, Swap: 0}, nil
+			})
 			wsID := setupLiveWorkspace(t, st.Pool, "XAUUSD", "XAUUSDm")
 			req := IntentRequest{
 				WorkspaceID: wsID, IdemKey: "idem-race-" + tc.name, Symbol: "XAUUSDm",

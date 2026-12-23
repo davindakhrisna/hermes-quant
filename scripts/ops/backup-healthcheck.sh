@@ -9,8 +9,18 @@ if [ ! -d "$DEST" ]; then
 	echo "backup: missing $DEST" >&2
 	exit 1
 fi
-if find "$DEST" -maxdepth 1 -type f -name '.backup-in-progress' -mmin -120 2>/dev/null | grep -q .; then
-	exit 0
+if [ -f "$DEST/.backup-in-progress" ]; then
+	dump_pid=$(cat "$DEST/.backup-in-progress" 2>/dev/null || true)
+	case "$dump_pid" in
+	'' | *[!0-9]*) ;;
+	*)
+		if kill -0 "$dump_pid" 2>/dev/null &&
+			[ -r "/proc/$dump_pid/cmdline" ] &&
+			tr '\0' ' ' <"/proc/$dump_pid/cmdline" 2>/dev/null | grep -q 'pg_dump'; then
+			exit 0
+		fi
+		;;
+	esac
 fi
 if [ -e "$DEST/.backup-failed" ]; then
 	echo "backup: last dump attempt failed" >&2

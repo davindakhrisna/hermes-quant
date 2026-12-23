@@ -107,7 +107,6 @@ start_min=$(parse_hhmm "$sess_start") || fail "workspace: invalid session_start_
 end_min=$(parse_hhmm "$sess_end") || fail "workspace: invalid session_end_utc '$sess_end'"
 now_min=$(((now % 86400) / 60))
 dow=$(date -u +%u)
-today=$(date -u +%F)
 
 in_session=0
 if ((start_min == end_min)); then
@@ -118,15 +117,67 @@ else
 	if ((now_min >= start_min || now_min < end_min)); then in_session=1; fi
 fi
 
+today=$(date -u +%F)
 history_json=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 --get \
 	--data-urlencode "symbol=$sym" --data-urlencode "timeframe=$tf" --data-urlencode "limit=5000" \
 	http://127.0.0.1:8080/api/bars 2>/dev/null) || fail "bars_history: unreachable"
-trades_weekends=$(jq -r '[.bars[].ts | strftime("%u") | tonumber] | any(. == 6)' <<<"$history_json" 2>/dev/null || true)
-case "$trades_weekends" in
-true) weekend_trader=1 ;;
-false) weekend_trader=0 ;;
-*) fail "bars_history: invalid response" ;;
+history_stats=$(jq -r --arg today "$today" '
+	[.bars[] | {
+		ts: .ts,
+		day: (.ts | strftime("%F")),
+		weekday: (.ts | strftime("%u") | tonumber),
+		minute: (((.ts | strftime("%H") | tonumber) * 60) + (.ts | strftime("%M") | tonumber))
+	}] as $bars
+	| ($bars | map(select(.weekday == 7))) as $sundays
+	| ($bars | map(select(.weekday == 5 and .day < $today))) as $fridays
+	| {
+		count: ($bars | length),
+		saturday: (($bars | map(select(.weekday == 6)) | length) > 0),
+		sunday_open: (
+			if ($sundays | length) == 0 then null
+			else
+				($sundays | max_by(.ts).day) as $day
+				| ($sundays | map(select(.day == $day)) | map(.minute) | min)
+			end
+		),
+		friday_close: (
+			if ($fridays | length) == 0 then null
+			else
+				($fridays | max_by(.ts).day) as $day
+				| ($fridays | map(select(.day == $day)) | map(.minute) | max)
+			end
+		)
+	}
+' <<<"$history_json" 2>/dev/null) || fail "bars_history: invalid response"
+bars_count=$(jq -r '.count' <<<"$history_stats")
+[[ "$bars_count" =~ ^[0-9]+$ ]] || fail "bars_history: invalid count"
+((bars_count > 0)) || fail "bars_history: no bars for $sym/$tf"
+saturday_open=$(jq -r '.saturday' <<<"$history_stats")
+case "$saturday_open" in
+true | false) ;;
+*) fail "bars_history: invalid Saturday flag" ;;
 esac
+sunday_open=$(jq -r '.sunday_open // empty' <<<"$history_stats")
+friday_close=$(jq -r '.friday_close // empty' <<<"$history_stats")
+for value in "$sunday_open" "$friday_close"; do
+	if [[ -n "$value" ]] && ! [[ "$value" =~ ^[0-9]+$ && "$value" -ge 0 && "$value" -lt 1440 ]]; then
+		fail "bars_history: invalid weekly minute '$value'"
+	fi
+done
+case "$tf" in
+M1) bar_interval=1 ;;
+M5) bar_interval=5 ;;
+M15) bar_interval=15 ;;
+M30) bar_interval=30 ;;
+H1) bar_interval=60 ;;
+H4) bar_interval=240 ;;
+D1) bar_interval=1440 ;;
+W1) bar_interval=10080 ;;
+*) bar_interval=15 ;;
+esac
+open_grace_min=$((bar_interval * 2))
+if ((open_grace_min < 15)); then open_grace_min=15; fi
+if ((open_grace_min > 120)); then open_grace_min=120; fi
 
 holiday=0
 if [[ -n "${MARKET_HOLIDAYS:-}" ]]; then
@@ -139,24 +190,32 @@ fi
 
 monday_open="${MARKET_MONDAY_OPEN_UTC:-06:00}"
 monday_open_min=$(parse_hhmm "$monday_open") || fail "config: MARKET_MONDAY_OPEN_UTC must be HH:MM"
-monday_grace=0
-if ((dow == 1 && weekend_trader == 0 && now_min < monday_open_min)); then
-	monday_grace=1
-fi
 
+closed_note=""
 if ((holiday == 1)); then
-	bar_note="market closed (holiday $today, last bar ${age}s old)"
-elif ((dow == 6 || dow == 7)) && ((weekend_trader == 0)); then
-	bar_note="market closed (weekend, last bar ${age}s old)"
-elif ((monday_grace == 1)); then
-	bar_note="market opening (Monday before ${monday_open} UTC, last bar ${age}s old)"
+	closed_note="market closed (holiday $today, last bar ${age}s old)"
+elif ((dow == 6)) && [[ "$saturday_open" == "false" ]]; then
+	closed_note="market closed (weekend, last bar ${age}s old)"
+elif ((dow == 7)); then
+	if [[ -z "$sunday_open" ]]; then
+		closed_note="market closed (weekend, last bar ${age}s old)"
+	elif ((now_min < sunday_open + open_grace_min)); then
+		closed_note="market closed (before Sunday open, last bar ${age}s old)"
+	fi
+elif ((dow == 5)) && [[ -n "$friday_close" ]] && ((now_min > friday_close)); then
+	closed_note="market closed (after Friday close, last bar ${age}s old)"
+elif ((dow == 1)) && [[ "$saturday_open" == "false" && -z "$sunday_open" ]] &&
+	((now_min < monday_open_min + open_grace_min)); then
+	closed_note="market opening (Monday before ${monday_open} UTC, last bar ${age}s old)"
 elif ((in_session == 0)); then
-	bar_note="market closed (outside session ${sess_start}-${sess_end} UTC, last bar ${age}s old)"
+	closed_note="market closed (outside session ${sess_start}-${sess_end} UTC, last bar ${age}s old)"
+fi
+if [[ -n "$closed_note" ]]; then
+	bar_note="$closed_note"
 else
 	((age <= MAX_BAR_AGE)) || fail "bar_stale: last bar is ${age}s old (limit ${MAX_BAR_AGE}s)"
 	bar_note="last bar ${age}s old"
 fi
-
 connections=$(jq -r '.db_connections // 0' <<<"$metrics")
 [[ "$connections" =~ ^[0-9]+$ ]] || fail "core_metrics: invalid db_connections"
 ((connections <= 80)) || fail "db_connections: ${connections} exceeds 80"

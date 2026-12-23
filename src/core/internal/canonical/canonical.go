@@ -228,11 +228,19 @@ func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) err
 		}
 	}
 	if len(failures) > 0 {
-		msg := strings.Join(failures, ", ")
-		log.Printf("canonical: unresolved broker symbols: %s", msg)
-		return fmt.Errorf("canonical: unresolved broker symbols: %s", msg)
+		err := &UnresolvedError{Failures: failures}
+		log.Printf("%s", err.Error())
+		return err
 	}
 	return nil
+}
+
+type UnresolvedError struct {
+	Failures []string
+}
+
+func (e *UnresolvedError) Error() string {
+	return "canonical: unresolved broker symbols: " + strings.Join(e.Failures, ", ")
 }
 
 func normalizeCanonicalName(value string) (string, error) {

@@ -261,6 +261,11 @@ func (s *Server) setCanonicalSymbol(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.BrokerSymbol) == "" {
 		if err := canonical.ClearManual(r.Context(), s.pool, s.market, name); err != nil {
+			var unresolved *canonical.UnresolvedError
+			if errors.As(err, &unresolved) {
+				s.writeCanonicalSymbols(w, r, unresolved.Failures)
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}

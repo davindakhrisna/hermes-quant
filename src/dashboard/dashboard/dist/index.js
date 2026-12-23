@@ -2844,12 +2844,22 @@
 					return;
 				if (!pendingState.start("symbol-" + canonicalName)) return;
 				post("/canonical-symbols/" + canonicalName, { broker_symbol: "" })
-					.then(function () {
+					.then(function (res) {
 						pendingState.finish();
-						props.notify(
-							"Auto-detection restored for " + canonicalName + ".",
-							"ok",
-						);
+						var unresolved =
+							res && Array.isArray(res.unresolved) ? res.unresolved : [];
+						if (unresolved.length) {
+							props.notify(
+								"Auto-detection restored with unresolved symbols: " +
+									unresolved.join(", "),
+								"error",
+							);
+						} else {
+							props.notify(
+								"Auto-detection restored for " + canonicalName + ".",
+								"ok",
+							);
+						}
 						props.reload();
 					})
 					.catch(function (err) {
@@ -2889,9 +2899,21 @@
 								if (!pendingState.start("symbol-refresh")) return;
 								props.notify("Refreshing canonical symbol map...", "");
 								post("/canonical-symbols/refresh", {})
-									.then(function () {
+									.then(function (res) {
 										pendingState.finish();
-										props.notify("Canonical map refreshed.", "ok");
+										var unresolved =
+											res && Array.isArray(res.unresolved)
+												? res.unresolved
+												: [];
+										if (unresolved.length) {
+											props.notify(
+												"Canonical map refreshed with unresolved symbols: " +
+													unresolved.join(", "),
+												"error",
+											);
+										} else {
+											props.notify("Canonical map refreshed.", "ok");
+										}
 										props.reload();
 									})
 									.catch(function (err) {

@@ -17,7 +17,7 @@ func (g *Gateway) UpdateTradeWindow(ctx context.Context, id int64, start, end st
 	start = strings.TrimSpace(start)
 	end = strings.TrimSpace(end)
 	if start == "" || end == "" {
-		return WorkspaceConfig{}, errors.New("gateway: session_start_utc and session_end_utc are required")
+		return WorkspaceConfig{}, fmt.Errorf("%w: session_start_utc and session_end_utc are required", ErrInvalidRequest)
 	}
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {

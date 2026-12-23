@@ -36,7 +36,10 @@ var (
 	ErrGateNotPassed    = errors.New("gateway: workspace gate is not passed")
 	ErrIntentNotUnknown = errors.New("gateway: intent state is not unknown")
 	ErrInvalidConfig    = errors.New("gateway: invalid workspace config")
+	ErrInvalidRequest   = errors.New("gateway: invalid request")
 )
+
+const brokerCallTimeout = 30 * time.Second
 
 // ResolveUnknownIntent is an explicit human-confirmed reconciliation for an
 // intent whose broker call timed out. It only clears intents with no fills and
@@ -44,7 +47,7 @@ var (
 func (g *Gateway) ResolveUnknownIntent(ctx context.Context, id int64, note string) error {
 	note = strings.TrimSpace(note)
 	if note == "" {
-		return errors.New("gateway: resolution note is required")
+		return fmt.Errorf("%w: resolution note is required", ErrInvalidRequest)
 	}
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {
@@ -460,7 +463,7 @@ func (g *Gateway) CloneWorkspace(ctx context.Context, sourceID int64, name, crea
 
 func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg WorkspaceConfig, createdBy string, cloneOf *int64) (int64, error) {
 	if name == "" || createdBy == "" {
-		return 0, errors.New("gateway: name and created_by are required")
+		return 0, fmt.Errorf("%w: name and created_by are required", ErrInvalidRequest)
 	}
 	cfg.BrokerSymbol = g.resolveWorkspaceSymbol(ctx, g.pool, cfg.Instrument, cfg.BrokerSymbol)
 	if err := cfg.Validate(); err != nil {
@@ -474,7 +477,7 @@ func (g *Gateway) createWorkspace(ctx context.Context, name string, cfg Workspac
 		return 0, fmt.Errorf("gateway: load daily drawdown ceiling: %w", err)
 	}
 	if ceiling > 0 && cfg.DailyDDPct > ceiling {
-		return 0, fmt.Errorf("gateway: daily_dd_pct %.2f%% exceeds the account ceiling %.2f%%", cfg.DailyDDPct, ceiling)
+		return 0, fmt.Errorf("%w: daily_dd_pct %.2f%% exceeds the account ceiling %.2f%%", ErrInvalidConfig, cfg.DailyDDPct, ceiling)
 	}
 	if cfg.Params == nil {
 		cfg.Params = map[string]any{}
@@ -658,10 +661,10 @@ func (g *Gateway) Activate(ctx context.Context, id int64) error {
 
 func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentResult, error) {
 	if req.IdemKey == "" {
-		return IntentResult{}, errors.New("gateway: idem_key is required")
+		return IntentResult{}, fmt.Errorf("%w: idem_key is required", ErrInvalidRequest)
 	}
 	if req.Symbol == "" || (req.Side != "buy" && req.Side != "sell") || req.Volume <= 0 {
-		return IntentResult{}, errors.New("gateway: symbol, side and volume are required")
+		return IntentResult{}, fmt.Errorf("%w: symbol, side and volume are required", ErrInvalidRequest)
 	}
 
 	tx, err := g.pool.Begin(ctx)
@@ -793,7 +796,7 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		return IntentResult{}, err
 	}
 
-	brokerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	brokerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), brokerCallTimeout)
 	defer cancel()
 	fill, placeErr := g.broker.Place(brokerCtx, broker.Order{Symbol: req.Symbol, Side: req.Side, Volume: req.Volume, SL: req.SL, TP: req.TP})
 
@@ -889,7 +892,9 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 		if !canClose {
 			closeErr = errors.New("broker does not support emergency close")
 		} else {
-			closePrice, closeErr = closer.Close(postCtx, fill.Ticket)
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), brokerCallTimeout)
+			closePrice, closeErr = closer.Close(closeCtx, fill.Ticket)
+			closeCancel()
 		}
 		if closeErr != nil {
 			finalReason := fmt.Sprintf("%s; emergency close failed: %v", guardReason, closeErr)
@@ -916,7 +921,9 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 				}
 				return IntentResult{IntentID: intentID, State: "filled", Reason: finalReason, Ticket: fill.Ticket, Price: closePrice}, nil
 			}
-			costs, cerr := g.positionCosts(postCtx, ticketID, 7)
+			costCtx, costCancel := context.WithTimeout(context.WithoutCancel(ctx), brokerCallTimeout)
+			costs, cerr := g.positionCosts(costCtx, ticketID, 7)
+			costCancel()
 			if cerr != nil || !costs.HasExit {
 				if cerr == nil {
 					cerr = errors.New("closing deal not found")

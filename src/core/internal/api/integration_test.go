@@ -243,3 +243,97 @@ func TestResumeRejectsCallerControlledSourceWithoutChangingHalt(t *testing.T) {
 		t.Fatal("admin resume did not clear halt")
 	}
 }
+
+func TestCanonicalRefreshReturnsPartialResultsAfterCommit(t *testing.T) {
+	st := testpg.Open(t)
+	testpg.Reset(t, st)
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	ctx := context.Background()
+	if _, err := st.Pool.Exec(ctx, `
+		INSERT INTO canonical_symbols (canonical, broker_symbol, manual)
+		VALUES ('BTCUSD', 'BTCUSDm', false), ('USTEC', 'USTECm', false), ('XAUUSD', 'XAUUSDm', false)`); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/symbols":
+			_, _ = w.Write([]byte(`{"symbols":[{"name":"XAUUSDm","description":"Gold vs US Dollar"}]}`))
+		case "/symbol":
+			if r.URL.Query().Get("name") != "XAUUSDm" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(`{"name":"XAUUSDm","description":"Gold vs US Dollar","contract_size":100,"tick_size":0.01,"tick_value":1,"volume_min":0.01,"volume_max":100,"volume_step":0.01,"digits":2}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	h := New(gateway.New(st.Pool, broker.NewFake(100)), st.Pool, market.New(srv.URL), nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/canonical-symbols/refresh", bytes.NewBufferString(`{}`))
+	req.Header.Set("X-Admin-Token", "secret-human-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial refresh status = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Symbols    []map[string]any `json:"symbols"`
+		Unresolved []string         `json:"unresolved"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Symbols) != 3 || len(body.Unresolved) != 2 {
+		t.Fatalf("partial refresh payload = %+v, want 3 symbols and 2 unresolved", body)
+	}
+}
+
+func TestCanonicalClearManualReturnsPartialResultsAfterCommit(t *testing.T) {
+	st := testpg.Open(t)
+	testpg.Reset(t, st)
+	t.Setenv("CORE_ADMIN_TOKEN", "secret-human-token")
+	ctx := context.Background()
+	if _, err := st.Pool.Exec(ctx, `
+		INSERT INTO canonical_symbols (canonical, broker_symbol, manual)
+		VALUES ('BTCUSD', 'BTCUSDm', false), ('USTEC', 'USTECm', false), ('XAUUSD', 'XAUUSDm', true)`); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/symbols":
+			_, _ = w.Write([]byte(`{"symbols":[{"name":"XAUUSDm","description":"Gold vs US Dollar"}]}`))
+		case "/symbol":
+			_, _ = w.Write([]byte(`{"name":"XAUUSDm","description":"Gold vs US Dollar","contract_size":100,"tick_size":0.01,"tick_value":1,"volume_min":0.01,"volume_max":100,"volume_step":0.01,"digits":2}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	h := New(gateway.New(st.Pool, broker.NewFake(100)), st.Pool, market.New(srv.URL), nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/canonical-symbols/XAUUSD", bytes.NewBufferString(`{"broker_symbol":""}`))
+	req.Header.Set("X-Admin-Token", "secret-human-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear manual status = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Unresolved []string `json:"unresolved"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Unresolved) != 2 {
+		t.Fatalf("clear manual unresolved = %v, want 2 entries", body.Unresolved)
+	}
+	var manual bool
+	if err := st.Pool.QueryRow(ctx, `SELECT manual FROM canonical_symbols WHERE canonical = 'XAUUSD'`).Scan(&manual); err != nil {
+		t.Fatal(err)
+	}
+	if manual {
+		t.Fatal("manual flag still true after ClearManual succeeded")
+	}
+}

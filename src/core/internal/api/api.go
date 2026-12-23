@@ -184,11 +184,19 @@ func statusFor(err error) int {
 		errors.Is(err, gateway.ErrGateNotPassed),
 		errors.Is(err, gateway.ErrWorkspaceStatus):
 		return http.StatusConflict
-	case errors.Is(err, gateway.ErrInvalidConfig):
+	case errors.Is(err, gateway.ErrInvalidConfig),
+		errors.Is(err, gateway.ErrInvalidRequest):
 		return http.StatusBadRequest
 	default:
 		return http.StatusServiceUnavailable
 	}
+}
+
+func brokerRequestStatus(err error) int {
+	if market.IsRejectedError(err) {
+		return http.StatusBadRequest
+	}
+	return http.StatusServiceUnavailable
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
@@ -789,7 +797,7 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 	}
 	tick, err := s.market.Price(r.Context(), symbol)
 	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
+		writeErr(w, brokerRequestStatus(err), err)
 		return
 	}
 	if err := checkQuote(tick, time.Now().UTC(), defaultQuoteMaxAge); err != nil {
@@ -1360,16 +1368,20 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if strings.TrimSpace(req.Symbol) == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("api: symbol is required"))
+		return
+	}
 	resolvedSymbol, err := s.resolveSymbol(r.Context(), req.Symbol)
 	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
+		writeErr(w, brokerRequestStatus(err), err)
 		return
 	}
 	req.Symbol = resolvedSymbol
 	if s.market != nil {
 		info, err := s.market.Symbol(r.Context(), req.Symbol)
 		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, err)
+			writeErr(w, brokerRequestStatus(err), err)
 			return
 		}
 		if req.SL <= 0 {
@@ -1383,7 +1395,7 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 		}
 		tick, err := s.market.Price(r.Context(), req.Symbol)
 		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, err)
+			writeErr(w, brokerRequestStatus(err), err)
 			return
 		}
 		if err := checkQuote(tick, time.Now().UTC(), defaultQuoteMaxAge); err != nil {

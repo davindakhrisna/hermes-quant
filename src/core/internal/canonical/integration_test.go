@@ -2,6 +2,7 @@ package canonical
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,6 +40,10 @@ func TestRefreshSurfacesUnresolvedSymbolsAndPausesWorkspaces(t *testing.T) {
 	err := Refresh(ctx, st.Pool, market.New(srv.URL))
 	if err == nil || !strings.Contains(err.Error(), "USTEC") || !strings.Contains(err.Error(), "BTCUSD") {
 		t.Fatalf("Refresh error = %v, want surfaced unresolved symbols", err)
+	}
+	var unresolved *UnresolvedError
+	if !errors.As(err, &unresolved) || len(unresolved.Failures) != 2 {
+		t.Fatalf("Refresh error type = %T %v, want UnresolvedError with 2 failures", err, err)
 	}
 	var pausedAt *string
 	var pauseReason string
