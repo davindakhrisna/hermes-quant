@@ -752,3 +752,40 @@ func TestGatewayIntegrationRequeueReusesClosedWindow(t *testing.T) {
 		t.Fatalf("requeue advanced replay cursor to %s, want unchanged", cursorTS)
 	}
 }
+
+func TestPrepareReplayTestRejectsExhaustedRunwayAndStateIncludesAllowLive(t *testing.T) {
+	st := testpg.Open(t)
+	testpg.Reset(t, st)
+	ctx := context.Background()
+	gw := New(st.Pool, broker.NewFake(100))
+	if err := gw.SeedAccount(ctx, 10000, "hedging"); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, st.Pool, `UPDATE account_guardrails SET allow_live = true WHERE account_id = 1`)
+	state, err := gw.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.AllowLive {
+		t.Fatal("Gateway.State() did not include allow_live=true")
+	}
+
+	now := time.Now().UTC().Truncate(time.Minute)
+	seedReplayCursor(t, st.Pool, "XAUUSDm", "M15", nil)
+	mustExec(t, st.Pool, `UPDATE replay_cursors SET replay_cursor_ts = $1 WHERE symbol = 'XAUUSDm' AND timeframe = 'M15'`, now.Add(-60*24*time.Hour))
+	var wsID int64
+	if err := st.Pool.QueryRow(ctx, `
+		INSERT INTO workspaces (name, status, config_hash, created_by, instrument)
+		VALUES ('xau-exhausted', 'draft', 'hash-exhausted', 'test', 'XAUUSD') RETURNING id`).Scan(&wsID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = prepareReplayTestTx(ctx, tx, wsID, "XAUUSDm", "M15", now)
+	_ = tx.Rollback(ctx)
+	if !errors.Is(err, ErrReplayRunwayExhausted) {
+		t.Fatalf("prepareReplayTestTx with 60d runway = %v, want ErrReplayRunwayExhausted", err)
+	}
+}

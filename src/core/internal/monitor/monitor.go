@@ -100,6 +100,27 @@ func (m *Monitor) CheckOnce(ctx context.Context) error {
 
 	var reconcileErr error
 	if untracked := account.UntrackedBrokerTickets(brokerPositions, tracked); len(untracked) > 0 {
+		untrackedSet := make(map[string]bool, len(untracked))
+		for _, t := range untracked {
+			untrackedSet[t] = true
+		}
+		for _, pos := range brokerPositions {
+			ticketStr := strconv.FormatInt(pos.Ticket, 10)
+			if !untrackedSet[ticketStr] {
+				continue
+			}
+			matched, rerr := m.gw.ReconcileLateFill(ctx, pos, m.market.Symbol)
+			if rerr != nil {
+				log.Printf("monitor: late-fill reconcile %s failed: %v", ticketStr, rerr)
+				continue
+			}
+			if matched {
+				log.Printf("monitor: auto-reconciled late broker fill %s (%s)", ticketStr, pos.Symbol)
+				tracked = append(tracked, ticketStr)
+			}
+		}
+	}
+	if untracked := account.UntrackedBrokerTickets(brokerPositions, tracked); len(untracked) > 0 {
 		reason := fmt.Sprintf("broker position(s) absent from ledger: %s", strings.Join(untracked, ", "))
 		log.Printf("monitor: %s", reason)
 		if herr := account.HaltNow(ctx, m.pool, reason, "monitor-reconcile"); herr != nil {

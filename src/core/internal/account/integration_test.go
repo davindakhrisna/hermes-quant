@@ -164,4 +164,68 @@ func TestSyncOnceIntegration(t *testing.T) {
 			t.Fatalf("owner resume did not clear halt: halted=%v err=%v", halted, err)
 		}
 	})
+	t.Run("HaltNow enqueues single idempotent halt notification in full mode", func(t *testing.T) {
+		testpg.Reset(t, st)
+		seedSyncAccount(t, st.Pool)
+		if _, err := st.Pool.Exec(ctx, `UPDATE account_guardrails SET execution_mode = 'full' WHERE account_id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		if err := HaltNow(ctx, st.Pool, "broker position absent: 123", "monitor-reconcile"); err != nil {
+			t.Fatalf("first HaltNow: %v", err)
+		}
+		if err := HaltNow(ctx, st.Pool, "broker position absent: 123", "monitor-reconcile"); err != nil {
+			t.Fatalf("second HaltNow: %v", err)
+		}
+		var count int
+		if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE kind = 'halt'`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("halt notifications = %d, want 1 (idempotent)", count)
+		}
+	})
+	t.Run("SyncOnce records halt-close reason and updates broker name from server", func(t *testing.T) {
+		testpg.Reset(t, st)
+		seedSyncAccount(t, st.Pool)
+		if _, err := st.Pool.Exec(ctx, `UPDATE accounts SET broker_server = 'FundedNext-Server', flow_cursor_ticket = 7, halted = true WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Pool.Exec(ctx, `INSERT INTO halts (reason, source) VALUES ('untracked', 'monitor-reconcile')`); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/account":
+				_, _ = w.Write([]byte(`{"login":123,"server":"FundedNext-Server","currency":"USD","balance":10000,"equity":10000,"margin":0,"margin_free":10000,"leverage":100}`))
+			case "/positions":
+				_, _ = w.Write([]byte(`{"positions":[{"ticket":777,"symbol":"NDX100","type":1,"volume":0.05,"price_open":27972.17,"sl":28054.17,"tp":27811.38,"profit":2.82}]}`))
+			case "/close":
+				_, _ = w.Write([]byte(`{"price":27966.53,"retcode":10009}`))
+			case "/deals":
+				_, _ = w.Write([]byte(`{"deals":[{"ticket":1,"order":1,"position":777,"symbol":"NDX100","type":0,"entry":1,"volume":0.05,"price":27966.53,"profit":2.82,"commission":0,"swap":0,"time":1798112918}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		var gotTicket, gotReason string
+		s := New(st.Pool, market.New(srv.URL), 20)
+		s.SetCloseRecorder(func(_ context.Context, ticket string, _ float64, reason string, _ market.PositionCosts) error {
+			gotTicket = ticket
+			gotReason = reason
+			return nil
+		})
+		_ = s.SyncOnce(ctx)
+		if gotTicket != "777" || gotReason != "halt:monitor-reconcile" {
+			t.Fatalf("close recorder got ticket=%q reason=%q, want 777 / halt:monitor-reconcile", gotTicket, gotReason)
+		}
+		var brokerName string
+		if err := st.Pool.QueryRow(ctx, `SELECT broker FROM accounts WHERE id = 1`).Scan(&brokerName); err != nil {
+			t.Fatal(err)
+		}
+		if brokerName != "fundednext" {
+			t.Fatalf("accounts.broker = %q, want fundednext", brokerName)
+		}
+	})
 }

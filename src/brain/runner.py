@@ -692,10 +692,21 @@ def main(
                             flush=True,
                         )
                     elif pending.get("pending"):
-                        print(
-                            "runner: rsi pending (live workspace already paused)",
-                            flush=True,
-                        )
+                        if pending.get("failed_replay_test_id"):
+                            print(
+                                f"runner: rsi pending (historical replay test #{pending.get('failed_replay_test_id')} failed; awaiting optimizer)",
+                                flush=True,
+                            )
+                        elif packet_workspace.get("paused"):
+                            print(
+                                "runner: rsi pending (live workspace already paused)",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"runner: rsi pending (workspace={pending_id})",
+                                flush=True,
+                            )
                     elif pending.get("warning"):
                         print(
                             f"runner: rsi warning ({pending.get('warning_reasons')})",
@@ -1003,6 +1014,19 @@ def main(
                                         f"runner: intent unknown/ambiguous bar={last_ts} reason={reason or 'unspecified'}; reconciliation required, skipping same-bar retry",
                                         flush=True,
                                     )
+                                    enqueue_whatsapp_notification(
+                                        "intent_unknown",
+                                        f"[ORDER AMBIGUOUS] {intent['side'].upper()} {workspace['symbol']} {intent['volume']} lot (bar={last_ts})\n"
+                                        f"Reason: {reason or 'broker confirmation timed out'}\n"
+                                        "Auto-reconciliation will adopt a late fill; otherwise verify in MT5 and resolve in the dashboard.",
+                                        workspace.get("id"),
+                                        {
+                                            "bar_ts": last_ts,
+                                            "reason": reason,
+                                            "side": intent["side"],
+                                            "volume": intent["volume"],
+                                        },
+                                    )
                                     last_acted = last_ts
                                 else:
                                     print(
@@ -1025,6 +1049,20 @@ def main(
                                     f"runner: intent unknown/ambiguous ({code}) bar={last_ts} reason={reason or 'unspecified'}; reconciliation required, skipping same-bar retry",
                                     flush=True,
                                 )
+                                enqueue_whatsapp_notification(
+                                    "intent_unknown",
+                                    f"[ORDER AMBIGUOUS ({code})] {intent['side'].upper()} {workspace['symbol']} {intent['volume']} lot (bar={last_ts})\n"
+                                    f"Reason: {reason or 'broker confirmation timed out'}\n"
+                                    "Auto-reconciliation will adopt a late fill; otherwise verify in MT5 and resolve in the dashboard.",
+                                    workspace.get("id"),
+                                    {
+                                        "bar_ts": last_ts,
+                                        "code": code,
+                                        "reason": reason,
+                                        "side": intent["side"],
+                                        "volume": intent["volume"],
+                                    },
+                                )
                                 last_acted = last_ts
                             elif 400 <= code < 500:
                                 print(
@@ -1042,7 +1080,11 @@ def main(
                 and not workspace.get("paused")
                 and not daily_cap_reached
                 and execution_mode in ("assist", "full")
-                and current.get("allow_live")
+                and (
+                    guardrails.get("allow_live")
+                    if "allow_live" in guardrails
+                    else current.get("allow_live")
+                )
                 and not current.get("halted")
                 and current.get("open_positions", 0) == 0
             ):

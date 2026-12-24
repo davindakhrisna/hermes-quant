@@ -130,8 +130,9 @@ func evaluateWorkspaceGate(ctx context.Context, q gateQuerier, workspaceID int64
 }
 
 var (
-	ErrReplayBusy          = errors.New("gateway: a replay test is already running for this symbol/timeframe")
-	ErrReplayCursorMissing = errors.New("gateway: replay cursor missing; run replay backfill first")
+	ErrReplayBusy            = errors.New("gateway: a replay test is already running for this symbol/timeframe")
+	ErrReplayCursorMissing   = errors.New("gateway: replay cursor missing; run replay backfill first")
+	ErrReplayRunwayExhausted = errors.New("gateway: replay cursor has insufficient historical runway before now")
 )
 
 // ReplayProfile is the immutable account-profile snapshot captured when a
@@ -246,6 +247,9 @@ func prepareReplayTestTx(
 	}
 	if active != nil {
 		return 0, ErrReplayBusy
+	}
+	if cursor.Add(ReplayWindowDuration).After(now.Add(5 * time.Minute)) {
+		return 0, fmt.Errorf("%w for %s/%s (cursor=%s)", ErrReplayRunwayExhausted, symbol, timeframe, cursor.UTC().Format(time.RFC3339))
 	}
 	testID, err := insertReplayTestTx(ctx, tx, workspaceID, cursor, cursor.Add(ReplayWindowDuration), now)
 	if err != nil {
@@ -426,7 +430,7 @@ func requeueDraftReplayTestsTx(
 			return err
 		}
 		if _, err := prepareReplayTestTx(ctx, tx, d.id, d.symbol, d.tf, now); err != nil {
-			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) {
+			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) || errors.Is(err, ErrReplayRunwayExhausted) {
 				log.Printf("gateway: replay requeue for workspace %d skipped: %v", d.id, err)
 				continue
 			}
@@ -505,7 +509,7 @@ func (g *Gateway) EnsureActiveSlotHistoricalPaper(ctx context.Context, now time.
 	}
 	for _, s := range slots {
 		if _, err := prepareReplayTestTx(ctx, tx, s.id, s.symbol, s.tf, now); err != nil {
-			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) {
+			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) || errors.Is(err, ErrReplayRunwayExhausted) {
 				log.Printf("gateway: historical paper for workspace %d skipped: %v", s.id, err)
 				continue
 			}

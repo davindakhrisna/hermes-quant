@@ -222,7 +222,7 @@ TOOL_SPECS = [
                 "properties": {
                     "symbol": {
                         "type": "string",
-                        "description": "Broker symbol, e.g. BTCUSDm",
+                        "description": "Broker symbol from /api/canonical-symbols (e.g. NDX100, XAUUSD, BTCUSD)",
                     },
                     "timeframe": {"type": "string", "enum": ALL_TIMEFRAMES},
                     "limit": {"type": "integer", "minimum": 50, "maximum": 500},

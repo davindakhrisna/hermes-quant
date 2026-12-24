@@ -195,6 +195,9 @@ def current_vsi_regime(client) -> tuple[str, str]:
         return "", "normal"
 
 
+_INGESTED_FOMC_CARDS: set[str] = set()
+
+
 def publish_macro_snapshots(
     client,
     prev_fomc: dict | None = None,
@@ -225,48 +228,57 @@ def publish_macro_snapshots(
         print(f"news: headlines unavailable ({exc})", flush=True)
 
     if fomc and fomc.get("available"):
-        try:
-            day_key = now.strftime("%Y-%m-%d")
-            card = KnowledgeCard(
-                card_id=make_card_id(
-                    "fomc", f"{fomc.get('event_title', '')}:{day_key}"
-                ),
-                card_type="macro_event",
-                title=f"Polymarket FOMC odds: {fomc.get('event_title', 'next meeting')}",
-                summary=(
-                    f"Implied hold={fomc.get('hold_prob', 0):.2f}, "
-                    f"dovish={fomc.get('dovish_prob', 0):.2f}, "
-                    f"hawkish={fomc.get('hawkish_prob', 0):.2f}, "
-                    f"rate_tilt={fomc.get('rate_tilt', 0):+.2f}"
-                ),
-                tickers=["BTCUSD", "USTEC", "XAUUSD", "USD"],
-                tags=["macro/fomc", "macro/liquidity"],
-                source_url="https://gamma-api.polymarket.com/events",
-                source_grade="A",
-                verdict="supported",
-                core_claims=[f"FOMC rate tilt {fomc.get('rate_tilt', 0):+.2f}"],
-                fact_check={
-                    "verified": [
-                        f"Polymarket Gamma observed {fomc.get('observed_at', '')}"
+        day_key = now.strftime("%Y-%m-%d")
+        fomc_card_id = make_card_id("fomc", f"{fomc.get('event_title', '')}:{day_key}")
+        if fomc_card_id in _INGESTED_FOMC_CARDS:
+            evidence_ids.append(fomc_card_id)
+        else:
+            try:
+                card = KnowledgeCard(
+                    card_id=fomc_card_id,
+                    card_type="macro_event",
+                    title=f"Polymarket FOMC odds: {fomc.get('event_title', 'next meeting')}",
+                    summary=(
+                        f"Implied hold={fomc.get('hold_prob', 0):.2f}, "
+                        f"dovish={fomc.get('dovish_prob', 0):.2f}, "
+                        f"hawkish={fomc.get('hawkish_prob', 0):.2f}, "
+                        f"rate_tilt={fomc.get('rate_tilt', 0):+.2f}"
+                    ),
+                    tickers=["BTCUSD", "USTEC", "XAUUSD", "USD"],
+                    tags=["macro/fomc", "macro/liquidity"],
+                    source_url="https://gamma-api.polymarket.com/events",
+                    source_grade="A",
+                    verdict="supported",
+                    core_claims=[f"FOMC rate tilt {fomc.get('rate_tilt', 0):+.2f}"],
+                    fact_check={
+                        "verified": [
+                            f"Polymarket Gamma observed {fomc.get('observed_at', '')}"
+                        ],
+                        "discrepancies": [],
+                        "unverifiable": [],
+                    },
+                    takeaways=[
+                        "Market-implied Fed rate path coordinate for USD risk assets."
                     ],
-                    "discrepancies": [],
-                    "unverifiable": [],
-                },
-                takeaways=[
-                    "Market-implied Fed rate path coordinate for USD risk assets."
-                ],
-                boundaries=[
-                    "Prediction market odds reflect pricing, not Fed commitment."
-                ],
-                published_at=now.isoformat().replace("+00:00", "Z"),
-                expires_at=datetime.fromtimestamp(now.timestamp() + 86400, tz=UTC)
-                .isoformat()
-                .replace("+00:00", "Z"),
-            )
-            HybridKnowledgeStore(client).ingest(card)
-            evidence_ids.append(card.card_id)
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
-            print(f"news: fomc card ingest skipped ({exc})", flush=True)
+                    boundaries=[
+                        "Prediction market odds reflect pricing, not Fed commitment."
+                    ],
+                    published_at=now.isoformat().replace("+00:00", "Z"),
+                    expires_at=datetime.fromtimestamp(now.timestamp() + 86400, tz=UTC)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                )
+                HybridKnowledgeStore(client).ingest(card)
+                _INGESTED_FOMC_CARDS.add(fomc_card_id)
+                evidence_ids.append(card.card_id)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 409:
+                    _INGESTED_FOMC_CARDS.add(fomc_card_id)
+                    evidence_ids.append(fomc_card_id)
+                else:
+                    print(f"news: fomc card ingest skipped ({exc})", flush=True)
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                print(f"news: fomc card ingest skipped ({exc})", flush=True)
 
     live_inst, live_vsi = current_vsi_regime(client)
     for inst in SUPPORTED_INSTRUMENTS:

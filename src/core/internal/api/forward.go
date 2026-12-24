@@ -16,6 +16,7 @@ import (
 
 	"hermes-quant/core/internal/gate"
 	"hermes-quant/core/internal/gateway"
+	"hermes-quant/core/internal/market"
 )
 
 func (s *Server) flattenAllPositions(ctx context.Context, reason string) (int, []string) {
@@ -355,15 +356,17 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ConfirmNoFill bool   `json:"confirm_no_fill"`
-		Note          string `json:"note"`
+		ConfirmNoFill       bool   `json:"confirm_no_fill"`
+		ConfirmFilledClosed bool   `json:"confirm_filled_closed"`
+		Ticket              int64  `json:"ticket"`
+		Note                string `json:"note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if !body.ConfirmNoFill {
-		writeErr(w, http.StatusBadRequest, errors.New("api: confirm_no_fill must be true after broker verification"))
+	if body.ConfirmNoFill == body.ConfirmFilledClosed {
+		writeErr(w, http.StatusBadRequest, errors.New("api: set exactly one of confirm_no_fill or confirm_filled_closed to true after broker verification"))
 		return
 	}
 	if strings.TrimSpace(body.Note) == "" {
@@ -371,7 +374,7 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.market == nil {
-		writeErr(w, http.StatusServiceUnavailable, errors.New("api: broker unavailable; cannot verify no-fill"))
+		writeErr(w, http.StatusServiceUnavailable, errors.New("api: broker unavailable; cannot verify fill state"))
 		return
 	}
 	brokerPositions, err := s.market.Positions(r.Context())
@@ -394,12 +397,13 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if age := time.Since(intentCreated); age > 90*24*time.Hour {
-		writeErr(w, http.StatusConflict, fmt.Errorf("api: intent is %s old; broker deal history cannot verify no-fill", age.Round(time.Hour)))
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: intent is %s old; broker deal history cannot verify fill state", age.Round(time.Hour)))
 		return
 	}
 	var intentData struct {
-		Symbol string `json:"symbol"`
-		Side   string `json:"side"`
+		Symbol string  `json:"symbol"`
+		Side   string  `json:"side"`
+		SL     float64 `json:"sl"`
 	}
 	if err := json.Unmarshal(intentPayload, &intentData); err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("api: invalid intent payload: %w", err))
@@ -432,6 +436,32 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, errors.New("api: intent payload has no symbol"))
 		return
 	}
+
+	recordedTickets := make(map[string]bool)
+	fillRows, err := s.pool.Query(r.Context(), `SELECT ticket FROM fills UNION SELECT ticket FROM trades`)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	for fillRows.Next() {
+		var t string
+		if err := fillRows.Scan(&t); err != nil {
+			fillRows.Close()
+			writeErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		recordedTickets[strings.TrimSpace(t)] = true
+	}
+	if err := fillRows.Err(); err != nil {
+		fillRows.Close()
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	fillRows.Close()
+
+	windowStart := intentCreated.Unix() - 120
+	windowEnd := intentCreated.Unix() + 1800
+	var matchedEntries []market.Deal
 	for _, deal := range deals {
 		if !strings.EqualFold(strings.TrimSpace(deal.Symbol), symbol) {
 			continue
@@ -439,13 +469,98 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 		if deal.Entry != 0 || deal.Type != expectedType {
 			continue
 		}
-		if deal.Time > 0 && deal.Time < intentCreated.Unix()-120 {
+		if deal.Time > 0 && (deal.Time < windowStart || deal.Time > windowEnd) {
 			continue
 		}
-		writeErr(w, http.StatusConflict, fmt.Errorf("api: broker deal #%d for %s %s exists; intent may have filled", deal.Ticket, symbol, intentData.Side))
+		posKey := strconv.FormatInt(deal.Position, 10)
+		ordKey := strconv.FormatInt(deal.Order, 10)
+		if (deal.Position > 0 && recordedTickets[posKey]) || (deal.Order > 0 && recordedTickets[ordKey]) {
+			continue
+		}
+		if body.Ticket > 0 && deal.Position != body.Ticket && deal.Order != body.Ticket && deal.Ticket != body.Ticket {
+			continue
+		}
+		matchedEntries = append(matchedEntries, deal)
+	}
+
+	if body.ConfirmNoFill {
+		if len(matchedEntries) > 0 {
+			writeErr(w, http.StatusConflict, fmt.Errorf("api: broker deal #%d for %s %s exists; intent may have filled (use confirm_filled_closed if closed)", matchedEntries[0].Ticket, symbol, intentData.Side))
+			return
+		}
+		if err := s.gw.ResolveUnknownIntent(r.Context(), id, body.Note); err != nil {
+			code := statusFor(err)
+			if errors.Is(err, gateway.ErrIntentNotUnknown) {
+				code = http.StatusConflict
+			}
+			writeErr(w, code, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"intent_id": id, "state": "rejected"})
 		return
 	}
-	if err := s.gw.ResolveUnknownIntent(r.Context(), id, body.Note); err != nil {
+
+	if len(matchedEntries) == 0 {
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: no unrecorded broker entry deal found for %s %s near intent time", symbol, intentData.Side))
+		return
+	}
+	if len(matchedEntries) > 1 {
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: %d matching broker entry deals found for %s %s; specify ticket to disambiguate", len(matchedEntries), symbol, intentData.Side))
+		return
+	}
+	entry := matchedEntries[0]
+	posTicket := entry.Position
+	if posTicket <= 0 {
+		posTicket = entry.Order
+	}
+	costs := market.AggregatePositionCosts(deals, posTicket)
+	if !costs.HasExit {
+		writeErr(w, http.StatusConflict, fmt.Errorf("api: broker position #%d has no closing deal yet", posTicket))
+		return
+	}
+	var closedAt time.Time
+	for _, deal := range deals {
+		if deal.Position == posTicket && (deal.Entry == 1 || deal.Entry == 2 || deal.Entry == 3) && deal.Time > 0 {
+			ts := time.Unix(deal.Time, 0).UTC()
+			if ts.After(closedAt) {
+				closedAt = ts
+			}
+		}
+	}
+	openedAt := intentCreated.UTC()
+	if entry.Time > 0 {
+		openedAt = time.Unix(entry.Time, 0).UTC()
+	}
+	if closedAt.IsZero() {
+		closedAt = time.Now().UTC()
+	}
+	tickSize, tickValue := 1.0, 1.0
+	if info, serr := s.market.Symbol(r.Context(), symbol); serr == nil {
+		if info.TickSize > 0 {
+			tickSize = info.TickSize
+		}
+		if info.TickValue > 0 {
+			tickValue = info.TickValue
+		}
+	}
+	res, err := s.gw.ResolveUnknownIntentAsFilledClosed(r.Context(), id, body.Note, gateway.ReconciledClosedTrade{
+		Ticket:     strconv.FormatInt(posTicket, 10),
+		Symbol:     symbol,
+		Side:       strings.ToLower(strings.TrimSpace(intentData.Side)),
+		Volume:     entry.Volume,
+		OpenPrice:  entry.Price,
+		ClosePrice: costs.ExitPrice,
+		InitialSL:  intentData.SL,
+		TickSize:   tickSize,
+		TickValue:  tickValue,
+		Profit:     costs.Profit,
+		Commission: costs.Commission,
+		Swap:       costs.Swap,
+		OpenedAt:   openedAt,
+		ClosedAt:   closedAt,
+		ExitReason: "reconciled-late-fill",
+	})
+	if err != nil {
 		code := statusFor(err)
 		if errors.Is(err, gateway.ErrIntentNotUnknown) {
 			code = http.StatusConflict
@@ -453,7 +568,13 @@ func (s *Server) resolveUnknownIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"intent_id": id, "state": "rejected"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"intent_id": id,
+		"state":     "filled",
+		"ticket":    res.Ticket,
+		"pnl":       res.PnL,
+		"r":         res.R,
+	})
 }
 
 func (s *Server) recordReplayTestResult(w http.ResponseWriter, r *http.Request) {

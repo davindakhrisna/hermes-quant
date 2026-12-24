@@ -88,7 +88,7 @@ services:
       - PORT=8090
       - TRADING_MODE=${TRADING_MODE:-NORMAL}
       - GUI_AGENT_URL=${GUI_AGENT_URL:-http://mt5:8091}
-      - GUI_CONFIRM_TIMEOUT=${GUI_CONFIRM_TIMEOUT:-6}
+      - GUI_CONFIRM_TIMEOUT=${GUI_CONFIRM_TIMEOUT:-12}
     depends_on:
       mt5:
         condition: service_healthy

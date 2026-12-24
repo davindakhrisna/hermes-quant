@@ -47,7 +47,7 @@ if TRADING_MODE not in ("NORMAL", "HERETIC"):
 GUI_AGENT_URL = os.environ.get("GUI_AGENT_URL", "http://mt5:8091").rstrip("/")
 CORE_BROKER_TIMEOUT = float(os.environ.get("CORE_BROKER_TIMEOUT", "30"))
 GUI_TIMEOUT = float(os.environ.get("GUI_TIMEOUT", "15"))
-GUI_CONFIRM_TIMEOUT = float(os.environ.get("GUI_CONFIRM_TIMEOUT", "6"))
+GUI_CONFIRM_TIMEOUT = float(os.environ.get("GUI_CONFIRM_TIMEOUT", "12"))
 GUI_POLL_INTERVAL = float(os.environ.get("GUI_POLL_INTERVAL", "0.05"))
 GUI_LOCK_WAIT = float(os.environ.get("GUI_LOCK_WAIT", "2"))
 GUI_FOCUS_SAFETY_MARGIN = float(os.environ.get("GUI_FOCUS_SAFETY_MARGIN", "0.25"))

@@ -333,6 +333,7 @@ type IntentResult struct {
 
 type StateView struct {
 	Halted          bool    `json:"halted"`
+	AllowLive       bool    `json:"allow_live"`
 	LiveWorkspaceID int64   `json:"live_workspace_id"`
 	Equity          float64 `json:"equity"`
 	DayPnL          float64 `json:"day_pnl"`
@@ -733,6 +734,12 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			intentID, reason); err != nil {
 			return IntentResult{}, err
 		}
+		_, _ = tx.Exec(ctx, `
+			UPDATE copilot_signals
+			SET status = 'dismissed', decided_at = now()
+			WHERE workspace_id = $1 AND side = $2 AND status = 'pending'
+			  AND created_at >= now() - interval '5 minutes'`,
+			req.WorkspaceID, req.Side)
 		if err := tx.Commit(ctx); err != nil {
 			return IntentResult{}, err
 		}
@@ -966,6 +973,12 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 
 	nctx, ncancel := notifyCtx(postCtx)
 	defer ncancel()
+	_, _ = g.pool.Exec(nctx, `
+		UPDATE copilot_signals
+		SET status = 'acknowledged', decided_at = now()
+		WHERE workspace_id = $1 AND side = $2 AND status = 'pending'
+		  AND created_at >= now() - interval '5 minutes'`,
+		req.WorkspaceID, req.Side)
 	g.notifyIfFullMode(
 		nctx, req.WorkspaceID, "trade_executed",
 		fmt.Sprintf("[TRADE EXECUTED] %s %s %.4g lot @ %.5f | SL %.5f | TP %.5f | ticket %s",
@@ -1112,6 +1125,9 @@ func (g *Gateway) State(ctx context.Context) (StateView, error) {
 		return v, err
 	}
 	if err := g.pool.QueryRow(ctx, `SELECT equity, day_pnl, halted FROM accounts WHERE id = 1`).Scan(&v.Equity, &v.DayPnL, &v.Halted); err != nil {
+		return v, err
+	}
+	if err := g.pool.QueryRow(ctx, `SELECT allow_live FROM account_guardrails WHERE account_id = 1`).Scan(&v.AllowLive); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return v, err
 	}
 	if err := g.pool.QueryRow(ctx, `

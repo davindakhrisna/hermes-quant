@@ -182,7 +182,10 @@ func statusFor(err error) int {
 		errors.Is(err, gateway.ErrIntentConflict),
 		errors.Is(err, gateway.ErrDuplicateConfig),
 		errors.Is(err, gateway.ErrGateNotPassed),
-		errors.Is(err, gateway.ErrWorkspaceStatus):
+		errors.Is(err, gateway.ErrWorkspaceStatus),
+		errors.Is(err, gateway.ErrReplayBusy),
+		errors.Is(err, gateway.ErrReplayCursorMissing),
+		errors.Is(err, gateway.ErrReplayRunwayExhausted):
 		return http.StatusConflict
 	case errors.Is(err, gateway.ErrInvalidConfig),
 		errors.Is(err, gateway.ErrInvalidRequest):
@@ -383,7 +386,12 @@ func (s *Server) halt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.market != nil {
-		if err := account.CloseAll(r.Context(), s.market); err != nil {
+		if s.gw != nil {
+			if _, errs := s.flattenAllPositions(r.Context(), "halt:"+body.Source); len(errs) > 0 {
+				writeErr(w, http.StatusServiceUnavailable, errors.New(strings.Join(errs, "; ")))
+				return
+			}
+		} else if err := account.CloseAll(r.Context(), s.market); err != nil {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}

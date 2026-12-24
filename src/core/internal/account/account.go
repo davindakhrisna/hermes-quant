@@ -4,6 +4,7 @@ package account
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -41,14 +42,35 @@ func TradingDayStart(sessionStartUTC string, now time.Time) time.Time {
 }
 
 type Syncer struct {
-	pool   *pgxpool.Pool
-	client *market.Client
-	killDD float64
-	mu     sync.Mutex
+	pool              *pgxpool.Pool
+	client            *market.Client
+	killDD            float64
+	mu                sync.Mutex
+	reconcileLateFill func(context.Context, market.Position) (bool, error)
+	recordClose       func(context.Context, string, float64, string, market.PositionCosts) error
 }
 
 func New(pool *pgxpool.Pool, client *market.Client, killDD float64) *Syncer {
 	return &Syncer{pool: pool, client: client, killDD: killDD}
+}
+
+func (s *Syncer) SetLateFillReconciler(fn func(context.Context, market.Position) (bool, error)) {
+	s.reconcileLateFill = fn
+}
+
+func (s *Syncer) SetCloseRecorder(fn func(context.Context, string, float64, string, market.PositionCosts) error) {
+	s.recordClose = fn
+}
+
+func brokerNameFromServer(server string) string {
+	s := strings.TrimSpace(server)
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexAny(s, "-_ "); i > 0 {
+		s = s[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 func (s *Syncer) Run(ctx context.Context, interval time.Duration) {
@@ -109,14 +131,15 @@ func (s *Syncer) handleBrokerAccountChange(
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `
 		UPDATE accounts
-		SET broker_login = $1, broker_server = $2,
+		SET broker = COALESCE(NULLIF($7, ''), broker),
+		    broker_login = $1, broker_server = $2,
 		    currency = COALESCE(NULLIF($3, ''), currency),
 		    equity = $4, balance = $5, initial_equity = $4,
 		    day_start_equity = $4, day_start_at = $6, day_pnl = 0,
 		    week_start_equity = $4, week_start_at = $6, peak_equity = $4,
 		    flow_cursor_ticket = NULL, halted = true
 		WHERE id = 1`,
-		acc.Login, server, acc.Currency, acc.Equity, acc.Balance, now); err != nil {
+		acc.Login, server, acc.Currency, acc.Equity, acc.Balance, now, brokerNameFromServer(server)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -240,6 +263,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 	if dayRolled {
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
+			broker = COALESCE(NULLIF($13, ''), broker),
 			currency = COALESCE(NULLIF($3, ''), currency),
 			broker_login = $11, broker_server = $12,
 			initial_equity = $9,
@@ -247,12 +271,13 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
 			flow_cursor_ticket = $10 WHERE id = 1`,
 			acc.Equity, persistBalance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, flowCursorArg,
-			acc.Login, strings.TrimSpace(acc.Server)); err != nil {
+			acc.Login, strings.TrimSpace(acc.Server), brokerNameFromServer(acc.Server)); err != nil {
 			return err
 		}
 	} else {
 		// Do not clobber day_pnl updated concurrently by RecordCloseWithCosts.
 		if _, err := s.pool.Exec(ctx, `UPDATE accounts SET equity = $1, balance = $2,
+			broker = COALESCE(NULLIF($13, ''), broker),
 			currency = COALESCE(NULLIF($3, ''), currency),
 			broker_login = $11, broker_server = $12,
 			initial_equity = $9,
@@ -260,7 +285,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			week_start_equity = $6, week_start_at = $7, peak_equity = $8,
 			flow_cursor_ticket = $10 WHERE id = 1`,
 			acc.Equity, persistBalance, acc.Currency, dayStart, dayAt, weekStart, weekAt, peak, initEq, flowCursorArg,
-			acc.Login, strings.TrimSpace(acc.Server)); err != nil {
+			acc.Login, strings.TrimSpace(acc.Server), brokerNameFromServer(acc.Server)); err != nil {
 			return err
 		}
 	}
@@ -293,13 +318,18 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		if err := HaltNow(ctx, s.pool, result.Reason, result.Source); err != nil {
 			return errors.Join(flowErr, err)
 		}
-		if err := CloseAll(ctx, s.client); err != nil {
+		if err := s.closeAllAndRecord(ctx, "halt:"+result.Source); err != nil {
 			return errors.Join(flowErr, err)
 		}
 		return flowErr
 	}
 	if halted {
-		if err := CloseAll(ctx, s.client); err != nil {
+		reason := "halt-close"
+		var activeSource string
+		if err := s.pool.QueryRow(ctx, `SELECT source FROM halts WHERE cleared_at IS NULL ORDER BY id DESC LIMIT 1`).Scan(&activeSource); err == nil && strings.TrimSpace(activeSource) != "" {
+			reason = "halt:" + strings.TrimSpace(activeSource)
+		}
+		if err := s.closeAllAndRecord(ctx, reason); err != nil {
 			return errors.Join(flowErr, err)
 		}
 		if err := s.checkUntrackedPositions(ctx); err != nil {
@@ -315,7 +345,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		if err := HaltNow(ctx, s.pool, reason, "account-sync"); err != nil {
 			return errors.Join(flowErr, err)
 		}
-		if err := CloseAll(ctx, s.client); err != nil {
+		if err := s.closeAllAndRecord(ctx, "halt:account-sync"); err != nil {
 			return errors.Join(flowErr, err)
 		}
 		return flowErr
@@ -353,6 +383,28 @@ func (s *Syncer) checkUntrackedPositions(ctx context.Context) error {
 	}
 	rows.Close()
 	untracked := UntrackedBrokerTickets(positions, tracked)
+	if len(untracked) > 0 && s.reconcileLateFill != nil {
+		untrackedSet := make(map[string]bool, len(untracked))
+		for _, t := range untracked {
+			untrackedSet[t] = true
+		}
+		for _, pos := range positions {
+			ticketStr := strconv.FormatInt(pos.Ticket, 10)
+			if !untrackedSet[ticketStr] {
+				continue
+			}
+			matched, rerr := s.reconcileLateFill(ctx, pos)
+			if rerr != nil {
+				log.Printf("account: late-fill reconcile %s failed: %v", ticketStr, rerr)
+				continue
+			}
+			if matched {
+				log.Printf("account: auto-reconciled late broker fill %s (%s)", ticketStr, pos.Symbol)
+				tracked = append(tracked, ticketStr)
+			}
+		}
+		untracked = UntrackedBrokerTickets(positions, tracked)
+	}
 	if len(untracked) == 0 {
 		return nil
 	}
@@ -361,6 +413,35 @@ func (s *Syncer) checkUntrackedPositions(ctx context.Context) error {
 		return errors.Join(errors.New("account: "+reason), err)
 	}
 	return errors.New("account: " + reason)
+}
+
+func (s *Syncer) closeAllAndRecord(ctx context.Context, reason string) error {
+	if s.recordClose == nil {
+		return CloseAll(ctx, s.client)
+	}
+	positions, err := s.client.Positions(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, position := range positions {
+		price, err := s.client.Close(ctx, position.Ticket)
+		if err != nil {
+			log.Printf("account: close %d failed: %v", position.Ticket, err)
+			errs = append(errs, fmt.Errorf("ticket %d: %w", position.Ticket, err))
+			continue
+		}
+		costs, cerr := s.client.PositionCosts(ctx, position.Ticket, 7)
+		if cerr != nil || !costs.HasExit {
+			log.Printf("account: closing costs for %d unavailable: %v", position.Ticket, cerr)
+			continue
+		}
+		ticketStr := strconv.FormatInt(position.Ticket, 10)
+		if rerr := s.recordClose(ctx, ticketStr, price, reason, costs); rerr != nil {
+			log.Printf("account: record halt close %s skipped: %v", ticketStr, rerr)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // UntrackedBrokerTickets returns broker position tickets that have no matching
@@ -413,7 +494,41 @@ func HaltNow(ctx context.Context, pool *pgxpool.Pool, reason, source string) err
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if insertHalt {
+		notifyHalt(ctx, pool, reason, source)
+	}
+	return nil
+}
+
+func notifyHalt(ctx context.Context, pool *pgxpool.Pool, reason, source string) {
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var mode string
+	var verified bool
+	if err := pool.QueryRow(nctx, `
+		SELECT g.execution_mode,
+		       COALESCE((SELECT verified FROM whatsapp_config WHERE id = 1), false)
+		FROM account_guardrails g
+		WHERE g.account_id = 1`).Scan(&mode, &verified); err != nil {
+		return
+	}
+	if !verified && mode != "assist" && mode != "full" {
+		return
+	}
+	raw, err := json.Marshal(map[string]any{"source": source, "reason": reason})
+	if err != nil {
+		return
+	}
+	text := fmt.Sprintf("[HALT] (%s) %s\nLive trading is paused until resumed in the dashboard.", source, reason)
+	if _, err := pool.Exec(nctx, `
+		INSERT INTO notifications (workspace_id, kind, text, payload, chat_id)
+		VALUES (NULL, 'halt', $1, $2, COALESCE((SELECT chat_id FROM whatsapp_config WHERE id = 1), ''))`,
+		text, raw); err != nil {
+		log.Printf("account: halt notification enqueue failed: %v", err)
+	}
 }
 
 // ResumeNow clears the halt. Positions are not touched.

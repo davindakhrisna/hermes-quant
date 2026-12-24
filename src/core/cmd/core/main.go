@@ -119,6 +119,16 @@ func main() {
 	if marketClient != nil {
 		go recorder.New(st.Pool, marketClient).Run(runCtx, 60*time.Second)
 		sync := account.New(st.Pool, marketClient, killDD)
+		sync.SetLateFillReconciler(func(ctx context.Context, pos market.Position) (bool, error) {
+			return gw.ReconcileLateFill(ctx, pos, marketClient.Symbol)
+		})
+		sync.SetCloseRecorder(func(ctx context.Context, ticket string, closePrice float64, reason string, costs market.PositionCosts) error {
+			_, err := gw.RecordCloseWithCosts(ctx, ticket, closePrice, reason, costs.Profit, costs.Commission, costs.Swap, true)
+			if errors.Is(err, gateway.ErrNotFound) {
+				return nil
+			}
+			return err
+		})
 		syncFn = sync.SyncOnce
 		go sync.Run(runCtx, 30*time.Second)
 		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 10*time.Second)
