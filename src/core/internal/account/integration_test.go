@@ -228,4 +228,28 @@ func TestSyncOnceIntegration(t *testing.T) {
 			t.Fatalf("accounts.broker = %q, want fundednext", brokerName)
 		}
 	})
+	t.Run("SyncOnce adopts late-filled unknown intent via reconciler without halting", func(t *testing.T) {
+		testpg.Reset(t, st)
+		seedSyncAccount(t, st.Pool)
+		if _, err := st.Pool.Exec(ctx, `UPDATE accounts SET flow_cursor_ticket = 7 WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		srv := newMockAccountServer(t, 10000, `{"positions":[{"ticket":888,"symbol":"USTEC.c","type":1,"volume":0.10,"price_open":27914.72,"sl":28037.5,"tp":27664.71,"profit":0}]}`, http.StatusOK)
+		s := New(st.Pool, market.New(srv.URL), 20)
+		var reconciledTicket int64
+		s.SetLateFillReconciler(func(_ context.Context, pos market.Position) (bool, error) {
+			reconciledTicket = pos.Ticket
+			return true, nil
+		})
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce unexpected error after late-fill adoption: %v", err)
+		}
+		if reconciledTicket != 888 {
+			t.Fatalf("reconciledTicket = %d, want 888", reconciledTicket)
+		}
+		var halted bool
+		if err := st.Pool.QueryRow(ctx, `SELECT halted FROM accounts WHERE id = 1`).Scan(&halted); err != nil || halted {
+			t.Fatalf("account should not halt when late fill adopted: halted=%v err=%v", halted, err)
+		}
+	})
 }

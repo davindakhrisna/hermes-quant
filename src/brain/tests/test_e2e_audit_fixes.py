@@ -269,6 +269,89 @@ class E2EAuditFixesTests(unittest.TestCase):
         self.assertEqual(ingest.call_count, 1)
         self.assertNotIn("fomc card ingest skipped", out.getvalue())
 
+    def test_runner_notifies_on_http200_unknown_and_logs_true_paused_workspace(
+        self,
+    ) -> None:
+        now_i = int(time.time())
+        last_ts = now_i - 60
+
+        class BuyStrat:
+            def signal(self, _bars):
+                return 1
+
+            def stop_distance(self, _bars):
+                return 50.0
+
+            def targets(self, _side, _entry, _dist):
+                return (27860.0, 28010.0)
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                runner.core_client, "enqueue_notification", return_value={}
+            ) as notify,
+            mock.patch.object(
+                runner.core_client, "record_copilot_signal", return_value={"id": 2}
+            ),
+            mock.patch.object(
+                runner.core_client,
+                "place",
+                return_value={
+                    "state": "unknown",
+                    "reason": "bridge confirmation timed out",
+                },
+            ),
+            mock.patch.object(
+                runner.core_client,
+                "state",
+                return_value={
+                    "halted": False,
+                    "live_workspace_id": 67,
+                    "open_positions": 0,
+                    "equity": 4731.81,
+                },
+            ),
+            mock.patch.object(
+                runner.core_client, "workspace", return_value=_workspace()
+            ),
+            mock.patch.object(
+                runner.core_client, "settings", return_value=_settings(allow_live=True)
+            ),
+            mock.patch.object(
+                runner.core_client, "bars", return_value=_bars(last_ts, 60, 900)
+            ),
+            mock.patch.object(runner.core_client, "symbol", return_value=_symbol()),
+            mock.patch.object(
+                runner.core_client,
+                "price",
+                return_value={"bid": 27910.0, "ask": 27911.0},
+            ),
+            mock.patch.object(
+                runner.core_client,
+                "whatsapp_runtime",
+                return_value={"verified": True, "lead_seconds": 0},
+            ),
+            mock.patch.object(runner.postmortem, "review", return_value=0),
+            mock.patch.object(
+                runner.rsi,
+                "evaluate_rsi_trigger",
+                return_value={
+                    "pending": True,
+                    "workspace_id": 67,
+                    "workspace": {"id": 67, "paused": True},
+                },
+            ),
+            mock.patch.object(runner, "make_strategy", return_value=BuyStrat()),
+            mock.patch.object(runner, "_wait", return_value=True),
+            redirect_stdout(out),
+        ):
+            runner.main(stop_event=None)
+
+        logs = out.getvalue()
+        self.assertIn("live workspace already paused", logs)
+        kinds = [call.args[0] for call in notify.call_args_list]
+        self.assertIn("intent_unknown", kinds)
+
 
 if __name__ == "__main__":
     unittest.main()

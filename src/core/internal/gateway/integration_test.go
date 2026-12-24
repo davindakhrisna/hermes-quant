@@ -789,3 +789,51 @@ func TestPrepareReplayTestRejectsExhaustedRunwayAndStateIncludesAllowLive(t *tes
 		t.Fatalf("prepareReplayTestTx with 60d runway = %v, want ErrReplayRunwayExhausted", err)
 	}
 }
+
+func TestReconcileLateFillRejectsMismatchedSLAndMatchesCentFixture(t *testing.T) {
+	st := testpg.Open(t)
+	testpg.Reset(t, st)
+	ctx := context.Background()
+	gw := New(st.Pool, broker.NewFake(27900))
+	if err := gw.SeedAccount(ctx, 50000, "hedging"); err != nil {
+		t.Fatal(err)
+	}
+	var wsID int64
+	if err := st.Pool.QueryRow(ctx, `
+		INSERT INTO workspaces (name, status, config_hash, created_by, instrument)
+		VALUES ('cent-late', 'live', 'hash-cent-late', 'test', 'USTEC') RETURNING id`).Scan(&wsID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool.Exec(ctx, `
+		INSERT INTO intents (workspace_id, idem_key, state, payload)
+		VALUES ($1, 'cent-late-1', 'unknown',
+			jsonb_build_object('workspace_id', $1::bigint, 'symbol', 'USTEC.c', 'side', 'sell', 'risk_pct', 1, 'sl', 28037.5, 'tp', 27664.71))`,
+		wsID); err != nil {
+		t.Fatal(err)
+	}
+
+	centSym := func(_ context.Context, _ string) (market.SymbolInfo, error) {
+		return market.SymbolInfo{Name: "USTEC.c", ContractSize: 1, TickSize: 0.01, TickValue: 0.001}, nil
+	}
+	// Mismatched SL must fail closed (not reconcile).
+	matched, err := gw.ReconcileLateFill(ctx, market.Position{
+		Ticket: 7001, Symbol: "USTEC.c", Type: 1, Volume: 0.10, PriceOpen: 27914.72, SL: 28500.0, TP: 27664.71,
+	}, centSym)
+	if err != nil || matched {
+		t.Fatalf("mismatched SL: matched=%v err=%v, want false/nil", matched, err)
+	}
+	// Exact cent fixture match succeeds and stores cent tick_value.
+	matched, err = gw.ReconcileLateFill(ctx, market.Position{
+		Ticket: 7002, Symbol: "USTEC.c", Type: 1, Volume: 0.10, PriceOpen: 27914.72, SL: 28037.5, TP: 27664.71,
+	}, centSym)
+	if err != nil || !matched {
+		t.Fatalf("matching cent fixture: matched=%v err=%v, want true/nil", matched, err)
+	}
+	var tickVal float64
+	if err := st.Pool.QueryRow(ctx, `SELECT tick_value FROM positions WHERE ticket = '7002'`).Scan(&tickVal); err != nil {
+		t.Fatal(err)
+	}
+	if tickVal != 0.001 {
+		t.Fatalf("cent position tick_value = %v, want 0.001", tickVal)
+	}
+}
