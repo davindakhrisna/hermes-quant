@@ -815,14 +815,12 @@ func TestReconcileLateFillRejectsMismatchedSLAndMatchesCentFixture(t *testing.T)
 	centSym := func(_ context.Context, _ string) (market.SymbolInfo, error) {
 		return market.SymbolInfo{Name: "USTEC.c", ContractSize: 1, TickSize: 0.01, TickValue: 0.001}, nil
 	}
-	// Mismatched SL must fail closed (not reconcile).
 	matched, err := gw.ReconcileLateFill(ctx, market.Position{
 		Ticket: 7001, Symbol: "USTEC.c", Type: 1, Volume: 0.10, PriceOpen: 27914.72, SL: 28500.0, TP: 27664.71,
 	}, centSym)
 	if err != nil || matched {
 		t.Fatalf("mismatched SL: matched=%v err=%v, want false/nil", matched, err)
 	}
-	// Exact cent fixture match succeeds and stores cent tick_value.
 	matched, err = gw.ReconcileLateFill(ctx, market.Position{
 		Ticket: 7002, Symbol: "USTEC.c", Type: 1, Volume: 0.10, PriceOpen: 27914.72, SL: 28037.5, TP: 27664.71,
 	}, centSym)

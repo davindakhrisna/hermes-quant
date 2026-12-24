@@ -141,7 +141,6 @@ func TestCheckOnceAutoReconcilesLateFillMatchingUnknownIntent(t *testing.T) {
 		t.Fatalf("copilot signal status = %q (err=%v), want acknowledged", sigStatus, err)
 	}
 
-	// Idempotency: a second CheckOnce must not halt or duplicate fills/notifications.
 	if err := m.CheckOnce(ctx); err != nil {
 		t.Fatalf("second CheckOnce error: %v", err)
 	}

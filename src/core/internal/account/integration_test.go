@@ -203,7 +203,7 @@ func TestSyncOnceIntegration(t *testing.T) {
 			case "/close":
 				_, _ = w.Write([]byte(`{"price":27966.53,"retcode":10009}`))
 			case "/deals":
-				_, _ = w.Write([]byte(`{"deals":[{"ticket":1,"order":1,"position":777,"symbol":"NDX100","type":0,"entry":1,"volume":0.05,"price":27966.53,"profit":2.82,"commission":0,"swap":0,"time":1798112918}]}`))
+				_, _ = w.Write([]byte(`{"deals":[{"ticket":1,"order":1,"position":777,"symbol":"NDX100","type":0,"entry":1,"volume":0.05,"price":27966.53,"profit":2.82,"commission":0,"swap":0,"time":` + strconv.FormatInt(time.Now().UTC().Unix(), 10) + `}]}`))
 			default:
 				http.NotFound(w, r)
 			}

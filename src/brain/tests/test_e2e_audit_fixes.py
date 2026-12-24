@@ -78,7 +78,6 @@ class E2EAuditFixesTests(unittest.TestCase):
     ) -> None:
         now_i = int(time.time())
         span = 900
-        # Position forming bar so sec_left is within lead_seconds (e.g. 120s left)
         forming_open = now_i - (span - 120)
         last_ts = forming_open - span
 

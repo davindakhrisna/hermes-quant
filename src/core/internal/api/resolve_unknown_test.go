@@ -85,7 +85,6 @@ func TestResolveUnknownIntentFilledClosedAndWindowedNoFill(t *testing.T) {
 	gw := gateway.New(st.Pool, broker.NewFake(27900))
 	h := New(gw, st.Pool, market.New(srv.URL), nil)
 
-	// 1) Both flags true must fail with 400.
 	reqBad := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intents/%d/resolve-unknown", intentFilledID),
 		bytes.NewBufferString(`{"confirm_no_fill":true,"confirm_filled_closed":true,"note":"invalid"}`))
 	reqBad.Header.Set("X-Admin-Token", "secret-human-token")
@@ -95,7 +94,6 @@ func TestResolveUnknownIntentFilledClosedAndWindowedNoFill(t *testing.T) {
 		t.Fatalf("both flags true: got %d, want 400 (%s)", recBad.Code, recBad.Body.String())
 	}
 
-	// 2) confirm_no_fill on intentFilledID must fail with 409 because unrecorded deal exists in window.
 	reqConflict := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intents/%d/resolve-unknown", intentFilledID),
 		bytes.NewBufferString(`{"confirm_no_fill":true,"note":"wrong mode"}`))
 	reqConflict.Header.Set("X-Admin-Token", "secret-human-token")
@@ -105,7 +103,6 @@ func TestResolveUnknownIntentFilledClosedAndWindowedNoFill(t *testing.T) {
 		t.Fatalf("confirm_no_fill with matching deal: got %d, want 409 (%s)", recConflict.Code, recConflict.Body.String())
 	}
 
-	// 3) confirm_filled_closed on intentFilledID succeeds and records fill + trade.
 	reqFill := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intents/%d/resolve-unknown", intentFilledID),
 		bytes.NewBufferString(`{"confirm_filled_closed":true,"note":"reconciled late broker fill 218302946"}`))
 	reqFill.Header.Set("X-Admin-Token", "secret-human-token")
@@ -126,7 +123,6 @@ func TestResolveUnknownIntentFilledClosedAndWindowedNoFill(t *testing.T) {
 		t.Fatalf("reconciled trade count = %d (err=%v), want 1", tradeCount, err)
 	}
 
-	// 4) confirm_no_fill on older intentNoFillID succeeds because deal 218302946 is outside its 30m window (and already recorded).
 	reqNoFill := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intents/%d/resolve-unknown", intentNoFillID),
 		bytes.NewBufferString(`{"confirm_no_fill":true,"note":"verified no fill"}`))
 	reqNoFill.Header.Set("X-Admin-Token", "secret-human-token")
@@ -197,7 +193,6 @@ func TestResolveUnknownAmbiguousDealsDisambiguationAndCentAccount(t *testing.T) 
 	gw := gateway.New(st.Pool, broker.NewFake(27900))
 	h := New(gw, st.Pool, market.New(srv.URL), nil)
 
-	// Without ticket: ambiguous 2 matching entry deals must fail closed with 409.
 	reqAmbig := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intents/%d/resolve-unknown", intentID),
 		bytes.NewBufferString(`{"confirm_filled_closed":true,"note":"ambiguous check"}`))
 	reqAmbig.Header.Set("X-Admin-Token", "secret-human-token")
@@ -207,7 +202,6 @@ func TestResolveUnknownAmbiguousDealsDisambiguationAndCentAccount(t *testing.T) 
 		t.Fatalf("ambiguous deals without ticket: got %d, want 409 (%s)", recAmbig.Code, recAmbig.Body.String())
 	}
 
-	// With explicit ticket 5002: succeeds on cent account fixture.
 	reqPick := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intents/%d/resolve-unknown", intentID),
 		bytes.NewBufferString(`{"confirm_filled_closed":true,"ticket":5002,"note":"verified ticket 5002 on cent account"}`))
 	reqPick.Header.Set("X-Admin-Token", "secret-human-token")
@@ -244,6 +238,7 @@ func TestHaltEndpointRecordsHaltExitReasonInsteadOfSLTP(t *testing.T) {
 		VALUES ($1, '99001', 'NDX100', 'sell', 0.05, 27972.17, 28054.17, 28054.17, 27811.38, 10, 0.01, 0.1)`, wsID); err != nil {
 		t.Fatal(err)
 	}
+	exitDealTime := time.Now().UTC().Unix()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -252,7 +247,7 @@ func TestHaltEndpointRecordsHaltExitReasonInsteadOfSLTP(t *testing.T) {
 		case "/close":
 			_, _ = w.Write([]byte(`{"price":27966.53,"retcode":10009}`))
 		case "/deals":
-			_, _ = w.Write([]byte(`{"deals":[{"ticket":501,"order":501,"position":99001,"symbol":"NDX100","type":0,"entry":1,"volume":0.05,"price":27966.53,"profit":2.82,"commission":0,"swap":0,"time":1798112918}]}`))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"deals":[{"ticket":501,"order":501,"position":99001,"symbol":"NDX100","type":0,"entry":1,"volume":0.05,"price":27966.53,"profit":2.82,"commission":0,"swap":0,"time":%d}]}`, exitDealTime)))
 		default:
 			http.NotFound(w, r)
 		}
