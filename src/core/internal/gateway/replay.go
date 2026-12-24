@@ -195,6 +195,38 @@ func loadReplayProfileTx(ctx context.Context, tx pgx.Tx) (ReplayProfile, []byte,
 	return p, raw, profileFingerprint(p), nil
 }
 
+func insertReplayTestTx(
+	ctx context.Context, tx pgx.Tx, workspaceID int64,
+	start, end, now time.Time,
+) (int64, error) {
+	p, snapshot, hash, err := loadReplayProfileTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	capPerDay, err := workspaceMaxTradesPerDayTx(ctx, tx, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	if capPerDay > 0 {
+		p.GateTargetTrades = gate.EffectiveTargetTrades(p.GateTargetTrades, capPerDay)
+		snapshot, err = json.Marshal(p)
+		if err != nil {
+			return 0, err
+		}
+		hash = profileFingerprint(p)
+	}
+	var testID int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO replay_tests
+			(workspace_id, created_at, start_bar_ts, window_end_ts, profile_snapshot, profile_hash)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id`,
+		workspaceID, now, start, end, snapshot, hash).Scan(&testID); err != nil {
+		return 0, err
+	}
+	return testID, nil
+}
+
 func prepareReplayTestTx(
 	ctx context.Context, tx pgx.Tx, workspaceID int64,
 	symbol, timeframe string, now time.Time,
@@ -215,29 +247,7 @@ func prepareReplayTestTx(
 	if active != nil {
 		return 0, ErrReplayBusy
 	}
-	p, snapshot, hash, err := loadReplayProfileTx(ctx, tx)
-	if err != nil {
-		return 0, err
-	}
-	capPerDay, err := workspaceMaxTradesPerDayTx(ctx, tx, workspaceID)
-	if err != nil {
-		return 0, err
-	}
-	if capPerDay > 0 {
-		p.GateTargetTrades = gate.EffectiveTargetTrades(p.GateTargetTrades, capPerDay)
-		snapshot, err = json.Marshal(p)
-		if err != nil {
-			return 0, err
-		}
-		hash = profileFingerprint(p)
-	}
-	var testID int64
-	err = tx.QueryRow(ctx, `
-		INSERT INTO replay_tests
-			(workspace_id, created_at, start_bar_ts, window_end_ts, profile_snapshot, profile_hash)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id`,
-		workspaceID, now, cursor, cursor.Add(ReplayWindowDuration), snapshot, hash).Scan(&testID)
+	testID, err := insertReplayTestTx(ctx, tx, workspaceID, cursor, cursor.Add(ReplayWindowDuration), now)
 	if err != nil {
 		return 0, err
 	}
@@ -249,6 +259,37 @@ func prepareReplayTestTx(
 		return 0, err
 	}
 	return testID, nil
+}
+
+func requeueReplayTestWindowTx(
+	ctx context.Context, tx pgx.Tx, workspaceID int64,
+	symbol, timeframe string, start, end, now time.Time,
+) error {
+	var active *int64
+	err := tx.QueryRow(ctx, `
+		SELECT active_replay_test_id
+		FROM replay_cursors
+		WHERE symbol = $1 AND timeframe = $2
+		FOR UPDATE`, symbol, timeframe).Scan(&active)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w for %s/%s", ErrReplayCursorMissing, symbol, timeframe)
+		}
+		return err
+	}
+	if active != nil {
+		return ErrReplayBusy
+	}
+	testID, err := insertReplayTestTx(ctx, tx, workspaceID, start, end, now)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE replay_cursors
+		SET active_replay_test_id = $3, updated_at = $4
+		WHERE symbol = $1 AND timeframe = $2`,
+		symbol, timeframe, testID, now)
+	return err
 }
 
 // startPaperTrackTx creates/resets the workspace's continuous realtime paper
@@ -364,6 +405,26 @@ func requeueDraftReplayTestsTx(
 		}
 	}
 	for _, d := range drafts {
+		var start, end time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT start_bar_ts, window_end_ts
+			FROM replay_tests
+			WHERE workspace_id = $1 AND window_end_ts <= $2
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, d.id, now).Scan(&start, &end)
+		if err == nil {
+			if err := requeueReplayTestWindowTx(ctx, tx, d.id, d.symbol, d.tf, start, end, now); err != nil {
+				if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) {
+					log.Printf("gateway: replay requeue for workspace %d skipped: %v", d.id, err)
+					continue
+				}
+				return err
+			}
+			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		if _, err := prepareReplayTestTx(ctx, tx, d.id, d.symbol, d.tf, now); err != nil {
 			if errors.Is(err, ErrReplayBusy) || errors.Is(err, ErrReplayCursorMissing) {
 				log.Printf("gateway: replay requeue for workspace %d skipped: %v", d.id, err)

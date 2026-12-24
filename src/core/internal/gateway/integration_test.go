@@ -679,3 +679,76 @@ func TestGatewayIntegrationPostFillGuardUsesFreshDBContextAfterSlowClose(t *test
 		t.Fatalf("slow close reconciliation positions=%d trades=%d, want 0/1", positions, trades)
 	}
 }
+
+func TestGatewayIntegrationRequeueReusesClosedWindow(t *testing.T) {
+	st := testpg.Open(t)
+	gw := resetGW(t, st, nil)
+	ctx := context.Background()
+	wsID := setupDraftWorkspace(t, st.Pool, "XAUUSD", "XAUUSDm", "draft")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	oldStart := now.Add(-200 * 24 * time.Hour)
+	oldEnd := oldStart.Add(ReplayWindowDuration)
+	var oldID int64
+	if err := st.Pool.QueryRow(ctx, `
+		INSERT INTO replay_tests
+			(workspace_id, status, created_at, start_bar_ts, window_end_ts, finished_at)
+		VALUES ($1, 'passed', $2, $3, $4, $2) RETURNING id`,
+		wsID, oldEnd.Add(time.Hour), oldStart, oldEnd).Scan(&oldID); err != nil {
+		t.Fatal(err)
+	}
+	futureStart := oldEnd
+	futureEnd := futureStart.Add(ReplayWindowDuration)
+	if _, err := st.Pool.Exec(ctx, `
+		INSERT INTO replay_tests
+			(workspace_id, status, created_at, start_bar_ts, window_end_ts, finished_at)
+		VALUES ($1, 'failed', $2, $3, $4, $2)`,
+		wsID, now.Add(-time.Hour), futureStart, futureEnd); err != nil {
+		t.Fatal(err)
+	}
+	seedReplayCursor(t, st.Pool, "XAUUSDm", "M15", nil)
+	mustExec(t, st.Pool, `UPDATE replay_cursors SET replay_cursor_ts = $1 WHERE symbol = 'XAUUSDm' AND timeframe = 'M15'`, now.Add(-58*24*time.Hour))
+	mustExec(t, st.Pool, `UPDATE account_guardrails SET max_consec_losses = 0 WHERE account_id = 1`)
+
+	tx, err := st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.RequeueDraftReplayTestsTx(ctx, tx, now); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("RequeueDraftReplayTestsTx: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var oldStatus string
+	if err := st.Pool.QueryRow(ctx, `SELECT status FROM replay_tests WHERE id = $1`, oldID).Scan(&oldStatus); err != nil {
+		t.Fatal(err)
+	}
+	if oldStatus != "cancelled" {
+		t.Fatalf("old passed test status=%q, want cancelled", oldStatus)
+	}
+	var newID int64
+	var newStart, newEnd time.Time
+	if err := st.Pool.QueryRow(ctx, `
+		SELECT id, start_bar_ts, window_end_ts FROM replay_tests
+		WHERE workspace_id = $1 AND status = 'running'
+		ORDER BY id DESC LIMIT 1`, wsID).Scan(&newID, &newStart, &newEnd); err != nil {
+		t.Fatalf("requeued test: %v", err)
+	}
+	if !newStart.Equal(oldStart) || !newEnd.Equal(oldEnd) {
+		t.Fatalf("requeued window = %s..%s, want original %s..%s", newStart, newEnd, oldStart, oldEnd)
+	}
+	var active *int64
+	var cursorTS time.Time
+	if err := st.Pool.QueryRow(ctx, `
+		SELECT replay_cursor_ts, active_replay_test_id FROM replay_cursors
+		WHERE symbol = 'XAUUSDm' AND timeframe = 'M15'`).Scan(&cursorTS, &active); err != nil {
+		t.Fatal(err)
+	}
+	if active == nil || *active != newID {
+		t.Fatalf("active replay test=%v, want %d", active, newID)
+	}
+	if !cursorTS.Equal(now.Add(-58 * 24 * time.Hour)) {
+		t.Fatalf("requeue advanced replay cursor to %s, want unchanged", cursorTS)
+	}
+}
