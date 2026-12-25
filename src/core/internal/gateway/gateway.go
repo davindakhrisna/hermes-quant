@@ -352,6 +352,19 @@ type PnlView struct {
 	Swap       float64 `json:"swap"`
 }
 
+type FillEvent struct {
+	IntentID    int64
+	Ticket      string
+	IdemKey     string
+	WorkspaceID int64
+	Instrument  string
+	Symbol      string
+	Side        string
+	EntryPrice  float64
+	SL          float64
+	TP          float64
+}
+
 type Gateway struct {
 	pool                *pgxpool.Pool
 	broker              broker.Broker
@@ -359,10 +372,15 @@ type Gateway struct {
 	symbolResolver      func(context.Context, canonical.Querier, string, string) string
 	brokerOpenPositions func(context.Context) (int, error)
 	positionCosts       func(context.Context, int64, int) (market.PositionCosts, error)
+	onFill              func(context.Context, FillEvent)
 }
 
 func New(pool *pgxpool.Pool, b broker.Broker) *Gateway {
 	return &Gateway{pool: pool, broker: b, now: time.Now}
+}
+
+func (g *Gateway) SetOnFill(fn func(context.Context, FillEvent)) {
+	g.onFill = fn
 }
 
 // SetSymbolResolver wires the same broker-selectable symbol precedence used by
@@ -989,6 +1007,20 @@ func (g *Gateway) PlaceIntent(ctx context.Context, req IntentRequest) (IntentRes
 			"ticket": fill.Ticket,
 		},
 	)
+	if g.onFill != nil {
+		g.onFill(postCtx, FillEvent{
+			IntentID:    intentID,
+			Ticket:      fill.Ticket,
+			IdemKey:     req.IdemKey,
+			WorkspaceID: req.WorkspaceID,
+			Instrument:  cfg.Instrument,
+			Symbol:      req.Symbol,
+			Side:        req.Side,
+			EntryPrice:  fill.Price,
+			SL:          req.SL,
+			TP:          req.TP,
+		})
+	}
 	return IntentResult{IntentID: intentID, State: "filled", Ticket: fill.Ticket, Price: fill.Price}, nil
 }
 

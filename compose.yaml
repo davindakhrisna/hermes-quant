@@ -51,10 +51,8 @@ services:
       - execution
     volumes:
       - ./config:/config
-    ports:
-      # Loopback only: the MT5 desktop for login. VNC is unauthenticated;
-      # tunnel over SSH or set MT5_ENABLE_VNC=0 on headless hosts.
-      - "127.0.0.1:${MT5_VNC_PORT:-3000}:3000"
+    expose:
+      - "3000"
     environment:
       - UID=${UID:-1000}
       - GID=${GID:-1000}
@@ -127,6 +125,9 @@ services:
       - KILL_DD_PCT=${KILL_DD_PCT:-20}
       - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:?Set CORE_ADMIN_TOKEN in .env (copy .env.example)}
       - DEFAULT_PAPER_SLOTS=${DEFAULT_PAPER_SLOTS:-1}
+      - MT5_MANAGER_URL=http://mt5-manager:8095
+      - MAX_MT5_INSTANCES=${MAX_MT5_INSTANCES:-5}
+      - MT5_PORTAL_PUBLIC_URL=${MT5_PORTAL_PUBLIC_URL:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -138,6 +139,71 @@ services:
       timeout: 3s
       retries: 5
       start_period: 30s
+
+  mt5-manager:
+    <<: *hardening
+    build: ./src/core
+    image: ${HERMES_QUANT_CORE_IMAGE:-hermes-quant-core}
+    entrypoint: ["/app/mt5-manager"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 128m
+    memswap_limit: 256m
+    logging: *logs
+    networks:
+      - control
+    group_add:
+      - "${DOCKER_GID:-0}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - PORT=8095
+      - CORE_ADMIN_TOKEN=${CORE_ADMIN_TOKEN:?Set CORE_ADMIN_TOKEN in .env (copy .env.example)}
+      - MT5_IMAGE=${HERMES_QUANT_MT5_IMAGE:-hermes-quant-mt5}
+      - MT5_PRIMARY_CONTAINER=mt5
+      - MT5_EXECUTION_NETWORK=hermes-quant_execution
+      - MT5_INSTANCE_MEM_BYTES=${MT5_INSTANCE_MEM_BYTES:-2147483648}
+      - MT5_INSTANCE_MEMSWAP_BYTES=${MT5_INSTANCE_MEMSWAP_BYTES:-2684354560}
+    expose:
+      - "8095"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8095/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  mt5-portal:
+    <<: *hardening
+    build: ./src/core
+    image: ${HERMES_QUANT_CORE_IMAGE:-hermes-quant-core}
+    entrypoint: ["/app/mt5-portal"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    mem_limit: 128m
+    memswap_limit: 256m
+    logging: *logs
+    networks:
+      - execution
+      - control
+    ports:
+      # Loopback only: single-domain selector & reverse proxy for all MT5 noVNC desktops.
+      - "127.0.0.1:${MT5_VNC_PORT:-3000}:3000"
+    environment:
+      - PORT=3000
+      - CORE_URL=http://core:8080
+      - MT5_PRIMARY_HOST=mt5
+    depends_on:
+      core:
+        condition: service_healthy
+      mt5:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   qdrant:
     <<: *hardening

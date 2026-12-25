@@ -365,6 +365,38 @@ def update_broker_settings(payload: dict) -> dict:
     return _post("/api/broker/settings", dict(payload or {}), timeout=35.0)
 
 
+@router.get("/mt5/instances")
+def list_mt5_instances() -> dict:
+    return _get("/api/mt5/instances", timeout=15.0)
+
+
+@router.post("/mt5/instances")
+def create_mt5_instance(payload: dict) -> dict:
+    return _post("/api/mt5/instances", dict(payload or {}), timeout=120.0)
+
+
+@router.patch("/mt5/instances/{slug}")
+def update_mt5_instance(slug: str, payload: dict) -> dict:
+    return _patch(f"/api/mt5/instances/{slug}", dict(payload or {}), timeout=25.0)
+
+
+@router.delete("/mt5/instances/{slug}")
+def delete_mt5_instance(slug: str, force: bool = False) -> dict:
+    suffix = "?force=true" if force else ""
+    return _delete(f"/api/mt5/instances/{slug}{suffix}", timeout=60.0)
+
+
+@router.post("/mt5/instances/{slug}/restart")
+def restart_mt5_instance(slug: str) -> dict:
+    return _post(f"/api/mt5/instances/{slug}/restart", {}, timeout=120.0)
+
+
+@router.get("/mt5/executions")
+def list_mt5_executions(limit: int = 50) -> dict:
+    capped = max(1, min(int(limit), 200))
+    return _get(f"/api/mt5/executions?limit={capped}", timeout=10.0)
+
+
 @router.get("/cursors")
 def cursors() -> dict:
     return _get("/api/replay/cursors")
@@ -412,11 +444,19 @@ def _delete(path: str, timeout: float = 10.0) -> dict:
 
 
 def _post(path: str, payload: dict, timeout: float = 25.0) -> dict:
+    return _send_json("POST", path, payload, timeout=timeout)
+
+
+def _patch(path: str, payload: dict, timeout: float = 25.0) -> dict:
+    return _send_json("PATCH", path, payload, timeout=timeout)
+
+
+def _send_json(method: str, path: str, payload: dict, timeout: float = 25.0) -> dict:
     url = CORE_URL.rstrip("/") + path
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        method="POST",
+        method=method,
         headers=_headers({"Content-Type": "application/json"}),
     )
     try:

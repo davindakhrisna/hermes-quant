@@ -143,6 +143,16 @@ func resolve(canonical string, symbols []market.SymbolSummary) (market.SymbolSum
 	return matches[0].item, true
 }
 
+// MatchSymbol resolves a canonical instrument (e.g. USTEC, XAUUSD, BTCUSD)
+// against an arbitrary broker's symbol catalog using the standard scorer.
+func MatchSymbol(canonical string, symbols []market.SymbolSummary) (string, bool) {
+	item, ok := resolve(canonical, symbols)
+	if !ok {
+		return "", false
+	}
+	return item.Name, true
+}
+
 func Refresh(ctx context.Context, pool *pgxpool.Pool, client *market.Client) error {
 	if client == nil {
 		return errors.New("canonical: broker client is required")

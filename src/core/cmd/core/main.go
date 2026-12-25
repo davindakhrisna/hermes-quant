@@ -22,6 +22,7 @@ import (
 	"hermes-quant/core/internal/history"
 	"hermes-quant/core/internal/market"
 	"hermes-quant/core/internal/monitor"
+	"hermes-quant/core/internal/mt5instances"
 	"hermes-quant/core/internal/recorder"
 	"hermes-quant/core/internal/store"
 )
@@ -115,6 +116,31 @@ func main() {
 			settings.TradingMode, settings.TZOffsetSeconds, settings.TZDSTZone)
 	}
 
+	var dockerMgr mt5instances.DockerManager
+	if mgrURL := strings.TrimSpace(os.Getenv("MT5_MANAGER_URL")); mgrURL != "" {
+		dockerMgr = mt5instances.NewHTTPDockerManager(mgrURL, os.Getenv("CORE_ADMIN_TOKEN"))
+		log.Printf("core: mt5-manager=%s", mgrURL)
+	}
+	maxInstances, err := strconv.Atoi(envOr("MAX_MT5_INSTANCES", "5"))
+	if err != nil || maxInstances < 1 {
+		maxInstances = mt5instances.DefaultMaxInstances
+	}
+	mt5Svc := mt5instances.NewService(st.Pool, marketClient, dockerMgr, maxInstances)
+	gw.SetOnFill(func(_ context.Context, ev gateway.FillEvent) {
+		go mt5Svc.FanOutPlace(context.Background(), mt5instances.FanoutOrder{
+			IntentID:      ev.IntentID,
+			PrimaryTicket: ev.Ticket,
+			IdemKey:       ev.IdemKey,
+			WorkspaceID:   ev.WorkspaceID,
+			Instrument:    ev.Instrument,
+			Symbol:        ev.Symbol,
+			Side:          ev.Side,
+			EntryPrice:    ev.EntryPrice,
+			SL:            ev.SL,
+			TP:            ev.TP,
+		})
+	})
+
 	var syncFn func(context.Context) error
 	if marketClient != nil {
 		go recorder.New(st.Pool, marketClient).Run(runCtx, 60*time.Second)
@@ -129,9 +155,18 @@ func main() {
 			}
 			return err
 		})
-		syncFn = sync.SyncOnce
+		syncFn = func(ctx context.Context) error {
+			err := sync.SyncOnce(ctx)
+			_ = mt5Svc.SyncOnce(ctx)
+			return err
+		}
 		go sync.Run(runCtx, 30*time.Second)
-		go monitor.New(st.Pool, gw, marketClient).Run(runCtx, 10*time.Second)
+		go mt5Svc.RunSync(runCtx, 30*time.Second)
+		mon := monitor.New(st.Pool, gw, marketClient)
+		mon.SetOnFlatten(func(ctx context.Context, ticket string) {
+			mt5Svc.FanOutClose(ctx, ticket)
+		})
+		go mon.Run(runCtx, 10*time.Second)
 		go history.Bootstrap(runCtx, st.Pool, marketClient, func(ctx context.Context) error {
 			seeded, err := gw.EnsureDefaultPaperSlots(ctx)
 			if err != nil {
@@ -150,7 +185,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           api.New(gw, st.Pool, marketClient, syncFn),
+		Handler:           api.NewWithMT5(gw, st.Pool, marketClient, syncFn, mt5Svc),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,

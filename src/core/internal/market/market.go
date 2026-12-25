@@ -128,15 +128,31 @@ type RuntimeConfig struct {
 	TZDSTZone       string
 }
 
+type Target struct {
+	Host     string
+	RPyCPort int
+	GUIPort  int
+}
+
 type Client struct {
 	base    string
 	http    *http.Client
 	mu      sync.RWMutex
 	runtime RuntimeConfig
+	target  Target
 }
 
 func New(baseURL string) *Client {
 	return &Client{base: baseURL, http: &http.Client{Timeout: 30 * time.Second}}
+}
+
+func (c *Client) ForTarget(target Target, cfg RuntimeConfig) *Client {
+	return &Client{
+		base:    c.base,
+		http:    c.http,
+		runtime: cfg,
+		target:  target,
+	}
 }
 
 func (c *Client) SetRuntime(cfg RuntimeConfig) {
@@ -157,6 +173,15 @@ func (c *Client) applyRuntimeHeaders(req *http.Request) {
 	req.Header.Set("X-Broker-TZ-DST-Zone", cfg.TZDSTZone)
 	if cfg.TradingMode != "" {
 		req.Header.Set("X-Trading-Mode", cfg.TradingMode)
+	}
+	if host := strings.TrimSpace(c.target.Host); host != "" {
+		req.Header.Set("X-MT5-Host", host)
+		if c.target.RPyCPort > 0 {
+			req.Header.Set("X-MT5-Port", strconv.Itoa(c.target.RPyCPort))
+		}
+		if c.target.GUIPort > 0 {
+			req.Header.Set("X-MT5-GUI-Port", strconv.Itoa(c.target.GUIPort))
+		}
 	}
 }
 
@@ -211,6 +236,11 @@ func (c *Client) Account(ctx context.Context) (Account, error) {
 	var out Account
 	err := c.get(ctx, "/account", &out)
 	return out, err
+}
+
+func (c *Client) Health(ctx context.Context) error {
+	var out map[string]any
+	return c.get(ctx, "/healthz", &out)
 }
 
 func (c *Client) Bars(ctx context.Context, symbol, timeframe string, count int) ([]Bar, error) {

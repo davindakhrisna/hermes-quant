@@ -66,7 +66,7 @@ else
 	ok 'no ports published'
 fi
 
-for name in postgres mt5 bridge core qdrant brain backup hermes; do
+for name in postgres mt5 mt5-manager mt5-portal bridge core qdrant brain backup hermes; do
 	id=$("${DC[@]}" ps -a -q "$name" 2>/dev/null || true)
 	[[ -n "$id" ]] || fail "service $name is not created"
 	state=$(timeout 15 docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null || true)
@@ -75,7 +75,7 @@ for name in postgres mt5 bridge core qdrant brain backup hermes; do
 	*) fail "service $name is ${state:-unknown}" ;;
 	esac
 done
-ok 'all 8 services healthy'
+ok 'all 10 services healthy'
 
 timeout 15 "${DC[@]}" exec -T postgres sh -c "pg_isready -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\"" >/dev/null
 ok 'postgres accepts connections'
@@ -90,6 +90,12 @@ ok 'brain /healthz'
 timeout 15 "${DC[@]}" exec -T bridge python -c \
 	"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3).status == 200 else 1)"
 ok 'bridge /healthz'
+
+timeout 15 "${DC[@]}" exec -T mt5-portal wget -q -O- http://127.0.0.1:3000/healthz | grep -q '"status":"ok"'
+ok 'mt5-portal /healthz'
+
+timeout 15 "${DC[@]}" exec -T mt5-manager wget -q -O- http://127.0.0.1:8095/healthz | grep -q '"status":"ok"'
+ok 'mt5-manager /healthz'
 
 ws_resp=$(timeout 15 "${DC[@]}" exec -T core curl -sS --max-time 5 --write-out $'\n%{http_code}' http://127.0.0.1:8080/api/workspace) ||
 	fail 'core /api/workspace unreachable'

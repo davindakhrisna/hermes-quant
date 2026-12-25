@@ -1441,3 +1441,91 @@ class ClientSessionTests(unittest.TestCase):
         finally:
             session2.close()
         self.assertEqual(len(attempts), 1)
+
+
+class MultiHostTargetTests(unittest.TestCase):
+    def test_request_mt5_target_defaults_and_validates(self) -> None:
+        self.assertIsNone(bridge._request_mt5_target({}))
+        host, port, gui_url = bridge._request_mt5_target(
+            {
+                "X-MT5-Host": "hermes-quant-mt5-ftmo",
+                "X-MT5-Port": "8001",
+                "X-MT5-GUI-Port": "8091",
+            }
+        )
+        self.assertEqual(host, "hermes-quant-mt5-ftmo")
+        self.assertEqual(port, 8001)
+        self.assertEqual(gui_url, "http://hermes-quant-mt5-ftmo:8091")
+
+        for bad in ("../evil", "mt5:8001", "mt5/path", "mt5 host", ""):
+            if bad == "":
+                continue
+            with self.assertRaises(ValueError):
+                bridge._request_mt5_target({"X-MT5-Host": bad})
+        with self.assertRaises(ValueError):
+            bridge._request_mt5_target({"X-MT5-Host": "mt5-2", "X-MT5-Port": "99999"})
+
+    def test_per_host_locks_are_isolated(self) -> None:
+        default_rpyc = bridge._rpyc_lock()
+        default_gui = bridge._gui_lock()
+        self.assertIs(default_rpyc, bridge._RPYC_LOCK)
+        self.assertIs(default_gui, bridge._GUI_LOCK)
+
+        token = bridge._REQUEST_MT5_TARGET.set(
+            ("hermes-quant-mt5-acc2", 8001, "http://hermes-quant-mt5-acc2:8091")
+        )
+        try:
+            self.assertIsNot(bridge._rpyc_lock(), bridge._RPYC_LOCK)
+            self.assertIsNot(bridge._gui_lock(), bridge._GUI_LOCK)
+            self.assertIs(bridge._rpyc_lock(), bridge._rpyc_lock())
+        finally:
+            bridge._REQUEST_MT5_TARGET.reset(token)
+
+    def test_http_handler_routes_target_host_and_rejects_bad_header(self) -> None:
+        seen_targets: list[tuple[str, int, str]] = []
+
+        def fake_health_probe() -> dict:
+            seen_targets.append(bridge._current_mt5_target())
+            host, _, _ = bridge._current_mt5_target()
+            return {"status": "ok", "mt5_host": host}
+
+        server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
+        port = server.server_address[1]
+        thread = bridge.threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with unittest.mock.patch.object(
+                bridge, "health_probe", side_effect=fake_health_probe
+            ):
+                req = bridge.urllib.request.Request(
+                    f"http://127.0.0.1:{port}/healthz",
+                    headers={
+                        "X-MT5-Host": "hermes-quant-mt5-ftmo",
+                        "X-MT5-Port": "8001",
+                        "X-MT5-GUI-Port": "8091",
+                    },
+                )
+                with bridge.urllib.request.urlopen(req, timeout=5) as resp:
+                    body = bridge.json.loads(resp.read())
+                self.assertEqual(body["mt5_host"], "hermes-quant-mt5-ftmo")
+                self.assertEqual(
+                    seen_targets[-1],
+                    (
+                        "hermes-quant-mt5-ftmo",
+                        8001,
+                        "http://hermes-quant-mt5-ftmo:8091",
+                    ),
+                )
+
+                bad_req = bridge.urllib.request.Request(
+                    f"http://127.0.0.1:{port}/healthz",
+                    headers={"X-MT5-Host": "bad/host"},
+                )
+                with self.assertRaises(bridge.urllib.error.HTTPError) as ctx:
+                    bridge.urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)

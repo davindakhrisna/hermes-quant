@@ -21,14 +21,19 @@ import (
 )
 
 type Monitor struct {
-	pool   *pgxpool.Pool
-	gw     *gateway.Gateway
-	market *market.Client
-	now    func() time.Time
+	pool      *pgxpool.Pool
+	gw        *gateway.Gateway
+	market    *market.Client
+	now       func() time.Time
+	onFlatten func(context.Context, string)
 }
 
 func New(pool *pgxpool.Pool, gw *gateway.Gateway, client *market.Client) *Monitor {
 	return &Monitor{pool: pool, gw: gw, market: client, now: time.Now}
+}
+
+func (m *Monitor) SetOnFlatten(fn func(context.Context, string)) {
+	m.onFlatten = fn
 }
 
 func (m *Monitor) Run(ctx context.Context, interval time.Duration) {
@@ -300,6 +305,9 @@ func (m *Monitor) flattenForSchedule(ctx context.Context, brokerPositions []mark
 				firstErr = rerr
 			}
 			continue
+		}
+		if m.onFlatten != nil {
+			m.onFlatten(ctx, ticketStr)
 		}
 		log.Printf("monitor: %s closed %s (%s) at %v (profit=%.2f comm=%.2f swap=%.2f)",
 			reason, ticketStr, pos.Symbol, price, costs.Profit, costs.Commission, costs.Swap)

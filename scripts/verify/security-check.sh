@@ -82,7 +82,7 @@ config=$("${DC[@]}" config --format json) || fail "compose config failed"
 
 bad_ports=$(jq -r '[.services | to_entries[] | .key as $s | (.value.ports // [])[] | select((.host_ip // "") != "127.0.0.1" and (.host_ip // "") != "::1") | "\($s):\(.host_ip // "?"):\(.published)"] | join(", ")' <<<"$config")
 [[ -z "$bad_ports" ]] || fail "non-loopback published port: $bad_ports"
-unexpected_ports=$(jq -r '[.services | to_entries[] | select(.key != "mt5" and .key != "hermes") | .key as $s | (.value.ports // [])[] | "\($s):\(.published)"] | join(", ")' <<<"$config")
+unexpected_ports=$(jq -r '[.services | to_entries[] | select(.key != "mt5-portal" and .key != "hermes") | .key as $s | (.value.ports // [])[] | "\($s):\(.published)"] | join(", ")' <<<"$config")
 [[ -z "$unexpected_ports" ]] || fail "unexpected published port: $unexpected_ports"
 rpyc_ports=$(jq -r '[.services.mt5.ports // [] | .[] | select(.target == 8001 or .published == "8001")] | length' <<<"$config")
 [[ "$rpyc_ports" == "0" ]] || fail "mt5 RPyC port 8001 must not be published"
@@ -103,6 +103,8 @@ done < <(jq -r '.services[].image' <<<"$config")
 
 expected_nets="postgres=data
 mt5=execution
+mt5-portal=control,execution
+mt5-manager=control
 bridge=control,execution
 core=app,control,data
 qdrant=app
@@ -138,14 +140,14 @@ for svc in core brain bridge; do
 done
 
 existing=0
-for name in postgres mt5 bridge core qdrant brain backup hermes; do
+for name in postgres mt5 mt5-manager mt5-portal bridge core qdrant brain backup hermes; do
 	id=$("${DC[@]}" ps -a -q "$name" 2>/dev/null || true)
 	[[ -n "$id" ]] || continue
 	existing=$((existing + 1))
 	opts=$(docker inspect --format '{{json .HostConfig.SecurityOpt}}' "$id" 2>/dev/null || true)
 	[[ "$opts" == *"no-new-privileges:true"* ]] || fail "$name lacks no-new-privileges"
 	case "$name" in
-	core | brain | bridge | backup)
+	core | brain | bridge | backup | mt5-manager | mt5-portal)
 		user=$(docker inspect --format '{{.Config.User}}' "$id" 2>/dev/null || true)
 		case "$user" in
 		"" | root | 0 | 0:*) fail "$name runs as root" ;;
@@ -155,8 +157,8 @@ for name in postgres mt5 bridge core qdrant brain backup hermes; do
 done
 if ((existing == 0)); then
 	echo "note: no containers found; runtime checks skipped (static checks passed)"
-elif ((existing < 8)); then
-	fail "only $existing/8 expected containers exist; start the full stack before the security check"
+elif ((existing < 10)); then
+	fail "only $existing/10 expected containers exist; start the full stack before the security check"
 fi
 
 echo "ok: secrets untracked, loopback only, images pinned, topology isolated, hardening present"

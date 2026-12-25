@@ -63,6 +63,21 @@ class DashboardStaticTests(unittest.TestCase):
         self.assertIn('_get("/api/broker", timeout=35.0)', source)
         self.assertIn("items[:capped]", source)
 
+    def test_mt5_instance_crud_routes_and_primary_protection_present(self):
+        api_source = PLUGIN_API.read_text(encoding="utf-8")
+        for needle in (
+            '@router.get("/mt5/instances")',
+            '@router.post("/mt5/instances")',
+            '@router.patch("/mt5/instances/{slug}")',
+            '@router.delete("/mt5/instances/{slug}")',
+            '@router.post("/mt5/instances/{slug}/restart")',
+            '@router.get("/mt5/executions")',
+        ):
+            self.assertIn(needle, api_source)
+        js_source = INDEX_JS.read_text(encoding="utf-8")
+        self.assertIn("function MT5InstancesPanel(", js_source)
+        self.assertIn("if (inst.is_primary) return;", js_source)
+
     def test_ui_never_calls_live_switch_or_injects_html(self):
         source = INDEX_JS.read_text(encoding="utf-8")
         for needle in (

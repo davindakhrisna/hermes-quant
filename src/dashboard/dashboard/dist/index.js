@@ -369,6 +369,13 @@
 			});
 		}
 
+		function patch(path, body) {
+			return request(path, {
+				method: "PATCH",
+				body: JSON.stringify(body || {}),
+			});
+		}
+
 		function del(path) {
 			return request(path, { method: "DELETE" });
 		}
@@ -2504,6 +2511,587 @@
 			);
 		}
 
+		function MT5InstancesPanel(props) {
+			var listRes = useJson("/mt5/instances", props.rev, 15000);
+			var execRes = useJson("/mt5/executions?limit=25", props.rev, 15000);
+			var pendingState = usePending();
+			var pending = pendingState.pending;
+			var [slug, setSlug] = React.useState("");
+			var [displayName, setDisplayName] = React.useState("");
+			var [mode, setMode] = React.useState(props.defaultMode || "HERETIC");
+			var [maxRisk, setMaxRisk] = React.useState("");
+
+			var data = listRes.data || {};
+			var instances = Array.isArray(data.instances) ? data.instances : [];
+			var maxInstances = data.max_instances || 5;
+			var portalURL = data.portal_url || "";
+			var executions = (execRes.data && execRes.data.executions) || [];
+
+			function createInstance() {
+				var cleanSlug = String(slug || "")
+					.trim()
+					.toLowerCase();
+				var riskVal;
+				if (!/^[a-z0-9][a-z0-9-]{1,23}$/.test(cleanSlug)) {
+					props.notify(
+						"Slug must be 2-24 lowercase letters, digits, or hyphens.",
+						"error",
+					);
+					return;
+				}
+				var payload = {
+					slug: cleanSlug,
+					name: String(displayName || "").trim() || cleanSlug.toUpperCase(),
+					trading_mode: mode,
+				};
+				if (String(maxRisk || "").trim() !== "") {
+					riskVal = Number(maxRisk);
+					if (!isFinite(riskVal) || riskVal <= 0 || riskVal > 10) {
+						props.notify("Max risk % must be between 0 and 10.", "error");
+						return;
+					}
+					payload.max_risk_pct = riskVal;
+				}
+				if (!pendingState.start("mt5-create")) return;
+				post("/mt5/instances", payload)
+					.then(function () {
+						setSlug("");
+						setDisplayName("");
+						setMaxRisk("");
+						props.notify(
+							"Created MT5 container '" +
+								cleanSlug +
+								"'. Open the MT5 terminal portal to log in to your broker.",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify(
+							"Create MT5 instance failed: " + errorMessage(err),
+							"error",
+						);
+					})
+					.finally(pendingState.finish);
+			}
+
+			function toggleEnabled(inst) {
+				if (inst.is_primary) return;
+				if (!pendingState.start("mt5-toggle-" + inst.slug)) return;
+				patch("/mt5/instances/" + encodeURIComponent(inst.slug), {
+					enabled: !inst.enabled,
+				})
+					.then(function () {
+						props.notify(
+							inst.name +
+								(inst.enabled
+									? " paused from trade fan-out."
+									: " enabled for trade fan-out."),
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Update failed: " + errorMessage(err), "error");
+					})
+					.finally(pendingState.finish);
+			}
+
+			function resumeInstance(inst) {
+				if (inst.is_primary) return;
+				if (!pendingState.start("mt5-resume-" + inst.slug)) return;
+				patch("/mt5/instances/" + encodeURIComponent(inst.slug), {
+					halted: false,
+				})
+					.then(function () {
+						props.notify("Resumed " + inst.name + ".", "ok");
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Resume failed: " + errorMessage(err), "error");
+					})
+					.finally(pendingState.finish);
+			}
+
+			function restartInstance(inst) {
+				if (
+					!window.confirm(
+						"Restart MT5 Docker container for '" + inst.name + "'?",
+					)
+				) {
+					return;
+				}
+				if (!pendingState.start("mt5-restart-" + inst.slug)) return;
+				post("/mt5/instances/" + encodeURIComponent(inst.slug) + "/restart", {})
+					.then(function () {
+						props.notify(
+							"Restarted MT5 container for " + inst.name + ".",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						props.notify("Restart failed: " + errorMessage(err), "error");
+					})
+					.finally(pendingState.finish);
+			}
+
+			function deleteInstance(inst, force) {
+				if (inst.is_primary) return;
+				var promptText = force
+					? "Instance '" +
+						inst.name +
+						"' has open tracked positions. Force-delete the Docker container AND its persistent MT5 volume permanently?"
+					: "Permanently delete MT5 instance '" +
+						inst.name +
+						"'? This destroys Docker container '" +
+						inst.container_name +
+						"' and its config volume forever.";
+				if (!window.confirm(promptText)) return;
+				if (!pendingState.start("mt5-delete-" + inst.slug)) return;
+				del(
+					"/mt5/instances/" +
+						encodeURIComponent(inst.slug) +
+						(force ? "?force=true" : ""),
+				)
+					.then(function () {
+						props.notify(
+							"Permanently deleted MT5 instance '" + inst.name + "'.",
+							"ok",
+						);
+						props.reload();
+					})
+					.catch(function (err) {
+						var msg = errorMessage(err);
+						if (!force && msg.toLowerCase().indexOf("open position") >= 0) {
+							pendingState.finish();
+							deleteInstance(inst, true);
+							return;
+						}
+						props.notify("Delete failed: " + msg, "error");
+					})
+					.finally(pendingState.finish);
+			}
+
+			return h(
+				"div",
+				{ className: "q-stack" },
+				h(
+					Card,
+					{
+						title:
+							"MT5 Accounts & Containers (" +
+							instances.length +
+							" / " +
+							maxInstances +
+							")",
+						sub: "Fan-out execution mirrors live orders across every enabled MT5 instance with independent lot sizing per account. The primary MT5 instance is mandatory and cannot be deleted.",
+						right: portalURL
+							? h(
+									"a",
+									{
+										className: "q-button q-button-sm",
+										href: portalURL,
+										target: "_blank",
+										rel: "noopener noreferrer",
+									},
+									"Open MT5 Selector Portal",
+								)
+							: null,
+					},
+					h(DataErrors, { sources: [["MT5 Instances", listRes]] }),
+					h(
+						"div",
+						{ className: "q-scroll" },
+						h(
+							"table",
+							{ className: "q-table" },
+							h(
+								"thead",
+								null,
+								h(
+									"tr",
+									null,
+									h("th", null, "Instance"),
+									h("th", null, "Container"),
+									h("th", null, "Account"),
+									h("th", { className: "q-num" }, "Equity"),
+									h("th", null, "Mode"),
+									h("th", null, "Status"),
+									h("th", null, "Actions"),
+								),
+							),
+							h(
+								"tbody",
+								null,
+								instances.map(function (inst) {
+									var cState =
+										(inst.container &&
+											(inst.container.health || inst.container.state)) ||
+										"unknown";
+									var cTone =
+										cState === "healthy" || cState === "running"
+											? "q-badge-pos"
+											: "q-badge-warn";
+									var statusText = inst.halted
+										? "HALTED"
+										: inst.enabled
+											? "ACTIVE"
+											: "PAUSED";
+									var statusTone = inst.halted
+										? "q-badge-neg"
+										: inst.enabled
+											? "q-badge-live"
+											: "q-badge-warn";
+									var acctText = inst.broker_login
+										? inst.broker_login + "@" + (inst.broker_server || "-")
+										: "Not logged in";
+									return h(
+										"tr",
+										{ key: inst.slug },
+										h(
+											"td",
+											null,
+											h("div", { className: "q-strong" }, inst.name),
+											h(
+												"div",
+												{ className: "q-small q-muted q-mono" },
+												inst.slug,
+												inst.is_primary
+													? h(
+															"span",
+															{
+																className: "q-badge q-badge-live",
+																style: { marginLeft: "6px" },
+															},
+															"PRIMARY",
+														)
+													: null,
+											),
+										),
+										h(
+											"td",
+											null,
+											h(
+												"span",
+												{ className: cls("q-badge", cTone) },
+												String(cState).toUpperCase(),
+											),
+											h(
+												"div",
+												{ className: "q-small q-muted q-mono" },
+												inst.container_name,
+											),
+										),
+										h(
+											"td",
+											null,
+											h("div", { className: "q-mono q-small" }, acctText),
+											inst.last_error
+												? h(
+														"div",
+														{ className: "q-small q-neg q-wrap" },
+														inst.last_error,
+													)
+												: inst.halt_reason
+													? h(
+															"div",
+															{ className: "q-small q-neg q-wrap" },
+															inst.halt_reason,
+														)
+													: null,
+										),
+										h(
+											"td",
+											{ className: "q-num q-mono" },
+											inst.equity > 0
+												? num(inst.equity, 2) + " " + (inst.currency || "")
+												: "-",
+											h(
+												"div",
+												{ className: "q-small q-muted" },
+												"Open: " + (inst.open_positions || 0),
+											),
+										),
+										h("td", { className: "q-mono" }, inst.trading_mode || "-"),
+										h(
+											"td",
+											null,
+											h(
+												"span",
+												{ className: cls("q-badge", statusTone) },
+												statusText,
+											),
+										),
+										h(
+											"td",
+											null,
+											h(
+												"div",
+												{ className: "q-row-tight" },
+												portalURL
+													? h(
+															"a",
+															{
+																className: "q-button q-button-sm",
+																href:
+																	portalURL +
+																	"/?instance=" +
+																	encodeURIComponent(inst.slug),
+																target: "_blank",
+																rel: "noopener noreferrer",
+															},
+															"Desktop",
+														)
+													: null,
+												!inst.is_primary
+													? h(
+															"button",
+															{
+																className: "q-button q-button-sm",
+																disabled: pending !== "",
+																onClick: function () {
+																	toggleEnabled(inst);
+																},
+															},
+															inst.enabled ? "Pause" : "Enable",
+														)
+													: null,
+												!inst.is_primary && inst.halted
+													? h(
+															"button",
+															{
+																className:
+																	"q-button q-button-sm q-button-primary",
+																disabled: pending !== "",
+																onClick: function () {
+																	resumeInstance(inst);
+																},
+															},
+															"Resume",
+														)
+													: null,
+												h(
+													"button",
+													{
+														className: "q-button q-button-sm q-button-ghost",
+														disabled: pending !== "",
+														onClick: function () {
+															restartInstance(inst);
+														},
+													},
+													pending === "mt5-restart-" + inst.slug
+														? "Restarting..."
+														: "Restart",
+												),
+												inst.is_primary
+													? h(
+															"span",
+															{ className: "q-small q-muted" },
+															"Protected",
+														)
+													: h(
+															"button",
+															{
+																className:
+																	"q-button q-button-sm q-button-danger",
+																disabled: pending !== "",
+																onClick: function () {
+																	deleteInstance(inst, false);
+																},
+															},
+															pending === "mt5-delete-" + inst.slug
+																? "Deleting..."
+																: "Delete",
+														),
+											),
+										),
+									);
+								}),
+							),
+						),
+					),
+					h("div", { className: "q-divider" }),
+					h(
+						"div",
+						{ className: "q-stack" },
+						h("div", { className: "q-strong" }, "Add MT5 Instance"),
+						h(
+							"div",
+							{ className: "q-form-grid" },
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Instance slug"),
+								h("input", {
+									className: "q-input",
+									type: "text",
+									placeholder: "ftmo-100k",
+									value: slug,
+									onChange: function (e) {
+										setSlug(e.target.value);
+									},
+								}),
+							),
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Display name"),
+								h("input", {
+									className: "q-input",
+									type: "text",
+									placeholder: "FTMO 100k",
+									value: displayName,
+									onChange: function (e) {
+										setDisplayName(e.target.value);
+									},
+								}),
+							),
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Execution mode"),
+								h(
+									"select",
+									{
+										className: "q-select",
+										value: mode,
+										onChange: function (e) {
+											setMode(e.target.value);
+										},
+									},
+									h("option", { value: "HERETIC" }, "HERETIC (GUI manual)"),
+									h("option", { value: "NORMAL" }, "NORMAL (API)"),
+								),
+							),
+							h(
+								"label",
+								{ className: "q-field" },
+								h("span", null, "Max risk % override (optional)"),
+								h("input", {
+									className: "q-input",
+									type: "number",
+									step: "0.1",
+									min: "0.05",
+									max: "10",
+									placeholder: "Inherit global",
+									value: maxRisk,
+									onChange: function (e) {
+										setMaxRisk(e.target.value);
+									},
+								}),
+							),
+						),
+						h(
+							"div",
+							{ className: "q-row-tight" },
+							h(
+								"button",
+								{
+									className: "q-button q-button-primary",
+									disabled: pending !== "" || instances.length >= maxInstances,
+									onClick: createInstance,
+								},
+								pending === "mt5-create"
+									? "Creating container..."
+									: "Create MT5 Instance",
+							),
+							h(
+								"span",
+								{ className: "q-small q-muted" },
+								"Spins up a dedicated MT5 Docker container + persistent volume immediately.",
+							),
+						),
+					),
+				),
+				executions.length > 0
+					? h(
+							Card,
+							{
+								title: "Recent Fan-Out Executions",
+								sub: "Secondary MT5 account executions mirrored from primary live trades.",
+							},
+							h(
+								"div",
+								{ className: "q-scroll" },
+								h(
+									"table",
+									{ className: "q-table" },
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "Instance"),
+											h("th", null, "Symbol"),
+											h("th", null, "Side"),
+											h("th", { className: "q-num" }, "Lot"),
+											h("th", null, "Ticket"),
+											h("th", null, "State"),
+											h("th", { className: "q-num" }, "Profit"),
+											h("th", null, "Detail"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										executions.map(function (ex) {
+											var stTone =
+												ex.state === "open" || ex.state === "closed"
+													? "q-badge-pos"
+													: ex.state === "skipped"
+														? "q-badge-warn"
+														: "q-badge-neg";
+											return h(
+												"tr",
+												{ key: ex.id },
+												h("td", null, ex.instance_name || ex.instance_slug),
+												h("td", { className: "q-mono" }, ex.symbol || "-"),
+												h(
+													"td",
+													{ className: "q-mono" },
+													String(ex.side || "").toUpperCase(),
+												),
+												h(
+													"td",
+													{ className: "q-num q-mono" },
+													ex.volume > 0 ? num(ex.volume, 2) : "-",
+												),
+												h("td", { className: "q-mono" }, ex.ticket || "-"),
+												h(
+													"td",
+													null,
+													h(
+														"span",
+														{ className: cls("q-badge", stTone) },
+														String(ex.state || "").toUpperCase(),
+													),
+												),
+												h(
+													"td",
+													{
+														className: cls("q-num q-mono", toneFor(ex.profit)),
+													},
+													ex.profit === null || ex.profit === undefined
+														? "-"
+														: signed(ex.profit, 2),
+												),
+												h(
+													"td",
+													{ className: "q-small q-muted q-wrap" },
+													ex.error_message || "-",
+												),
+											);
+										}),
+									),
+								),
+							),
+						)
+					: null,
+			);
+		}
+
 		function BrokerView(props) {
 			var broker = useJson("/broker", props.rev, 30000);
 			var pendingState = usePending();
@@ -2785,6 +3373,12 @@
 						),
 					),
 				),
+				h(MT5InstancesPanel, {
+					rev: props.rev,
+					notify: props.notify,
+					reload: props.reload,
+					defaultMode: (b.settings && b.settings.trading_mode) || "HERETIC",
+				}),
 			);
 		}
 

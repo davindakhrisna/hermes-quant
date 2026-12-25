@@ -22,26 +22,33 @@ import (
 	"hermes-quant/core/internal/gate"
 	"hermes-quant/core/internal/gateway"
 	"hermes-quant/core/internal/market"
+	"hermes-quant/core/internal/mt5instances"
 	"hermes-quant/core/internal/recon"
 	"hermes-quant/core/internal/risk"
 	"hermes-quant/core/internal/sizing"
 )
 
 type Server struct {
-	gw         *gateway.Gateway
-	pool       *pgxpool.Pool
-	market     *market.Client
-	syncFn     func(context.Context) error
-	adminToken string
+	gw           *gateway.Gateway
+	pool         *pgxpool.Pool
+	market       *market.Client
+	syncFn       func(context.Context) error
+	mt5Instances *mt5instances.Service
+	adminToken   string
 }
 
 func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, syncFn func(context.Context) error) http.Handler {
+	return NewWithMT5(gw, pool, marketClient, syncFn, nil)
+}
+
+func NewWithMT5(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, syncFn func(context.Context) error, mt5Svc *mt5instances.Service) http.Handler {
 	s := &Server{
-		gw:         gw,
-		pool:       pool,
-		market:     marketClient,
-		syncFn:     syncFn,
-		adminToken: os.Getenv("CORE_ADMIN_TOKEN"),
+		gw:           gw,
+		pool:         pool,
+		market:       marketClient,
+		syncFn:       syncFn,
+		mt5Instances: mt5Svc,
+		adminToken:   os.Getenv("CORE_ADMIN_TOKEN"),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
@@ -78,6 +85,12 @@ func New(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Client, s
 	mux.HandleFunc("POST /api/canonical-symbols/{canonical}", s.adminOnly(s.setCanonicalSymbol))
 	mux.HandleFunc("GET /api/broker", s.brokerStatus)
 	mux.HandleFunc("POST /api/broker/settings", s.adminOnly(s.updateBrokerSettings))
+	mux.HandleFunc("GET /api/mt5/instances", s.listMT5Instances)
+	mux.HandleFunc("POST /api/mt5/instances", s.adminOnly(s.createMT5Instance))
+	mux.HandleFunc("PATCH /api/mt5/instances/{slug}", s.adminOnly(s.updateMT5Instance))
+	mux.HandleFunc("DELETE /api/mt5/instances/{slug}", s.adminOnly(s.deleteMT5Instance))
+	mux.HandleFunc("POST /api/mt5/instances/{slug}/restart", s.adminOnly(s.restartMT5Instance))
+	mux.HandleFunc("GET /api/mt5/executions", s.listMT5Executions)
 	mux.HandleFunc("GET /api/positions", s.positions)
 	mux.HandleFunc("GET /api/deals", s.deals)
 	mux.HandleFunc("GET /api/reconciliation", s.reconciliation)
@@ -737,6 +750,9 @@ func (s *Server) closePosition(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, statusFor(err), err)
 		return
 	}
+	if s.mt5Instances != nil {
+		go s.mt5Instances.FanOutClose(context.Background(), ticket)
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -764,10 +780,10 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var symbol, side string
-	var curSL, initialSL, curTP float64
+	var openPrice, curSL, initialSL, curTP float64
 	err = s.pool.QueryRow(r.Context(),
-		"SELECT symbol, side, sl, COALESCE(initial_sl, sl), tp FROM positions WHERE ticket = $1", ticket).
-		Scan(&symbol, &side, &curSL, &initialSL, &curTP)
+		"SELECT symbol, side, open_price, sl, COALESCE(initial_sl, sl), tp FROM positions WHERE ticket = $1", ticket).
+		Scan(&symbol, &side, &openPrice, &curSL, &initialSL, &curTP)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, errors.New("api: position not found"))
@@ -851,6 +867,9 @@ func (s *Server) modifyPosition(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.pool.Exec(r.Context(), "UPDATE positions SET sl = $1, tp = $2 WHERE ticket = $3", newSL, newTP, ticket); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	if s.mt5Instances != nil {
+		go s.mt5Instances.FanOutModify(context.Background(), ticket, openPrice, newSL, newTP)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "sl": newSL, "initial_sl": initialSL, "tp": newTP})
 }

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -55,6 +56,13 @@ HEALTHZ_LOCK_TIMEOUT = float(os.environ.get("HEALTHZ_LOCK_TIMEOUT", "1"))
 HEALTHZ_GUI_TIMEOUT = float(os.environ.get("HEALTHZ_GUI_TIMEOUT", "1.5"))
 _RPYC_LOCK = threading.RLock()
 _GUI_LOCK = threading.RLock()
+_HOST_LOCKS_GUARD = threading.Lock()
+_HOST_RPYC_LOCKS: dict[tuple[str, int], threading.RLock] = {}
+_HOST_GUI_LOCKS: dict[tuple[str, int], threading.RLock] = {}
+MT5_HOST_HEADER = "X-MT5-Host"
+MT5_PORT_HEADER = "X-MT5-Port"
+MT5_GUI_PORT_HEADER = "X-MT5-GUI-Port"
+_MT5_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 DEADLINE_HEADER = "X-Deadline-Ms"
 OPERATION_ID_HEADER = "X-Operation-Id"
 DONE_RETCODE = 10009
@@ -114,6 +122,82 @@ _REQUEST_DEADLINE_MS: contextvars.ContextVar[int | None] = contextvars.ContextVa
 _REQUEST_OPERATION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "bridge_request_operation_id", default=None
 )
+_REQUEST_MT5_TARGET: contextvars.ContextVar[tuple[str, int, str] | None] = (
+    contextvars.ContextVar("bridge_request_mt5_target", default=None)
+)
+
+
+def _default_gui_port() -> int:
+    parsed = urlparse(GUI_AGENT_URL)
+    return parsed.port or 8091
+
+
+def _current_mt5_target() -> tuple[str, int, str]:
+    target = _REQUEST_MT5_TARGET.get()
+    if target is not None:
+        return target
+    return MT5_HOST, MT5_PORT, GUI_AGENT_URL
+
+
+def _rpyc_lock() -> threading.RLock:
+    host, port, _ = _current_mt5_target()
+    if host == MT5_HOST and port == MT5_PORT:
+        return _RPYC_LOCK
+    key = (host, port)
+    with _HOST_LOCKS_GUARD:
+        lock = _HOST_RPYC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _HOST_RPYC_LOCKS[key] = lock
+        return lock
+
+
+def _gui_lock() -> threading.RLock:
+    host, port, _ = _current_mt5_target()
+    if host == MT5_HOST and port == MT5_PORT:
+        return _GUI_LOCK
+    key = (host, port)
+    with _HOST_LOCKS_GUARD:
+        lock = _HOST_GUI_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _HOST_GUI_LOCKS[key] = lock
+        return lock
+
+
+def _request_mt5_target(headers) -> tuple[str, int, str] | None:
+    raw_host = (headers.get(MT5_HOST_HEADER) or "").strip()
+    raw_port = (headers.get(MT5_PORT_HEADER) or "").strip()
+    raw_gui_port = (headers.get(MT5_GUI_PORT_HEADER) or "").strip()
+    if not raw_host and not raw_port and not raw_gui_port:
+        return None
+    host = raw_host or MT5_HOST
+    if not _MT5_HOST_RE.fullmatch(host) or ".." in host:
+        raise ValueError(f"invalid {MT5_HOST_HEADER}: {host!r}")
+    port = MT5_PORT
+    if raw_port:
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError(f"invalid {MT5_PORT_HEADER}: {raw_port!r}") from exc
+        if port < 1 or port > 65535:
+            raise ValueError(f"{MT5_PORT_HEADER} out of range: {port}")
+    gui_port = _default_gui_port()
+    if raw_gui_port:
+        try:
+            gui_port = int(raw_gui_port)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid {MT5_GUI_PORT_HEADER}: {raw_gui_port!r}"
+            ) from exc
+        if gui_port < 1 or gui_port > 65535:
+            raise ValueError(f"{MT5_GUI_PORT_HEADER} out of range: {gui_port}")
+    if host == MT5_HOST and port == MT5_PORT and not raw_gui_port:
+        gui_url = GUI_AGENT_URL
+    else:
+        gui_url = f"http://{host}:{gui_port}"
+    return host, port, gui_url
+
 
 TIMEFRAMES = {
     "M1": 1,
@@ -247,7 +331,8 @@ class TransientFailure(BridgeError):
 
 
 def connect() -> MetaTrader5:
-    client = MetaTrader5(host=MT5_HOST, port=MT5_PORT)
+    host, port, _ = _current_mt5_target()
+    client = MetaTrader5(host=host, port=port)
     try:
         if not client.initialize():
             raise RuntimeError(f"initialize failed: {client.last_error()}")
@@ -670,7 +755,8 @@ def _tick_tolerance(info, digits: int) -> float:
 
 def _locked_call(client, fn, *, timeout: float | None = None, ambiguous: bool = False):
     wait = 2.0 if timeout is None else max(0.01, timeout)
-    if not _RPYC_LOCK.acquire(timeout=wait):
+    lock = _rpyc_lock()
+    if not lock.acquire(timeout=wait):
         message = f"rpyc lock busy for {wait:.2f}s"
         if ambiguous:
             raise AmbiguousExecution(message)
@@ -678,20 +764,20 @@ def _locked_call(client, fn, *, timeout: float | None = None, ambiguous: bool = 
     try:
         return fn()
     finally:
-        _RPYC_LOCK.release()
+        lock.release()
 
 
 class _ClientSession:
     def __init__(self) -> None:
         self._client = None
-        with _RPYC_LOCK:
+        with _rpyc_lock():
             self._client = connect()
 
     def close(self) -> None:
         client = self._client
         self._client = None
         if client is not None:
-            with _RPYC_LOCK:
+            with _rpyc_lock():
                 close_rpyc(client)
 
     def call_fn(
@@ -706,8 +792,9 @@ class _ClientSession:
         wait = 2.0 if timeout is None else max(0.01, timeout)
         transport_error: Exception | None = None
         attempts = (0, 1) if retry else (0,)
+        lock = _rpyc_lock()
         for attempt in attempts:
-            if not _RPYC_LOCK.acquire(timeout=wait):
+            if not lock.acquire(timeout=wait):
                 message = f"rpyc lock busy for {wait:.2f}s"
                 if ambiguous:
                     raise AmbiguousExecution(message)
@@ -735,7 +822,7 @@ class _ClientSession:
                                 error=str(close_exc),
                             )
             finally:
-                _RPYC_LOCK.release()
+                lock.release()
             if attempt == 0 and retry:
                 log_event(
                     "rpyc_reconnect",
@@ -1349,7 +1436,7 @@ def _acquire_gui_lock(deadline_mono: float, what: str) -> None:
     remaining = deadline_mono - time.monotonic()
     if remaining <= 0:
         raise TransientFailure(f"deadline expired waiting for GUI lock ({what})")
-    if not _GUI_LOCK.acquire(timeout=min(remaining, max(0.05, GUI_LOCK_WAIT))):
+    if not _gui_lock().acquire(timeout=min(remaining, max(0.05, GUI_LOCK_WAIT))):
         raise TransientFailure(f"GUI operation lock busy for {GUI_LOCK_WAIT}s ({what})")
 
 
@@ -1363,7 +1450,8 @@ def _current_operation_id() -> str:
 def _gui_call(
     path: str, payload: dict | None = None, timeout: float | None = None
 ) -> dict:
-    url = f"{GUI_AGENT_URL}{path}"
+    _, _, gui_url = _current_mt5_target()
+    url = f"{gui_url}{path}"
     data = None if payload is None else json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"} if data is not None else {}
     call_deadline = _CALL_DEADLINE_MS.get()
@@ -1725,7 +1813,7 @@ def order_payload_gui(client: MetaTrader5, body: dict) -> dict:
         finally:
             _REQUEST_OPERATION_ID.reset(request_token)
     finally:
-        _GUI_LOCK.release()
+        _gui_lock().release()
 
 
 def close_payload_gui(
@@ -1844,7 +1932,7 @@ def close_payload_gui(
         finally:
             _REQUEST_OPERATION_ID.reset(request_token)
     finally:
-        _GUI_LOCK.release()
+        _gui_lock().release()
 
 
 def modify_payload_gui(client: MetaTrader5, body: dict) -> dict:
@@ -1983,7 +2071,7 @@ def modify_payload_gui(client: MetaTrader5, body: dict) -> dict:
         finally:
             _REQUEST_OPERATION_ID.reset(request_token)
     finally:
-        _GUI_LOCK.release()
+        _gui_lock().release()
 
 
 def _probe_terminal(client: MetaTrader5) -> dict:
@@ -2010,7 +2098,8 @@ def health_probe() -> dict:
     except (BridgeError, RuntimeError, OSError, EOFError) as exc:
         raise TransientFailure(f"gui agent health failed: {exc}") from exc
     wait = max(0.05, float(HEALTHZ_LOCK_TIMEOUT))
-    if not _RPYC_LOCK.acquire(timeout=wait):
+    lock = _rpyc_lock()
+    if not lock.acquire(timeout=wait):
         raise TransientFailure(f"rpyc lock busy for {wait:.2f}s")
     client = None
     try:
@@ -2019,17 +2108,19 @@ def health_probe() -> dict:
             _probe_terminal(client)
         except (RuntimeError, ValueError, TypeError, OSError, EOFError) as exc:
             raise TransientFailure(f"mt5 health probe failed: {exc}") from exc
+        host, _, _ = _current_mt5_target()
         return {
             "status": "ok",
             "service": "bridge",
             "trading_mode": TRADING_MODE,
+            "mt5_host": host,
         }
     finally:
         try:
             if client is not None:
                 close_rpyc(client)
         finally:
-            _RPYC_LOCK.release()
+            lock.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2061,27 +2152,43 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-        if parsed.path == "/healthz":
-            try:
-                payload = health_probe()
-                self._json(200, payload)
-            except (BridgeError, RuntimeError, OSError, EOFError) as exc:
-                log_event(
-                    "health_failed",
-                    error=str(exc),
-                    code=getattr(exc, "code", "health_error"),
-                )
-                self._json(
-                    503,
-                    {
-                        "status": "error",
-                        "error": str(exc),
-                        "code": getattr(exc, "code", "health_error"),
-                    },
-                )
+        target_token = None
+        try:
+            target = _request_mt5_target(self.headers)
+            if target is not None:
+                target_token = _REQUEST_MT5_TARGET.set(target)
+        except ValueError as exc:
+            log_event("request_invalid", path=parsed.path, error=str(exc))
+            self._json(
+                400,
+                {
+                    "error": str(exc),
+                    "code": "validation_error",
+                    "submitted": False,
+                },
+            )
             return
         try:
-            with _RPYC_LOCK:
+            if parsed.path == "/healthz":
+                try:
+                    payload = health_probe()
+                    self._json(200, payload)
+                except (BridgeError, RuntimeError, OSError, EOFError) as exc:
+                    log_event(
+                        "health_failed",
+                        error=str(exc),
+                        code=getattr(exc, "code", "health_error"),
+                    )
+                    self._json(
+                        503,
+                        {
+                            "status": "error",
+                            "error": str(exc),
+                            "code": getattr(exc, "code", "health_error"),
+                        },
+                    )
+                return
+            with _rpyc_lock():
                 tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
                 client = None
                 try:
@@ -2180,13 +2287,20 @@ class Handler(BaseHTTPRequestHandler):
                     "ambiguous": False,
                 },
             )
+        finally:
+            if target_token is not None:
+                _REQUEST_MT5_TARGET.reset(target_token)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         deadline_token = None
         operation_token = None
+        target_token = None
         try:
+            target = _request_mt5_target(self.headers)
+            if target is not None:
+                target_token = _REQUEST_MT5_TARGET.set(target)
             body = self._body()
             tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
             trading_mode = _request_trading_mode(self.headers)
@@ -2218,7 +2332,8 @@ class Handler(BaseHTTPRequestHandler):
                 if remaining <= 0:
                     raise DefiniteRejection("deadline expired before submission")
                 lock_wait = min(lock_wait, remaining)
-            if not _GUI_LOCK.acquire(timeout=max(0.01, lock_wait)):
+            gui_lock = _gui_lock()
+            if not gui_lock.acquire(timeout=max(0.01, lock_wait)):
                 raise TransientFailure(
                     f"bridge mutation lock busy for {lock_wait:.2f}s"
                 )
@@ -2235,7 +2350,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if session is not None:
                     session.close()
-                _GUI_LOCK.release()
+                gui_lock.release()
         except (ValueError, KeyError, TypeError) as exc:
             log_event("request_invalid", path=path, error=str(exc))
             self._json(
@@ -2275,6 +2390,8 @@ class Handler(BaseHTTPRequestHandler):
                 _REQUEST_DEADLINE_MS.reset(deadline_token)
             if operation_token is not None:
                 _REQUEST_OPERATION_ID.reset(operation_token)
+            if target_token is not None:
+                _REQUEST_MT5_TARGET.reset(target_token)
 
     def log_message(self, fmt: str, *args: object) -> None:
         print(f"bridge: {fmt % args}", file=sys.stderr, flush=True)

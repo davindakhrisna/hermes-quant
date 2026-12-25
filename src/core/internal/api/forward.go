@@ -84,6 +84,11 @@ func (s *Server) flattenAllPositions(ctx context.Context, reason string) (int, [
 		}
 		closed++
 	}
+	if s.mt5Instances != nil {
+		for slug, msg := range s.mt5Instances.FanOutCloseAll(ctx) {
+			errs = append(errs, fmt.Sprintf("mt5:%s: %s", slug, msg))
+		}
+	}
 	return closed, errs
 }
 

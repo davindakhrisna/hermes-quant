@@ -165,3 +165,25 @@ func TestRetcodeDefinitelyRejectedIncludesHedgeProhibited(t *testing.T) {
 		t.Fatal("timeout/error/connection retcodes must remain ambiguous")
 	}
 }
+
+func TestClientForTargetSendsInstanceHeaders(t *testing.T) {
+	var gotHost, gotPort, gotGUIPort, gotMode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Header.Get("X-MT5-Host")
+		gotPort = r.Header.Get("X-MT5-Port")
+		gotGUIPort = r.Header.Get("X-MT5-GUI-Port")
+		gotMode = r.Header.Get("X-Trading-Mode")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+
+	base := New(srv.URL)
+	targeted := base.ForTarget(Target{Host: "hermes-quant-mt5-acc2", RPyCPort: 8001, GUIPort: 8091}, RuntimeConfig{TradingMode: "HERETIC"})
+	if err := targeted.Health(context.Background()); err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if gotHost != "hermes-quant-mt5-acc2" || gotPort != "8001" || gotGUIPort != "8091" || gotMode != "HERETIC" {
+		t.Fatalf("unexpected target headers: host=%q port=%q gui=%q mode=%q", gotHost, gotPort, gotGUIPort, gotMode)
+	}
+}
