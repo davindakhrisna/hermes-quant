@@ -12,9 +12,11 @@ import math
 from bisect import bisect_right
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 from engine import Bar, Costs, Result, run
 from indicators.common import atr_last
+from indicators.common import et_datetime as _et_datetime
 from strategies.spec import parse_strategy_spec
 from strategy import make_strategy
 
@@ -126,22 +128,6 @@ def live_costs(client, symbol: str) -> Costs:
     return costs_from_payloads(symbol, tick, info)
 
 
-def _nth_sunday_utc(year: int, month: int, nth: int, hour_utc: int) -> datetime:
-    first = datetime(year, month, 1, tzinfo=UTC)
-    days = (6 - first.weekday()) % 7
-    day = 1 + days + (nth - 1) * 7
-    return datetime(year, month, day, hour_utc, tzinfo=UTC)
-
-
-def _et_datetime(ts: int) -> datetime:
-    utc_dt = datetime.fromtimestamp(int(ts), tz=UTC)
-    year = utc_dt.year
-    dst_start = _nth_sunday_utc(year, 3, 2, 7)  # 02:00 EST -> 07:00 UTC
-    dst_end = _nth_sunday_utc(year, 11, 1, 6)  # 02:00 EDT -> 06:00 UTC
-    offset_hours = 4 if dst_start <= utc_dt < dst_end else 5
-    return utc_dt - timedelta(hours=offset_hours)
-
-
 def _et_parts(ts: int) -> tuple[int, int, int]:
     """Return (weekday Mon=0, hour, minute) in America/New_York without tzdata."""
     local = _et_datetime(ts)
@@ -192,10 +178,9 @@ def _last_weekday(year: int, month: int, weekday: int) -> datetime:
     return last - timedelta(days=offset)
 
 
-def _us_market_holiday_kind(local_dt: datetime) -> tuple[str, int]:
-    """Return (kind, close_mins_et) for US/CME holiday dates: ('full', 0), ('early', 780), or ('', 0)."""
-    y = local_dt.year
-    day = datetime(y, local_dt.month, local_dt.day, tzinfo=UTC)
+@lru_cache(maxsize=2048)
+def _us_market_holiday_ymd(y: int, m: int, d: int, wd: int) -> tuple[str, int]:
+    day = datetime(y, m, d, tzinfo=UTC)
     em, ed = _easter_sunday(y)
     good_friday = datetime(y, em, ed, tzinfo=UTC) - timedelta(days=2)
 
@@ -214,14 +199,21 @@ def _us_market_holiday_kind(local_dt: datetime) -> tuple[str, int]:
         or day == _nth_weekday(y, 2, 0, 3)
         or day == _last_weekday(y, 5, 0)
         or day == _observed_date(y, 6, 19)
-        or (local_dt.month == 7 and local_dt.day == 3 and local_dt.weekday() <= 3)
+        or (m == 7 and d == 3 and wd <= 3)
         or day == _nth_weekday(y, 9, 0, 1)
         or day == thanksgiving
         or day == thanksgiving + timedelta(days=1)
-        or (local_dt.month == 12 and local_dt.day == 24 and local_dt.weekday() <= 3)
+        or (m == 12 and d == 24 and wd <= 3)
     ):
         return "early", 13 * 60
     return "", 0
+
+
+def _us_market_holiday_kind(local_dt: datetime) -> tuple[str, int]:
+    """Return (kind, close_mins_et) for US/CME holiday dates: ('full', 0), ('early', 780), or ('', 0)."""
+    return _us_market_holiday_ymd(
+        local_dt.year, local_dt.month, local_dt.day, local_dt.weekday()
+    )
 
 
 def schedule_block_entry(

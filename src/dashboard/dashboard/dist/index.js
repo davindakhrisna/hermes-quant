@@ -16,6 +16,7 @@
 			"dv-zscore-regime",
 			"htf-trend-pullback",
 			"weekly-sniper",
+			"session-vwap",
 		];
 		var TABS = [
 			{ id: "overview", label: "Overview" },

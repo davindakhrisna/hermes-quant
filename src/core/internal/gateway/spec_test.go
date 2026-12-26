@@ -30,6 +30,7 @@ func TestStrategySpecV2ValidationAndHash(t *testing.T) {
 		"htf-trend-pullback",
 		"technical-basic",
 		"weekly-sniper",
+		"session-vwap",
 	} {
 		if err := base(fam, nil).Validate(); err != nil {
 			t.Fatalf("family %s should validate: %v", fam, err)

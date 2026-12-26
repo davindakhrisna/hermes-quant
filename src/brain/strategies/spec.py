@@ -152,8 +152,17 @@ def parse_strategy_spec(
     rf_raw = _section(raw, "regime_filter")
     ex_raw = _section(raw, "exit")
 
-    default_rr = 1.0 if family in ("mean-reversion", "scalp-momentum") else 2.0
-    default_stop = 1.0 if family == "scalp-momentum" else 1.5
+    default_rr = (
+        1.0
+        if family in ("mean-reversion", "scalp-momentum")
+        else (1.2 if family == "session-vwap" else 2.0)
+    )
+    default_stop = (
+        1.0
+        if family == "scalp-momentum"
+        else (2.0 if family == "session-vwap" else 1.5)
+    )
+    default_max_hold = 20 if family == "session-vwap" else 0
 
     block_raw = rf_raw.get("block_regimes", raw.get("block_regimes"))
     if isinstance(block_raw, (list, tuple)):
@@ -204,7 +213,7 @@ def parse_strategy_spec(
     trail_atr = _float(ex_raw, raw, "trail_atr", 0.0)
     if trail_atr < 0.0:
         raise ValueError("strategy: trail_atr must be >= 0")
-    max_hold_bars = _int(ex_raw, raw, "max_hold_bars", 0)
+    max_hold_bars = _int(ex_raw, raw, "max_hold_bars", default_max_hold)
     if max_hold_bars < 0:
         raise ValueError("strategy: max_hold_bars must be >= 0")
     exit_spec = ExitSpec(

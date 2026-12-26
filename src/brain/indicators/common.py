@@ -8,6 +8,26 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+
+
+@lru_cache(maxsize=64)
+def _ny_dst_bounds(year: int) -> tuple[datetime, datetime]:
+    mar1 = datetime(year, 3, 1, tzinfo=UTC)
+    mar_days = (6 - mar1.weekday()) % 7
+    dst_start = datetime(year, 3, 1 + mar_days + 7, 7, tzinfo=UTC)
+    nov1 = datetime(year, 11, 1, tzinfo=UTC)
+    nov_days = (6 - nov1.weekday()) % 7
+    dst_end = datetime(year, 11, 1 + nov_days, 6, tzinfo=UTC)
+    return dst_start, dst_end
+
+
+def et_datetime(ts: int) -> datetime:
+    utc_dt = datetime.fromtimestamp(int(ts), tz=UTC)
+    dst_start, dst_end = _ny_dst_bounds(utc_dt.year)
+    offset_hours = 4 if dst_start <= utc_dt < dst_end else 5
+    return utc_dt - timedelta(hours=offset_hours)
 
 
 def true_range(prev_close: float, high: float, low: float) -> float:

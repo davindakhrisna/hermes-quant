@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from indicators.common import atr_last, atr_series, ema_series
+from indicators.common import atr_last, atr_series, ema_series, et_datetime
 from indicators.dv_zscore import (
     VSI_REGIME_EXTREME_PANIC,
     VSI_REGIME_OVERHEATED,
@@ -22,6 +22,7 @@ ALL_FAMILIES = (
     "htf-trend-pullback",
     "technical-basic",
     "weekly-sniper",
+    "session-vwap",
 )
 
 
@@ -492,3 +493,145 @@ class TechnicalBasic:
             elif sell and not buy:
                 out[i] = -1
         return out
+
+
+class SessionVWAP:
+    """Intraday NY-session cumulative VWAP band-fade / pullback strategy."""
+
+    def __init__(
+        self,
+        mode: str = "band_fade",
+        start_min_et: int = 570,
+        end_min_et: int = 900,
+        band_mult: float = 2.0,
+        trend_ema: int = 100,
+        max_daily: int = 2,
+        regime_filter: RegimeFilterSpec | None = None,
+        exit_spec: ExitSpec | None = None,
+    ) -> None:
+        if mode not in ("band_fade", "pullback"):
+            raise ValueError(
+                "strategy: session-vwap mode must be 'band_fade' or 'pullback'"
+            )
+        if not (0 <= start_min_et < end_min_et <= 1440):
+            raise ValueError(
+                "strategy: session-vwap requires 0 <= start_min_et < end_min_et <= 1440"
+            )
+        if not math.isfinite(band_mult) or band_mult <= 0:
+            raise ValueError("strategy: session-vwap band_mult must be > 0")
+        if trend_ema < 0:
+            raise ValueError("strategy: session-vwap trend_ema must be >= 0")
+        if max_daily < 0:
+            raise ValueError("strategy: session-vwap max_daily must be >= 0")
+        self.mode = mode
+        self.start_min_et = start_min_et
+        self.end_min_et = end_min_et
+        self.band_mult = band_mult
+        self.trend_ema = trend_ema
+        self.max_daily = max_daily
+        self.regime_filter = regime_filter or RegimeFilterSpec(vsi_enabled=False)
+        self.exit_spec = exit_spec or ExitSpec(
+            stop_atr=2.0, reward_ratio=1.2, max_hold_bars=20
+        )
+        self.atr_period = self.exit_spec.atr_period
+        self.stop_atr = self.exit_spec.stop_atr
+        self.reward_ratio = self.exit_spec.reward_ratio
+        self.be_trigger_r = self.exit_spec.be_trigger_r
+        self.trail_atr = self.exit_spec.trail_atr
+        self.exit_on_reverse = self.exit_spec.exit_on_reverse
+        self.max_hold_bars = self.exit_spec.max_hold_bars
+
+    def stop_distance(self, bars: Sequence) -> float:
+        return atr_last(bars, self.atr_period) * self.stop_atr
+
+    def signals(self, bars: Sequence) -> list[int]:
+        n = len(bars)
+        out = [0] * n
+        warmup = max(self.trend_ema, self.atr_period, 5) + 1
+        if n <= warmup:
+            return out
+        closes = [float(b.close) for b in bars]
+        ema = ema_series(closes, self.trend_ema) if self.trend_ema > 0 else []
+        state = (
+            dvz_series(
+                bars,
+                atr_period=self.atr_period,
+                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
+                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
+            )
+            if self.regime_filter.vsi_enabled
+            else None
+        )
+        cur_day: tuple[int, int, int] | None = None
+        pv = 0.0
+        v = 0.0
+        pv2 = 0.0
+        bars_in_day = 0
+        daily_sigs = 0
+        for i in range(n):
+            bar = bars[i]
+            local = et_datetime(int(bar.ts))
+            day_key = (local.year, local.month, local.day)
+            if day_key != cur_day:
+                cur_day = day_key
+                pv = 0.0
+                v = 0.0
+                pv2 = 0.0
+                bars_in_day = 0
+                daily_sigs = 0
+            close = closes[i]
+            tp = (float(bar.high) + float(bar.low) + close) / 3.0
+            vol = max(1.0, float(getattr(bar, "volume", 0) or 0))
+            pv += tp * vol
+            v += vol
+            pv2 += tp * tp * vol
+            bars_in_day += 1
+            if i < warmup or bars_in_day < 2 or v <= 0.0:
+                continue
+            if state is not None and (
+                state["gap_breaker"][i]
+                or state["regime"][i] in self.regime_filter.block_regimes
+            ):
+                continue
+            minute_et = local.hour * 60 + local.minute
+            if not (self.start_min_et <= minute_et < self.end_min_et):
+                continue
+            if self.max_daily > 0 and daily_sigs >= self.max_daily:
+                continue
+            vwap = pv / v
+            var = max(0.0, pv2 / v - vwap * vwap)
+            sd = math.sqrt(var)
+            if not (math.isfinite(vwap) and math.isfinite(sd)) or sd <= 1e-12:
+                continue
+            if self.trend_ema > 0:
+                if ema[i] <= 0.0:
+                    continue
+                up_ok = close > ema[i]
+                dn_ok = close < ema[i]
+            else:
+                up_ok = True
+                dn_ok = True
+            prev_close = closes[i - 1]
+            sig = 0
+            if self.mode == "band_fade":
+                lower = vwap - self.band_mult * sd
+                upper = vwap + self.band_mult * sd
+                if prev_close <= lower and close > lower and up_ok:
+                    sig = 1
+                elif prev_close >= upper and close < upper and dn_ok:
+                    sig = -1
+            else:
+                open_ = float(bar.open)
+                if up_ok and prev_close <= vwap and close > vwap and close > open_:
+                    sig = 1
+                elif dn_ok and prev_close >= vwap and close < vwap and close < open_:
+                    sig = -1
+            if sig != 0:
+                out[i] = sig
+                daily_sigs += 1
+        return out
+
+    def signal(self, bars: Sequence) -> int:
+        if not bars:
+            return 0
+        return self.signals(bars)[-1]

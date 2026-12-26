@@ -14,6 +14,7 @@ from strategies.families import (
     ALL_FAMILIES,
     DVZScoreRegime,
     HTFTrendPullback,
+    SessionVWAP,
     TechnicalBasic,
     WeeklySniper,
 )
@@ -403,6 +404,17 @@ def make_strategy(params: dict | None, family: str = "donchian-breakout"):
             rsi_period=int(entry.get("rsi_period", 14)),
             rsi_pullback_max=float(entry.get("rsi_pullback_max", 45.0)),
             atr_ratio_cap=float(entry.get("atr_ratio_cap", 0.0)),
+            regime_filter=spec.regime_filter,
+            exit_spec=ex,
+        )
+    if family == "session-vwap":
+        return SessionVWAP(
+            mode=str(entry.get("mode", "band_fade")),
+            start_min_et=int(entry.get("start_min_et", 570)),
+            end_min_et=int(entry.get("end_min_et", 900)),
+            band_mult=float(entry.get("band_mult", 2.0)),
+            trend_ema=int(entry.get("trend_ema", 100)),
+            max_daily=int(entry.get("max_daily", 2)),
             regime_filter=spec.regime_filter,
             exit_spec=ex,
         )

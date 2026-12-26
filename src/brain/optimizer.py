@@ -290,6 +290,34 @@ CANDIDATE_LIBRARY = [
             "exit_on_reverse": True,
         },
     },
+    {
+        "family": "session-vwap",
+        "mode": "band_fade",
+        "start_min_et": 570,
+        "end_min_et": 900,
+        "band_mult": 2.0,
+        "trend_ema": 100,
+        "max_daily": 2,
+        "exit": {
+            "stop_atr": 2.0,
+            "reward_ratio": 1.2,
+            "max_hold_bars": 20,
+        },
+    },
+    {
+        "family": "session-vwap",
+        "mode": "band_fade",
+        "start_min_et": 570,
+        "end_min_et": 900,
+        "band_mult": 1.5,
+        "trend_ema": 100,
+        "max_daily": 2,
+        "exit": {
+            "stop_atr": 2.0,
+            "reward_ratio": 1.5,
+            "max_hold_bars": 20,
+        },
+    },
 ]
 
 
