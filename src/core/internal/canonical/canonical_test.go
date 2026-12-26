@@ -92,6 +92,34 @@ func TestResolveNDX100BrokerSymbol(t *testing.T) {
 	}
 }
 
+func TestResolveQuantTekelKSuffixSymbols(t *testing.T) {
+	for input, want := range map[string]string{
+		"USTEC.k":  "USTEC",
+		"XAUUSD.k": "XAUUSD",
+		"BTCUSD.k": "BTCUSD",
+	} {
+		got, ok := CanonicalOf(input)
+		if !ok || got != want {
+			t.Fatalf("CanonicalOf(%q) = %q/%v, want %q", input, got, ok, want)
+		}
+	}
+	catalog := []market.SymbolSummary{
+		{Name: "USTEC.k", Description: "NAS 100 Index"},
+		{Name: "XAUUSD.k", Description: "Gold vs US-Dollar"},
+		{Name: "BTCUSD.k", Description: "US Dollar #N-BTC/USD #S-SP #T-SPOT"},
+	}
+	for canonicalName, want := range map[string]string{
+		"USTEC":  "USTEC.k",
+		"XAUUSD": "XAUUSD.k",
+		"BTCUSD": "BTCUSD.k",
+	} {
+		got, ok := MatchSymbol(canonicalName, catalog)
+		if !ok || got != want {
+			t.Fatalf("MatchSymbol(%q) = %q/%v, want %q", canonicalName, got, ok, want)
+		}
+	}
+}
+
 func TestManualOverrideValidation(t *testing.T) {
 	ctx := context.Background()
 	if err := SetManual(ctx, nil, nil, "BAD", "XAUUSD"); err == nil {

@@ -47,12 +47,12 @@ var aliases = map[string][]string{
 
 var descriptionKeywords = map[string][]string{
 	"XAUUSD": {"gold"},
-	"USTEC":  {"nasdaq", "us tech", "tech 100", "tech100", "us100", "ndx"},
+	"USTEC":  {"nasdaq", "us tech", "tech 100", "tech100", "us100", "ndx", "nas 100"},
 	"BTCUSD": {"bitcoin", "btc"},
 }
 
 var brokerSuffixes = map[string]bool{
-	"M": true, "C": true, "MC": true, "ECN": true, "RAW": true, "PRO": true,
+	"M": true, "C": true, "MC": true, "K": true, "ECN": true, "RAW": true, "PRO": true,
 	"Z": true, "R": true, "STD": true, "STANDARD": true, "MINI": true,
 	"MICRO": true, "CASH": true, "1": true, "2": true, "3": true,
 }
