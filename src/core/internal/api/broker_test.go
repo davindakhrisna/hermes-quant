@@ -75,6 +75,26 @@ func TestEvaluateBrokerClockStaleTickIsInformational(t *testing.T) {
 	}
 }
 
+func TestEvaluateBrokerClockWeekendAndHolidayDoNotFalseWarnMismatch(t *testing.T) {
+	// Exact live scenario: Saturday 2026-12-26 04:04:52 UTC with FundedNext
+	// BTCUSD frozen at Friday 23:59:59 GMT+2 (2026-12-25 21:59:59 UTC = 1798243199).
+	satNow := time.Date(2026, 12, 26, 4, 4, 52, 0, time.UTC)
+	res := evaluateBrokerClock(1798243199, satNow, 7200)
+	if res.Detected != nil {
+		t.Fatalf("weekend frozen tick must not populate bogus detected offset, got %d", *res.Detected)
+	}
+	if res.Warning == nil || res.Warning.Code != "broker_clock_unverified" || res.Warning.Severity != "info" {
+		t.Fatalf("weekend warning = %+v, want informational broker_clock_unverified", res.Warning)
+	}
+
+	// Christmas Day (2026-12-25 15:00 UTC) with frozen Christmas Eve tick.
+	xmasNow := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+	xmasRes := evaluateBrokerClock(1798143300, xmasNow, 7200)
+	if xmasRes.Detected != nil || xmasRes.Warning == nil || xmasRes.Warning.Code != "broker_clock_unverified" {
+		t.Fatalf("Christmas Day result = %+v, want broker_clock_unverified", xmasRes)
+	}
+}
+
 func TestBarTimestampWarning(t *testing.T) {
 	now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
 	ok := now.Add(-15 * time.Minute)

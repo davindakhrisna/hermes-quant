@@ -8,7 +8,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ENV_FILE="${ENV_FILE:-.env}"
 export ENV_FILE
 DC=(docker compose --env-file "$ENV_FILE" --profile hermes)
-EXPECTED_SERVICES="${EXPECTED_SERVICES:-postgres mt5 bridge core qdrant brain backup hermes}"
+EXPECTED_SERVICES="${EXPECTED_SERVICES:-postgres mt5 mt5-manager mt5-portal bridge core qdrant brain backup hermes}"
 TIMEOUT="${HEALTH_TIMEOUT:-15}"
 MAX_BAR_AGE="${MAX_BAR_AGE:-}"
 
@@ -121,15 +121,42 @@ fi
 
 today=$(date -u +%F)
 case "$tf" in
-M1) bar_interval=1; history_limit=20000 ;;
-M5) bar_interval=5; history_limit=5000 ;;
-M15) bar_interval=15; history_limit=5000 ;;
-M30) bar_interval=30; history_limit=5000 ;;
-H1) bar_interval=60; history_limit=5000 ;;
-H4) bar_interval=240; history_limit=5000 ;;
-D1) bar_interval=1440; history_limit=5000 ;;
-W1) bar_interval=10080; history_limit=5000 ;;
-*) bar_interval=15; history_limit=5000 ;;
+M1)
+	bar_interval=1
+	history_limit=20000
+	;;
+M5)
+	bar_interval=5
+	history_limit=5000
+	;;
+M15)
+	bar_interval=15
+	history_limit=5000
+	;;
+M30)
+	bar_interval=30
+	history_limit=5000
+	;;
+H1)
+	bar_interval=60
+	history_limit=5000
+	;;
+H4)
+	bar_interval=240
+	history_limit=5000
+	;;
+D1)
+	bar_interval=1440
+	history_limit=5000
+	;;
+W1)
+	bar_interval=10080
+	history_limit=5000
+	;;
+*)
+	bar_interval=15
+	history_limit=5000
+	;;
 esac
 history_json=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 --get \
 	--data-urlencode "symbol=$sym" --data-urlencode "timeframe=$tf" --data-urlencode "limit=$history_limit" \
@@ -202,12 +229,30 @@ if ((open_grace_min < 15)); then open_grace_min=15; fi
 if ((open_grace_min > 60)); then open_grace_min=60; fi
 
 holiday=0
+holiday_label="$today"
 if [[ -n "${MARKET_HOLIDAYS:-}" ]]; then
 	IFS=',' read -r -a holiday_list <<<"$MARKET_HOLIDAYS"
 	for entry in "${holiday_list[@]}"; do
 		entry="${entry//[[:space:]]/}"
-		if [[ "$entry" == "$today" ]]; then holiday=1; fi
+		if [[ "$entry" == "$today" || "$entry" == "${today}="* ]]; then
+			holiday=1
+		fi
 	done
+fi
+
+core_market_closed="false"
+core_market_reason=""
+core_holiday_name=""
+if settings_json=$(timeout "$TIMEOUT" "${DC[@]}" exec -T core curl -fsS --max-time 5 http://127.0.0.1:8080/api/settings 2>/dev/null); then
+	core_market_closed=$(jq -r '.market_closed // false' <<<"$settings_json" 2>/dev/null || echo "false")
+	core_market_reason=$(jq -r '.market_closed_reason // ""' <<<"$settings_json" 2>/dev/null || echo "")
+	core_holiday_name=$(jq -r '.market_holiday_name // ""' <<<"$settings_json" 2>/dev/null || echo "")
+fi
+if [[ "$core_market_closed" == "true" && ("$core_market_reason" == "holiday" || "$core_market_reason" == "holiday_early_close") ]]; then
+	holiday=1
+	if [[ -n "$core_holiday_name" ]]; then
+		holiday_label="${core_holiday_name} (${core_market_reason})"
+	fi
 fi
 
 if [[ -n "${MARKET_MONDAY_OPEN_UTC:-}" ]]; then
@@ -223,7 +268,7 @@ fi
 
 closed_note=""
 if ((holiday == 1)); then
-	closed_note="market closed (holiday $today, last bar ${age}s old)"
+	closed_note="market closed (holiday ${holiday_label}, last bar ${age}s old)"
 elif ((dow == 6)) && [[ "$saturday_open" == "false" ]]; then
 	closed_note="market closed (weekend, last bar ${age}s old)"
 elif ((dow == 7)); then

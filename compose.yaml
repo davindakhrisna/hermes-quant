@@ -128,6 +128,7 @@ services:
       - MT5_MANAGER_URL=http://mt5-manager:8095
       - MAX_MT5_INSTANCES=${MAX_MT5_INSTANCES:-5}
       - MT5_PORTAL_PUBLIC_URL=${MT5_PORTAL_PUBLIC_URL:-}
+      - MARKET_HOLIDAYS=${MARKET_HOLIDAYS:-}
     depends_on:
       postgres:
         condition: service_healthy

@@ -13,6 +13,7 @@ import (
 
 	"hermes-quant/core/internal/brokerconfig"
 	"hermes-quant/core/internal/canonical"
+	"hermes-quant/core/internal/risk"
 )
 
 type brokerWarning struct {
@@ -129,6 +130,7 @@ func (s *Server) brokerStatusPayload(r *http.Request) (map[string]any, error) {
 		"effective_offset_seconds": effective,
 		"detected_offset_seconds":  detected,
 		"clock_skew_seconds":       clockSkew,
+		"market_status":            risk.MarketClosedStatus(now),
 		"warnings":                 warnings,
 		"healthy":                  !hasBlocking,
 	}
@@ -150,21 +152,39 @@ type brokerClockEvaluation struct {
 
 func evaluateBrokerClock(latest int64, now time.Time, effective int) brokerClockEvaluation {
 	var result brokerClockEvaluation
+	eff64 := int64(effective)
+	skew := latest - (now.Unix() + eff64)
+	result.Skew = &skew
+	if absInt64(skew) <= 300 {
+		result.Detected = &eff64
+		return result
+	}
+	// When markets are closed (weekend, holiday, post-early-close, or daily
+	// rollover), the last broker tick is frozen at market close while UTC time
+	// keeps advancing. Comparing a stale close tick against live UTC produces a
+	// bogus drifting offset (e.g. UTC-4 on Saturday morning for a UTC+2 broker),
+	// so suppress timezone_mismatch until feeds reopen.
+	if closure := risk.MarketClosedStatus(now); closure.Closed {
+		label := closure.Reason
+		if closure.HolidayName != "" {
+			label = fmt.Sprintf("%s (%s)", closure.Reason, closure.HolidayName)
+		}
+		result.Warning = &brokerWarning{
+			Code:     "broker_clock_unverified",
+			Severity: "info",
+			Message: fmt.Sprintf(
+				"Market is closed (%s); broker tick clock is paused so configured offset %s will be re-verified when markets reopen.",
+				label, formatUTCOffset(effective),
+			),
+		}
+		return result
+	}
 	diff := latest - now.Unix()
 	if diff >= -16*3600 && diff <= 16*3600 {
 		candidate := int64(math.Round(float64(diff)/900.0)) * 900
 		if candidate >= -12*3600 && candidate <= 14*3600 {
 			result.Detected = &candidate
 		}
-	}
-	eff64 := int64(effective)
-	skew := latest - (now.Unix() + eff64)
-	result.Skew = &skew
-	if absInt64(skew) <= 300 {
-		if result.Detected == nil {
-			result.Detected = &eff64
-		}
-		return result
 	}
 	if result.Detected != nil && *result.Detected != eff64 {
 		result.Warning = &brokerWarning{

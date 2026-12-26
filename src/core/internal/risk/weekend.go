@@ -164,26 +164,33 @@ func ScheduleWindow(now time.Time, policy SchedulePolicy) WeekendStatus {
 			Reason:     "state:clock-missing",
 		}
 	}
-	var ws, ds WeekendStatus
+	var ws, ds, hs WeekendStatus
 	if policy.NoWeekendHolding {
 		ws = WeekendWindow(now)
 	}
 	if policy.NoOvernightHolding {
 		ds = DailyCloseWindow(now)
 	}
+	hs = HolidayWindow(now)
 	out := WeekendStatus{
-		BlockEntry:    ws.BlockEntry || ds.BlockEntry,
-		ShouldFlatten: ws.ShouldFlatten || ds.ShouldFlatten,
-		ForceFlatten:  ws.ForceFlatten || ds.ForceFlatten,
+		BlockEntry:    ws.BlockEntry || ds.BlockEntry || hs.BlockEntry,
+		ShouldFlatten: ws.ShouldFlatten || ds.ShouldFlatten || hs.ShouldFlatten,
+		ForceFlatten:  ws.ForceFlatten || ds.ForceFlatten || hs.ForceFlatten,
 	}
-	if ws.BlockEntry {
+	switch {
+	case hs.BlockEntry:
+		out.Reason = hs.Reason
+	case ws.BlockEntry:
 		out.Reason = ws.Reason
-	} else if ds.BlockEntry {
+	case ds.BlockEntry:
 		out.Reason = ds.Reason
 	}
-	if ws.ShouldFlatten {
+	switch {
+	case hs.ShouldFlatten:
+		out.FlattenReason = hs.FlattenReason
+	case ws.ShouldFlatten:
 		out.FlattenReason = ws.FlattenReason
-	} else if ds.ShouldFlatten {
+	case ds.ShouldFlatten:
 		out.FlattenReason = ds.FlattenReason
 	}
 	return out

@@ -133,15 +133,95 @@ def _nth_sunday_utc(year: int, month: int, nth: int, hour_utc: int) -> datetime:
     return datetime(year, month, day, hour_utc, tzinfo=UTC)
 
 
-def _et_parts(ts: int) -> tuple[int, int, int]:
-    """Return (weekday Mon=0, hour, minute) in America/New_York without tzdata."""
+def _et_datetime(ts: int) -> datetime:
     utc_dt = datetime.fromtimestamp(int(ts), tz=UTC)
     year = utc_dt.year
     dst_start = _nth_sunday_utc(year, 3, 2, 7)  # 02:00 EST -> 07:00 UTC
     dst_end = _nth_sunday_utc(year, 11, 1, 6)  # 02:00 EDT -> 06:00 UTC
     offset_hours = 4 if dst_start <= utc_dt < dst_end else 5
-    local = utc_dt - timedelta(hours=offset_hours)
+    return utc_dt - timedelta(hours=offset_hours)
+
+
+def _et_parts(ts: int) -> tuple[int, int, int]:
+    """Return (weekday Mon=0, hour, minute) in America/New_York without tzdata."""
+    local = _et_datetime(ts)
     return local.weekday(), local.hour, local.minute
+
+
+def _easter_sunday(year: int) -> tuple[int, int]:
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    el = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * el) // 451
+    month = (h + el - 7 * m + 114) // 31
+    day = ((h + el - 7 * m + 114) % 31) + 1
+    return month, day
+
+
+def _observed_date(year: int, month: int, day: int) -> datetime:
+    dt = datetime(year, month, day, tzinfo=UTC)
+    if dt.weekday() == 5:
+        return dt - timedelta(days=1)
+    if dt.weekday() == 6:
+        return dt + timedelta(days=1)
+    return dt
+
+
+def _nth_weekday(year: int, month: int, weekday: int, nth: int) -> datetime:
+    first = datetime(year, month, 1, tzinfo=UTC)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (nth - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> datetime:
+    next_month = (
+        datetime(year + 1, 1, 1, tzinfo=UTC)
+        if month == 12
+        else datetime(year, month + 1, 1, tzinfo=UTC)
+    )
+    last = next_month - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _us_market_holiday_kind(local_dt: datetime) -> tuple[str, int]:
+    """Return (kind, close_mins_et) for US/CME holiday dates: ('full', 0), ('early', 780), or ('', 0)."""
+    y = local_dt.year
+    day = datetime(y, local_dt.month, local_dt.day, tzinfo=UTC)
+    em, ed = _easter_sunday(y)
+    good_friday = datetime(y, em, ed, tzinfo=UTC) - timedelta(days=2)
+
+    if (
+        day == _observed_date(y, 1, 1)
+        or day == _observed_date(y + 1, 1, 1)
+        or day == good_friday
+        or day == _observed_date(y, 7, 4)
+        or day == _observed_date(y, 12, 25)
+    ):
+        return "full", 0
+
+    thanksgiving = _nth_weekday(y, 11, 3, 4)
+    if (
+        day == _nth_weekday(y, 1, 0, 3)
+        or day == _nth_weekday(y, 2, 0, 3)
+        or day == _last_weekday(y, 5, 0)
+        or day == _observed_date(y, 6, 19)
+        or (local_dt.month == 7 and local_dt.day == 3 and local_dt.weekday() <= 3)
+        or day == _nth_weekday(y, 9, 0, 1)
+        or day == thanksgiving
+        or day == thanksgiving + timedelta(days=1)
+        or (local_dt.month == 12 and local_dt.day == 24 and local_dt.weekday() <= 3)
+    ):
+        return "early", 13 * 60
+    return "", 0
 
 
 def schedule_block_entry(
@@ -149,8 +229,14 @@ def schedule_block_entry(
 ) -> bool:
     if not no_weekend_holding and not no_overnight_holding:
         return False
-    weekday, hour, minute = _et_parts(ts)
+    local = _et_datetime(ts)
+    weekday, hour, minute = local.weekday(), local.hour, local.minute
     mins = hour * 60 + minute
+    h_kind, close_mins = _us_market_holiday_kind(local)
+    if h_kind == "full" and mins < 18 * 60:
+        return True
+    if h_kind == "early" and (close_mins - 60) <= mins < 18 * 60:
+        return True
     if no_weekend_holding:
         if weekday == 4 and mins >= 16 * 60:
             return True
@@ -164,8 +250,16 @@ def schedule_block_entry(
 def schedule_should_flatten(
     ts: int, no_weekend_holding: bool, no_overnight_holding: bool
 ) -> bool:
-    week_end, hour, minute = _et_parts(ts)
+    if not no_weekend_holding and not no_overnight_holding:
+        return False
+    local = _et_datetime(ts)
+    week_end, hour, minute = local.weekday(), local.hour, local.minute
     mins = hour * 60 + minute
+    h_kind, close_mins = _us_market_holiday_kind(local)
+    if h_kind == "full" and mins < 18 * 60:
+        return True
+    if h_kind == "early" and (close_mins - 15) <= mins < 18 * 60:
+        return True
     if no_weekend_holding:
         if week_end == 4 and mins >= 16 * 60 + 45:
             return True

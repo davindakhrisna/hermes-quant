@@ -481,6 +481,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		NoWeekendHolding:   noWeekendHolding,
 		NoOvernightHolding: noOvernightHolding,
 	})
+	mc := risk.MarketClosedStatus(now)
 	presets := []AccountProfilePreset{
 		accountProfilePresets["micro-cent"],
 		accountProfilePresets["standard"],
@@ -500,6 +501,11 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		"schedule_block_entry":    sw.BlockEntry,
 		"schedule_should_flatten": sw.ShouldFlatten,
 		"schedule_flatten_reason": sw.FlattenReason,
+		"market_closed":           mc.Closed,
+		"market_closed_reason":    mc.Reason,
+		"market_holiday_name":     mc.HolidayName,
+		"market_holiday_kind":     mc.HolidayKind,
+		"market_early_close_et":   mc.EarlyCloseET,
 		"daily_dd_pct":            dailyDD, "weekly_dd_pct": weeklyDD, "kill_dd_pct": killDD,
 		"max_risk_pct": maxRisk, "max_positions": maxPositions,
 		"max_consec_losses": maxConsecLosses, "profit_target_pct": profitTarget,
