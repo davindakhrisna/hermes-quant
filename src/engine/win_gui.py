@@ -187,6 +187,8 @@ def classify_dialog(title: str, text: str) -> str:
         return "order"
     if title_l.startswith("position:"):
         return "position"
+    if "liveupdate" in body or "live update" in body:
+        return "liveupdate"
     if any(
         word in body
         for word in ("login", "authorization", "authorize", "sign in", "password")
@@ -231,6 +233,7 @@ def classify_dialog(title: str, text: str) -> str:
     ):
         return "error"
     return "ambiguous"
+
 
 def dialog_text(hwnd) -> str:
     parts: list[str] = []
@@ -387,7 +390,9 @@ def title_has_symbol(title: str, symbol: str) -> bool:
 def _attempt_dismiss(info: dict) -> None:
     dialog = info["hwnd"]
     buttons = controls(dialog)[3]
-    if info.get("category") in ("confirmation", "login", "connection"):
+    if info.get("category") == "liveupdate":
+        preferences = ("Later", "Not now", "Remind later", "Cancel", "Close", "No")
+    elif info.get("category") in ("confirmation", "login", "connection"):
         preferences = ("No", "Cancel", "Close", "Abort")
     elif info.get("category") == "error":
         preferences = ("OK", "Close", "Cancel")
@@ -1192,6 +1197,12 @@ def check_ready() -> dict:
     if USER32 is None:
         raise WinGuiError("win32 API is unavailable", code="win32_unavailable")
     dialogs = dialog_infos()
+    if dialogs and all(d.get("category") == "liveupdate" for d in dialogs):
+        try:
+            dismiss_dialogs()
+        except WinGuiError as exc:
+            log_event("liveupdate_dismiss_failed", error=str(exc), dialogs=exc.dialogs)
+        dialogs = dialog_infos()
     if dialogs:
         raise WinGuiError(
             f"blocking dialog(s): {format_dialogs(dialogs)}",

@@ -95,3 +95,16 @@ func TestViabilityStandardCentAndPropLowLeverage(t *testing.T) {
 		t.Fatalf("expected insufficient_margin for low-leverage prop account, got %+v", propLowLev)
 	}
 }
+
+func TestEffectiveRequiredMarginPrefersBrokerMarginPerLot(t *testing.T) {
+	// QuantTekel BTCUSD.k reports account leverage 100, but broker requires 60,292.25 per lot.
+	qtMargin := EffectiveRequiredMargin(60292.25, 48234.0, 1.0, 0.05, 100)
+	if math.Abs(qtMargin-3014.6125) > 1e-6 {
+		t.Fatalf("expected broker margin_per_lot * vol = 3014.6125, got %v", qtMargin)
+	}
+	// Cent account fallback when margin_per_lot is absent uses contract_size / leverage.
+	centMargin := EffectiveRequiredMargin(0, 20000.0, 1.0, 1.0, 500)
+	if math.Abs(centMargin-40.0) > 1e-6 {
+		t.Fatalf("expected formula fallback 40.0, got %v", centMargin)
+	}
+}

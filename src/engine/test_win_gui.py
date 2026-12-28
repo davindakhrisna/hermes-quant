@@ -251,11 +251,35 @@ class DialogVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(by_title["Some prompt"]["category"], "ambiguous")
         self.assertEqual(win_gui.classify_dialog("Error", "boom"), "ambiguous")
-        self.assertEqual(win_gui.classify_dialog("Alert", "Trade timeout"), "connection")
+        self.assertEqual(
+            win_gui.classify_dialog("Alert", "Trade timeout"), "connection"
+        )
         self.assertEqual(win_gui.classify_dialog("Error", "invalid stops"), "error")
         self.assertEqual(
             win_gui.classify_dialog("Confirm", "Are you sure?"), "confirmation"
         )
+        self.assertEqual(
+            win_gui.classify_dialog(
+                "Welcome to LiveUpdate",
+                'Updates have been downloaded. Press "Restart" to restart.',
+            ),
+            "liveupdate",
+        )
+
+    def test_liveupdate_dismisses_without_clicking_restart(self) -> None:
+        gui = FakeGui()
+        popup = gui.add_dialog("Welcome to LiveUpdate")
+        gui.add_static(popup, 'Updates have been downloaded. Press "Restart".')
+        restart = gui.add_button(popup, "Restart")
+        cancel = gui.add_button(popup, "Cancel")
+        gui.user32.on_click[cancel] = lambda: setattr(
+            gui.windows[popup], "visible", False
+        )
+        with gui.patch():
+            ready = win_gui.check_ready()
+        self.assertEqual(ready["main"], gui.main)
+        self.assertNotIn(restart, gui.user32.clicks)
+        self.assertIn(cancel, gui.user32.clicks)
 
     def test_dismiss_dialogs_fails_loudly_when_dialog_cannot_close(self) -> None:
         gui = FakeGui()

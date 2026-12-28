@@ -315,6 +315,75 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(row["swap_short"], -5.0)
         self.assertEqual(row["digits"], 2)
         self.assertEqual(row["tick_size"], 0.01)
+        self.assertEqual(row["tick_value"], 0.01)
+
+    def test_symbol_payload_verifies_tick_value_and_margin_for_standard_and_cent(
+        self,
+    ) -> None:
+        # QuantTekel USTEC.k: reports tick_value=0.01 while order_calc_profit proves 0.10.
+        qt_client = FakeClient()
+        qt_client.symbol_info = lambda _name: SimpleNamespace(
+            name="USTEC.k",
+            description="NAS 100 Index",
+            trade_contract_size=10.0,
+            trade_tick_size=0.01,
+            trade_tick_value=0.01,
+            volume_min=0.01,
+            volume_max=100.0,
+            volume_step=0.01,
+            digits=2,
+            filling_mode=3,
+            swap_long=-594.25,
+            swap_short=96.25,
+        )
+        qt_client.symbol_info_tick = lambda _name: SimpleNamespace(
+            bid=27734.38, ask=27736.45, time=1798449353
+        )
+        qt_client.order_calc_profit = lambda side, sym, vol, op, cp: (
+            100.0 if side == 0 and sym == "USTEC.k" and vol == 1.0 else None
+        )
+        qt_client.order_calc_margin = lambda side, sym, vol, price: 18579.98
+        qt_row = bridge.symbol_payload(qt_client, "USTEC.k")
+        self.assertAlmostEqual(qt_row["tick_value"], 0.1, places=6)
+        self.assertAlmostEqual(qt_row["margin_per_lot"], 18579.98, places=2)
+
+        # Cent account USTEC.c: order_calc_profit returns USC directly; sell fallback works too.
+        cent_client = FakeClient()
+        cent_client.symbol_info = lambda _name: SimpleNamespace(
+            name="USTEC.c",
+            description="US Tech 100 Cent",
+            trade_contract_size=1.0,
+            trade_tick_size=0.01,
+            trade_tick_value=0.01,
+            volume_min=0.01,
+            volume_max=100.0,
+            volume_step=0.01,
+            digits=2,
+            filling_mode=3,
+            swap_long=0.0,
+            swap_short=0.0,
+        )
+        cent_client.symbol_info_tick = lambda _name: SimpleNamespace(
+            bid=27734.0, ask=27735.0, time=1798449353
+        )
+        cent_client.order_calc_profit = lambda side, sym, vol, op, cp: (
+            10.0 if side == 1 else None
+        )
+        cent_client.order_calc_margin = lambda side, sym, vol, price: 110.79
+        cent_row = bridge.symbol_payload(cent_client, "USTEC.c")
+        self.assertAlmostEqual(cent_row["tick_value"], 0.01, places=6)
+        self.assertAlmostEqual(cent_row["margin_per_lot"], 110.79, places=2)
+
+        # Closed quote falls back to reported tick_value and omits margin_per_lot.
+        closed_client = FakeClient()
+        closed_client.symbol_info_tick = lambda _name: SimpleNamespace(
+            bid=0.0, ask=0.0, time=0
+        )
+        closed_client.order_calc_profit = lambda *args: 999.0
+        closed_client.order_calc_margin = lambda *args: 999.0
+        closed_row = bridge.symbol_payload(closed_client, "BTCUSDm")
+        self.assertEqual(closed_row["tick_value"], 0.01)
+        self.assertNotIn("margin_per_lot", closed_row)
 
     def test_positions_none_raises_instead_of_empty_list(self) -> None:
         client = FakeClient()

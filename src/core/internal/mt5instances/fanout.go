@@ -208,8 +208,8 @@ func (s *Service) executeOnInstance(ctx context.Context, inst Instance, order Fa
 	if actualRisk > riskPct*minLotOvershootFactor {
 		return failExec("rejected", fmt.Sprintf("min lot %.4g risks %.2f%% > allowed %.2f%%", volume, actualRisk, riskPct*minLotOvershootFactor))
 	}
-	if acc.Leverage > 0 && acc.MarginFree > 0 && symInfo.ContractSize > 0 {
-		reqMargin := sizing.RequiredMargin(liveEntry, symInfo.ContractSize, volume, float64(acc.Leverage))
+	if acc.MarginFree > 0 && (symInfo.MarginPerLot > 0 || (acc.Leverage > 0 && symInfo.ContractSize > 0)) {
+		reqMargin := sizing.EffectiveRequiredMargin(symInfo.MarginPerLot, liveEntry, symInfo.ContractSize, volume, float64(acc.Leverage))
 		if reqMargin > acc.MarginFree*maxMarginUsageRatio {
 			return failExec("rejected", fmt.Sprintf("required margin %.2f exceeds 80%% of free margin %.2f", reqMargin, acc.MarginFree))
 		}

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import re
 import sys
@@ -601,18 +602,95 @@ def symbols_payload(client: MetaTrader5) -> list[dict]:
     return out
 
 
+def _verified_symbol_metrics(
+    client: MetaTrader5, name: str, info
+) -> tuple[float, float]:
+    reported_tv = float(info.trade_tick_value)
+    tick_size = float(info.trade_tick_size)
+    tick_value = reported_tv
+    margin_per_lot = 0.0
+    base_price = 0.0
+    try:
+        tick = client.symbol_info_tick(name)
+    except (OSError, ValueError, TypeError, AttributeError):
+        tick = None
+    if tick is not None:
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+        bid = float(getattr(tick, "bid", 0.0) or 0.0)
+        base_price = ask if ask > 0 else bid
+    if base_price <= 0:
+        ask = float(getattr(info, "ask", 0.0) or 0.0)
+        bid = float(getattr(info, "bid", 0.0) or 0.0)
+        base_price = ask if ask > 0 else bid
+
+    calc_profit = getattr(client, "order_calc_profit", None)
+    if (
+        callable(calc_profit)
+        and tick_size > 0
+        and math.isfinite(tick_size)
+        and base_price > 0
+        and math.isfinite(base_price)
+    ):
+        steps = 1000.0
+        delta = tick_size * steps
+        profit = None
+        for side, close_price in ((0, base_price + delta), (1, base_price - delta)):
+            if close_price <= 0:
+                continue
+            try:
+                raw_profit = calc_profit(side, name, 1.0, base_price, close_price)
+            except (OSError, ValueError, TypeError):
+                raw_profit = None
+            if (
+                raw_profit is not None
+                and math.isfinite(float(raw_profit))
+                and float(raw_profit) > 0
+            ):
+                profit = float(raw_profit)
+                break
+        if profit is not None:
+            calc_tv = profit / steps
+            if (
+                reported_tv <= 0
+                or abs(calc_tv - reported_tv) / max(reported_tv, calc_tv) > 0.01
+            ):
+                print(
+                    f"bridge: tick_value mismatch for {name}: "
+                    f"reported={reported_tv} calc={calc_tv}; using calc",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            tick_value = calc_tv
+
+    calc_margin = getattr(client, "order_calc_margin", None)
+    if callable(calc_margin) and base_price > 0 and math.isfinite(base_price):
+        try:
+            raw_margin = calc_margin(0, name, 1.0, base_price)
+        except (OSError, ValueError, TypeError):
+            raw_margin = None
+        if (
+            raw_margin is not None
+            and math.isfinite(float(raw_margin))
+            and float(raw_margin) > 0
+        ):
+            margin_per_lot = float(raw_margin)
+
+    return tick_value, margin_per_lot
+
+
 def symbol_payload(client: MetaTrader5, name: str) -> dict:
     if not client.symbol_select(name, True):
         raise ValueError(f"symbol {name!r} is not selectable")
     info = client.symbol_info(name)
     if info is None:
         raise ValueError(f"symbol {name!r} not found")
-    return {
+    tick_value, margin_per_lot = _verified_symbol_metrics(client, name, info)
+    out = {
         "name": info.name,
         "description": info.description,
         "contract_size": float(info.trade_contract_size),
         "tick_size": float(info.trade_tick_size),
-        "tick_value": float(info.trade_tick_value),
+        "tick_value": tick_value,
         "volume_min": float(info.volume_min),
         "volume_max": float(info.volume_max),
         "volume_step": float(info.volume_step),
@@ -621,6 +699,9 @@ def symbol_payload(client: MetaTrader5, name: str) -> dict:
         "swap_long": float(getattr(info, "swap_long", 0.0) or 0.0),
         "swap_short": float(getattr(info, "swap_short", 0.0) or 0.0),
     }
+    if margin_per_lot > 0:
+        out["margin_per_lot"] = margin_per_lot
+    return out
 
 
 def deals_payload(

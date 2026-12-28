@@ -1474,11 +1474,11 @@ func (s *Server) intent(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		if acc.Leverage <= 0 {
+		if acc.Leverage <= 0 && info.MarginPerLot <= 0 {
 			writeErr(w, http.StatusUnprocessableEntity, errors.New("api: broker leverage missing"))
 			return
 		}
-		req.RequiredMargin = sizing.RequiredMargin(entry, info.ContractSize, volume, float64(acc.Leverage))
+		req.RequiredMargin = sizing.EffectiveRequiredMargin(info.MarginPerLot, entry, info.ContractSize, volume, float64(acc.Leverage))
 		req.MarginFree = acc.MarginFree
 	}
 	res, err := s.gw.PlaceIntent(r.Context(), req)

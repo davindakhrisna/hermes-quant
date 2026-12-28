@@ -54,6 +54,15 @@ func RequiredMargin(price, contractSize, volume, leverage float64) float64 {
 	return (price * contractSize * volume) / leverage
 }
 
+// EffectiveRequiredMargin prefers the broker's runtime order_calc_margin per
+// lot so instrument-specific leverage caps cannot bypass the margin gate.
+func EffectiveRequiredMargin(marginPerLot, price, contractSize, volume, leverage float64) float64 {
+	if marginPerLot > 0 && volume > 0 {
+		return marginPerLot * volume
+	}
+	return RequiredMargin(price, contractSize, volume, leverage)
+}
+
 // ViabilityReport summarizes whether an account's equity and leverage can trade
 // a broker symbol's volume_min within maxRiskPct (covers $10-$20 standard vs
 // cent accounts and low-leverage prop firm accounts).

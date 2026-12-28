@@ -366,6 +366,7 @@ type SymbolInfo struct {
 	ContractSize float64 `json:"contract_size"`
 	TickSize     float64 `json:"tick_size"`
 	TickValue    float64 `json:"tick_value"`
+	MarginPerLot float64 `json:"margin_per_lot,omitempty"`
 	VolumeMin    float64 `json:"volume_min"`
 	VolumeMax    float64 `json:"volume_max"`
 	VolumeStep   float64 `json:"volume_step"`
