@@ -103,41 +103,82 @@ func Backfill(ctx context.Context, pool *pgxpool.Pool, client *market.Client, sy
 	return count, cursor, nil
 }
 
+func ensureCanonicalM15(ctx context.Context, pool *pgxpool.Pool, client *market.Client, info canonical.Info) error {
+	var barCount int
+	var cursorCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM bars WHERE symbol = $1 AND timeframe = 'M15'`, info.BrokerSymbol).Scan(&barCount); err != nil {
+		return err
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM replay_cursors WHERE symbol = $1 AND timeframe = 'M15'`, info.BrokerSymbol).Scan(&cursorCount); err != nil {
+		return err
+	}
+	if barCount >= 5000 && cursorCount > 0 {
+		return nil
+	}
+	log.Printf("history: bootstrapping %s (%s) M15 bars", info.Canonical, info.BrokerSymbol)
+	count, cursor, err := Backfill(ctx, pool, client, info.BrokerSymbol, "M15")
+	if err != nil {
+		return fmt.Errorf("history: bootstrap %s/%s: %w", info.Canonical, info.BrokerSymbol, err)
+	}
+	log.Printf("history: bootstrapped %s/%s bars=%d cursor=%s", info.Canonical, info.BrokerSymbol, count, cursor.UTC().Format(time.RFC3339))
+	return nil
+}
+
+// BackfillResolved backfills M15 bars and replay cursors for canonical symbols
+// that are already resolved in the database.
+func BackfillResolved(ctx context.Context, pool *pgxpool.Pool, client *market.Client) error {
+	if client == nil {
+		return errors.New("history: broker client is required")
+	}
+	infos, err := canonical.List(ctx, pool)
+	if err != nil {
+		return err
+	}
+	for _, info := range infos {
+		if !info.Resolved {
+			continue
+		}
+		if err := ensureCanonicalM15(ctx, pool, client, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func EnsureCanonical(ctx context.Context, pool *pgxpool.Pool, client *market.Client) error {
 	if client == nil {
 		return errors.New("history: broker client is required")
 	}
-	if err := canonical.Refresh(ctx, pool, client); err != nil {
-		log.Printf("history: canonical refresh incomplete: %v (continuing with resolved symbols)", err)
+	refreshErr := canonical.Refresh(ctx, pool, client)
+	if refreshErr != nil {
+		var unresolved *canonical.UnresolvedError
+		if !errors.As(refreshErr, &unresolved) {
+			return refreshErr
+		}
+		log.Printf("history: canonical refresh incomplete: %v", refreshErr)
 	}
 	infos, err := canonical.List(ctx, pool)
 	if err != nil {
 		return err
 	}
 	var unresolved []string
+	resolved := 0
 	for _, info := range infos {
 		if !info.Resolved {
 			log.Printf("history: canonical symbol %s is unresolved at broker", info.Canonical)
 			unresolved = append(unresolved, info.Canonical)
 			continue
 		}
-		var barCount int
-		var cursorCount int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM bars WHERE symbol = $1 AND timeframe = 'M15'`, info.BrokerSymbol).Scan(&barCount); err != nil {
+		resolved++
+		if err := ensureCanonicalM15(ctx, pool, client, info); err != nil {
 			return err
 		}
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM replay_cursors WHERE symbol = $1 AND timeframe = 'M15'`, info.BrokerSymbol).Scan(&cursorCount); err != nil {
-			return err
+	}
+	if resolved == 0 {
+		if refreshErr != nil {
+			return refreshErr
 		}
-		if barCount >= 5000 && cursorCount > 0 {
-			continue
-		}
-		log.Printf("history: bootstrapping %s (%s) M15 bars", info.Canonical, info.BrokerSymbol)
-		count, cursor, err := Backfill(ctx, pool, client, info.BrokerSymbol, "M15")
-		if err != nil {
-			return fmt.Errorf("history: bootstrap %s/%s: %w", info.Canonical, info.BrokerSymbol, err)
-		}
-		log.Printf("history: bootstrapped %s/%s bars=%d cursor=%s", info.Canonical, info.BrokerSymbol, count, cursor.UTC().Format(time.RFC3339))
+		return errors.New("history: no canonical symbols resolved at broker")
 	}
 	if len(unresolved) > 0 {
 		log.Printf("history: unresolved canonical symbols: %s (other symbols bootstrapped)", strings.Join(unresolved, ", "))

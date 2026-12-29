@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import urllib.error
 from datetime import UTC, datetime, timedelta
 
 import core_client
@@ -14,6 +15,20 @@ import simulation
 INTERVAL_SECONDS = float(os.environ.get("OPTIMIZER_INTERVAL", "20"))
 WINDOW_SECONDS = 180 * 24 * 3600
 WARMUP_BARS = 3000
+STALE_RESEARCH_SECONDS = 7 * 24 * 3600
+_LAST_SKIP: dict[str, str] = {}
+
+
+def _skip(canonical: str, message: str) -> None:
+    if _LAST_SKIP.get(canonical) == message:
+        return
+    _LAST_SKIP[canonical] = message
+    print(message, flush=True)
+
+
+def _clear_skip(canonical: str) -> None:
+    _LAST_SKIP.pop(canonical, None)
+
 
 CANDIDATE_LIBRARY = [
     {
@@ -659,7 +674,7 @@ def poll_once() -> int:
     th = _thresholds(settings)
     profile = _profile(settings)
     try:
-        cursors = {str(c.get("symbol") or ""): c for c in core_client.replay_cursors()}
+        cursor_rows = core_client.replay_cursors()
     except (
         OSError,
         ValueError,
@@ -667,8 +682,16 @@ def poll_once() -> int:
         RuntimeError,
         TypeError,
         ArithmeticError,
-    ):
-        cursors = {}
+    ) as exc:
+        _skip("replay_cursors", f"optimizer: replay cursors unavailable ({exc})")
+        return 0
+    cursors = {
+        (
+            str(c.get("symbol") or ""),
+            str(c.get("timeframe") or "").strip().upper() or "M15",
+        ): c
+        for c in cursor_rows
+    }
     created = 0
     for info in symbols:
         canonical = str(info.get("canonical") or "").upper()
@@ -703,30 +726,69 @@ def poll_once() -> int:
                     break
         if not need_candidate:
             continue
-        cursor_row = cursors.get(symbol) or {}
+        cursor_row = cursors.get((symbol, "M15"))
+        if cursor_row is None:
+            _skip(
+                canonical,
+                f"optimizer: {canonical} skipped (replay cursor missing for "
+                f"{symbol}/M15; run replay backfill first)",
+            )
+            continue
         cursor_ts = _parse_ts(cursor_row.get("replay_cursor_ts"))
         latest_ts = _parse_ts(cursor_row.get("realtime_cursor_ts"))
-        if cursor_ts and latest_ts and cursor_ts + 180 * 86400 > latest_ts + 86400:
-            print(
+        if cursor_ts <= 0 or latest_ts <= 0:
+            _skip(
+                canonical,
+                f"optimizer: {canonical} skipped (invalid replay cursor timestamps)",
+            )
+            continue
+        if cursor_ts + 180 * 86400 > latest_ts + 86400:
+            _skip(
+                canonical,
                 f"optimizer: {canonical} skipped (insufficient replay runway: "
-                f"cursor={cursor_row.get('replay_cursor_ts')} latest={cursor_row.get('realtime_cursor_ts')})",
-                flush=True,
+                f"cursor={cursor_row.get('replay_cursor_ts')} "
+                f"latest={cursor_row.get('realtime_cursor_ts')})",
             )
             continue
         try:
-            rows = core_client.research_bars(canonical, "M15", 45000)
+            try:
+                rows = core_client.research_bars(canonical, "M15", 45000)
+            except urllib.error.HTTPError as exc:
+                try:
+                    exc.read()
+                    exc.close()
+                except (AttributeError, OSError, ValueError):
+                    pass
+                if exc.code == 409:
+                    _skip(
+                        canonical,
+                        f"optimizer: {canonical} skipped (replay cursor missing for "
+                        f"{symbol}/M15; run replay backfill first)",
+                    )
+                    continue
+                raise
             if len(rows) < 500:
-                print(
+                _skip(
+                    canonical,
                     f"optimizer: {canonical} research bars insufficient ({len(rows)})",
-                    flush=True,
                 )
                 continue
             bars = _bars(rows)
+            if not bars:
+                _skip(canonical, f"optimizer: {canonical} research bars empty")
+                continue
+            if bars[-1].ts < cursor_ts - STALE_RESEARCH_SECONDS:
+                _skip(
+                    canonical,
+                    f"optimizer: {canonical} skipped (research bars stale: "
+                    f"last={bars[-1].ts} cursor={cursor_row.get('replay_cursor_ts')})",
+                )
+                continue
             windows = _windows(canonical, bars, "M15")
             if not windows:
-                print(
+                _skip(
+                    canonical,
                     f"optimizer: {canonical} no replay-sized research windows",
-                    flush=True,
                 )
                 continue
             if "swap_long" in info or "swap_short" in info:
@@ -779,6 +841,7 @@ def poll_once() -> int:
             }
             result = core_client._request("POST", "/api/workspaces", body, timeout=30.0)
             created += 1
+            _clear_skip(canonical)
             recent = results[0]
             print(
                 f"optimizer: created workspace #{result.get('id')} {canonical} "
@@ -794,7 +857,7 @@ def poll_once() -> int:
             TypeError,
             ArithmeticError,
         ) as exc:
-            print(f"optimizer: {canonical} skipped ({exc})", flush=True)
+            _skip(canonical, f"optimizer: {canonical} skipped ({exc})")
     return created
 
 

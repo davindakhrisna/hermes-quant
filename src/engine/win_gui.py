@@ -406,15 +406,16 @@ def _attempt_dismiss(info: dict) -> None:
     USER32.PostMessageW(dialog, WM_CLOSE, 0, 0)
 
 
-def dismiss_dialogs(timeout: float | None = None):
+def dismiss_dialogs(timeout: float | None = None, category: str | None = None):
     deadline = time.monotonic() + (
         DIALOG_CLOSE_TIMEOUT if timeout is None else max(0.0, timeout)
     )
     while True:
-        dialogs = visible_dialogs()
-        if not dialogs:
+        infos = dialog_infos(visible_dialogs())
+        if category is not None:
+            infos = [info for info in infos if info.get("category") == category]
+        if not infos:
             return
-        infos = dialog_infos(dialogs)
         if time.monotonic() >= deadline:
             raise WinGuiError(
                 f"could not dismiss dialog(s): {format_dialogs(infos)}",
@@ -1197,9 +1198,9 @@ def check_ready() -> dict:
     if USER32 is None:
         raise WinGuiError("win32 API is unavailable", code="win32_unavailable")
     dialogs = dialog_infos()
-    if dialogs and all(d.get("category") == "liveupdate" for d in dialogs):
+    if any(d.get("category") == "liveupdate" for d in dialogs):
         try:
-            dismiss_dialogs()
+            dismiss_dialogs(category="liveupdate")
         except WinGuiError as exc:
             log_event("liveupdate_dismiss_failed", error=str(exc), dialogs=exc.dialogs)
         dialogs = dialog_infos()

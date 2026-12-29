@@ -23,7 +23,7 @@ import optimizer
 import runner
 import simulation
 from backtest.wfo import evaluate_wfo_gate, first_oos_index, walk_forward
-from engine import Bar, Costs, run
+from engine import Bar, Costs, normalize_timeframe, run
 from knowledge import HybridKnowledgeStore, KnowledgeCard, make_card_id
 from macro.bias import macro_series_for_bars
 from rsi import build_market_snapshot, evaluate_rsi_trigger, propose_draft_via_gate
@@ -71,9 +71,9 @@ def summarize(result) -> dict:
 
 
 def backtest(payload: dict) -> dict:
-    symbol = str(payload.get("symbol") or "")
-    timeframe = str(payload.get("timeframe") or "M15")
-    family = str(payload.get("family") or "donchian-breakout")
+    symbol = str(payload.get("symbol") or "").strip()
+    timeframe = normalize_timeframe(payload.get("timeframe") or "M15")
+    family = str(payload.get("family") or "donchian-breakout").strip().lower()
     params = payload.get("params") or {}
     limit = min(_bounded_int(payload, "limit", 1000, 1, 1_000_000), 3000)
     if not symbol:
@@ -159,60 +159,111 @@ def backtest(payload: dict) -> dict:
     }
 
 
+def _infer_instrument(symbol: str) -> str:
+    upper = str(symbol or "").strip().upper()
+    if "BTC" in upper or "XBT" in upper:
+        return "BTCUSD"
+    if "XAU" in upper or "GOLD" in upper:
+        return "XAUUSD"
+    return "USTEC"
+
+
 def backtest_wfo(payload: dict) -> dict:
     """Validate on 5 synthetic fixtures, then run Walk-Forward OOS evaluation."""
-    symbol = str(payload.get("symbol") or "")
-    timeframe = str(payload.get("timeframe") or "M15")
-    family = str(payload.get("family") or "donchian-breakout")
-    params = payload.get("params") or {}
-    folds = _bounded_int(payload, "folds", 4, 2, 20)
-    n_trials = _bounded_int(payload, "n_trials", 1, 1, 100_000)
-    limit = min(_bounded_int(payload, "limit", 1500, 1, 1_000_000), 3000)
+    if not isinstance(payload, dict):
+        raise TypeError("payload must be an object")
+    symbol = str(payload.get("symbol") or "").strip()
+    family = str(payload.get("family") or "donchian-breakout").strip().lower()
+    params = payload.get("params")
+    if params is None:
+        params = {}
+    raw_tf = payload.get("timeframe")
+    if raw_tf in (None, ""):
+        raw_tf = "M15"
+    base = {
+        "symbol": symbol,
+        "timeframe": str(raw_tf).strip().upper(),
+        "family": family,
+        "params": params,
+    }
+
+    def early_failure(reason: str, **extra) -> dict:
+        result = {**base, "gate_passed": False, "gate_reasons": [reason]}
+        result.update(extra)
+        return result
+
     if not symbol:
         raise ValueError("symbol is required")
+    try:
+        timeframe = normalize_timeframe(raw_tf)
+    except ValueError as exc:
+        return early_failure(f"unsupported_timeframe: {exc}")
+    base["timeframe"] = timeframe
+    folds = _bounded_int(payload, "folds", 4, 4, 20)
+    n_trials = _bounded_int(payload, "n_trials", 1, 1, 100_000)
+    limit = min(_bounded_int(payload, "limit", 30000, 160, 1_000_000), 60_000)
     if family not in FAMILIES:
-        raise ValueError(f"unknown family {family!r}")
+        return early_failure(f"unknown_family: {family!r}")
     if not isinstance(params, dict):
-        raise TypeError("params must be an object")
+        return early_failure("params must be an object")
 
-    report = validate_strategy(make_strategy(params, family))
+    try:
+        report = validate_strategy(make_strategy(params, family))
+    except (
+        TypeError,
+        ValueError,
+        KeyError,
+        OverflowError,
+        ArithmeticError,
+    ) as exc:
+        return early_failure(f"strategy_spec_invalid: {exc}")
     if not report.passed:
         return {
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "family": family,
-            "params": params,
+            **base,
             "validation": asdict(report),
             "gate_passed": False,
             "gate_reasons": ["synthetic_validation_failed", *report.errors],
         }
 
-    rows = core_client.research_bars(symbol, timeframe, limit)
-    if len(rows) < folds * 40:
-        raise ValueError(f"only {len(rows)} bars recorded (need >= {folds * 40})")
-    bars = [
-        Bar(
-            ts=int(r["ts"]),
-            open=float(r["open"]),
-            high=float(r["high"]),
-            low=float(r["low"]),
-            close=float(r["close"]),
-            volume=int(r.get("volume", 0)),
+    try:
+        rows = core_client.research_bars(symbol, timeframe, limit)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return early_failure(
+            f"research_bars_unavailable: {exc}", validation=asdict(report)
         )
-        for r in rows
-    ]
+    try:
+        bars = [
+            Bar(
+                ts=int(r["ts"]),
+                open=float(r["open"]),
+                high=float(r["high"]),
+                low=float(r["low"]),
+                close=float(r["close"]),
+                volume=int(r.get("volume", 0)),
+            )
+            for r in rows
+        ]
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        return early_failure(f"bars_invalid: {exc}", validation=asdict(report))
 
     def failure(reason: str) -> dict:
         return {
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "family": family,
-            "params": params,
+            **base,
             "bars": len(bars),
             "validation": asdict(report),
             "gate_passed": False,
             "gate_reasons": [reason],
         }
+
+    if len(rows) < folds * 40:
+        return failure(f"insufficient_bars ({len(rows)} < {folds * 40})")
 
     try:
         costs = simulation.live_costs(core_client, symbol)
@@ -245,6 +296,76 @@ def backtest_wfo(payload: dict) -> dict:
     risk_pct = simulation.effective_risk_pct({"params": params}, profile)
     if risk_pct <= 0:
         return failure("risk_budget_unavailable_for_wfo")
+
+    workspace = None
+    workspace_id_raw = payload.get("workspace_id")
+    if workspace_id_raw not in (None, ""):
+        try:
+            workspace_id = _bounded_int(payload, "workspace_id", 0, 1, 2**62)
+        except (TypeError, ValueError) as exc:
+            return failure(str(exc))
+        try:
+            slots_getter = getattr(core_client, "slots", None)
+            if callable(slots_getter):
+                for slot in slots_getter() or []:
+                    if int(slot.get("id") or 0) == workspace_id:
+                        workspace = slot.get("workspace") or slot
+                        break
+            workspaces_getter = getattr(core_client, "workspaces", None)
+            if workspace is None and callable(workspaces_getter):
+                for row in workspaces_getter() or []:
+                    if int(row.get("id") or 0) == workspace_id:
+                        workspace = row
+                        break
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return failure(f"workspace_lookup_failed: {exc}")
+        if workspace is None:
+            return failure(f"workspace_not_found: {workspace_id}")
+        workspace = dict(workspace)
+
+    instrument = str(payload.get("instrument") or "").strip().upper()
+    if not instrument and isinstance(workspace, dict):
+        instrument = str(workspace.get("instrument") or "").strip().upper()
+    if not instrument:
+        instrument = _infer_instrument(symbol)
+
+    if isinstance(workspace, dict):
+        try:
+            cycles = core_client.rsi_cycles()
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return failure(f"rsi_cycles_unavailable_for_wfo: {exc}")
+        live_id = int(workspace.get("id") or 0)
+        dataset_trials = sum(
+            1
+            for c in cycles
+            if str(c.get("instrument") or "").upper() == instrument
+            and str(c.get("timeframe") or "") == timeframe
+        )
+        if dataset_trials == 0:
+            dataset_trials = sum(
+                1 for c in cycles if int(c.get("live_workspace_id") or 0) == live_id
+            )
+        base_trials = max(1, dataset_trials + 1)
+        if n_trials < base_trials:
+            return failure(
+                f"n_trials {n_trials} < required {base_trials} for this "
+                "instrument/timeframe trial history"
+            )
+
     first_ts = int(bars[0].ts)
     last_ts = int(bars[-1].ts)
     coverage_getter = getattr(core_client, "news_coverage", None)
@@ -279,18 +400,20 @@ def backtest_wfo(payload: dict) -> dict:
     ) as exc:
         return failure(f"news_events_unavailable_for_wfo: {exc}")
 
-    spec = parse_strategy_spec(params, family)
-    macro_series = None
-    if spec.regime_filter.macro_bias_mode == "filter_opposing":
-        inst = str(payload.get("instrument") or "").upper()
-        if not inst:
-            upper = symbol.upper()
-            inst = (
-                "BTCUSD" if "BTC" in upper else "XAUUSD" if "XAU" in upper else "USTEC"
-            )
+    try:
+        spec = parse_strategy_spec(params, family)
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        return failure(f"strategy_spec_invalid: {exc}")
+
+    oos_at = min(first_oos_index(len(bars), folds), max(0, len(bars) - 1))
+    required_start = int(bars[oos_at].ts) - 1
+
+    def macro_for(spec_obj, inst: str):
+        if spec_obj.regime_filter.macro_bias_mode != "filter_opposing":
+            return None, ""
         history = getattr(core_client, "macro_history", None)
         if not callable(history):
-            return failure("macro_history_unavailable_for_filter_opposing")
+            return None, "macro_history_unavailable_for_filter_opposing"
         try:
             snaps = history(inst, limit=1000)
         except (
@@ -301,17 +424,46 @@ def backtest_wfo(payload: dict) -> dict:
             TypeError,
             ArithmeticError,
         ) as exc:
-            return failure(f"macro_history_unavailable_for_filter_opposing: {exc}")
-        oos_at = min(first_oos_index(len(bars), folds), max(0, len(bars) - 1))
-        macro_series, macro_error = macro_series_for_bars(
+            return None, f"macro_history_unavailable_for_filter_opposing: {exc}"
+        return macro_series_for_bars(
             bars,
             snaps,
-            spec.regime_filter.macro_bias_mode,
-            required_start_ts=int(bars[oos_at].ts) - 1,
+            spec_obj.regime_filter.macro_bias_mode,
+            required_start_ts=required_start,
         )
-        if macro_error:
-            return failure(macro_error)
 
+    macro_series, macro_error = macro_for(spec, instrument)
+    if macro_error:
+        return failure(macro_error)
+
+    live_spec = None
+    live_risk_pct = 0.0
+    live_macro_series = None
+    live_family = ""
+    live_params: dict = {}
+    if isinstance(workspace, dict):
+        live_family = str(workspace.get("strategy_family") or "donchian-breakout")
+        live_params = workspace.get("params") or {}
+        try:
+            live_spec = parse_strategy_spec(live_params, live_family)
+        except (TypeError, ValueError, KeyError, OverflowError) as exc:
+            return failure(f"live_strategy_spec_invalid: {exc}")
+        live_risk_pct = simulation.effective_risk_pct({"params": live_params}, profile)
+        if live_risk_pct <= 0:
+            return failure("live_risk_budget_unavailable_for_wfo")
+        live_instrument = (
+            str(workspace.get("instrument") or instrument).strip().upper() or instrument
+        )
+        live_macro_series, live_macro_error = macro_for(live_spec, live_instrument)
+        if live_macro_error:
+            return failure(f"live_{live_macro_error}")
+
+    if isinstance(workspace, dict):
+        session_start = str(workspace.get("session_start_utc") or "")
+        session_end = str(workspace.get("session_end_utc") or "")
+    else:
+        session_start = str(payload.get("session_start_utc") or "")
+        session_end = str(payload.get("session_end_utc") or "")
     block_entry_fn, force_exit_fn = simulation.schedule_callbacks(profile)
     try:
         wfo = walk_forward(
@@ -322,8 +474,8 @@ def backtest_wfo(payload: dict) -> dict:
             params=params,
             folds=folds,
             risk_pct=risk_pct,
-            session_start_utc=str(payload.get("session_start_utc") or ""),
-            session_end_utc=str(payload.get("session_end_utc") or ""),
+            session_start_utc=session_start,
+            session_end_utc=session_end,
             macro_bias_series=macro_series,
             macro_bias_mode=spec.regime_filter.macro_bias_mode,
             macro_bias_threshold=spec.regime_filter.macro_bias_threshold,
@@ -332,6 +484,26 @@ def backtest_wfo(payload: dict) -> dict:
             block_entry_fn=block_entry_fn,
             force_exit_fn=force_exit_fn,
         )
+        live_wfo = None
+        if live_spec is not None:
+            live_wfo = walk_forward(
+                bars,
+                lambda: make_strategy(live_params, live_family),
+                costs,
+                family=live_family,
+                params=live_params,
+                folds=folds,
+                risk_pct=live_risk_pct,
+                session_start_utc=session_start,
+                session_end_utc=session_end,
+                macro_bias_series=live_macro_series,
+                macro_bias_mode=live_spec.regime_filter.macro_bias_mode,
+                macro_bias_threshold=live_spec.regime_filter.macro_bias_threshold,
+                guardrails=profile,
+                news_windows=news_windows,
+                block_entry_fn=block_entry_fn,
+                force_exit_fn=force_exit_fn,
+            )
     except (
         OSError,
         ValueError,
@@ -341,16 +513,18 @@ def backtest_wfo(payload: dict) -> dict:
         ArithmeticError,
     ) as exc:
         return failure(f"wfo_failed: {exc}")
-    passed, reasons = evaluate_wfo_gate(wfo, n_trials=n_trials)
+    passed, reasons = evaluate_wfo_gate(
+        wfo, live=live_wfo, n_trials=n_trials, min_oos_trades=10
+    )
     return {
-        "symbol": symbol,
-        "timeframe": timeframe,
-        "family": family,
-        "params": params,
+        **base,
         "bars": len(bars),
         "spread": round(costs.spread, 6),
         "validation": asdict(report),
         "wfo": asdict(wfo),
+        "live_wfo": asdict(live_wfo) if live_wfo is not None else None,
+        "live_parity_checked": live_wfo is not None,
+        "n_trials": n_trials,
         "gate_passed": passed,
         "gate_reasons": reasons,
     }
@@ -550,15 +724,23 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json(200, core_client.knowledge_card(card_id))
             elif parsed.path == "/market/snapshot":
-                symbol = query.get("symbol", "")
+                symbol = str(query.get("symbol", "")).strip()
                 if not symbol:
                     self._json(400, {"error": "symbol is required"})
                     return
-                tf = query.get("timeframe", "M15")
-                limit = int(query.get("limit", "200"))
+                tf = normalize_timeframe(query.get("timeframe") or "M15")
+                raw_limit = int(query.get("limit", "200"))
+                limit = min(max(raw_limit, 50), 500)
                 self._json(200, build_market_snapshot(core_client, symbol, tf, limit))
             elif parsed.path == "/rsi/pending":
-                min_sample = int(query.get("min_sample", "15"))
+                raw_min = query.get("min_sample", "15")
+                min_sample = _bounded_int(
+                    {"min_sample": int(raw_min)},
+                    "min_sample",
+                    15,
+                    15,
+                    500,
+                )
                 self._json(
                     200, evaluate_rsi_trigger(core_client, min_sample=min_sample)
                 )
@@ -585,6 +767,8 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise TypeError("payload must be an object")
             self._json(200, handler(payload))
         except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
             self._json(400, {"error": str(exc)})

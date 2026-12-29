@@ -108,14 +108,14 @@ func (r *Recorder) prune(ctx context.Context) {
 }
 
 func (r *Recorder) sync(ctx context.Context) error {
-	// Also record bars for active draft forward tests so shadow evaluation sees
-	// fresh bars even for symbols/timeframes different from the live workspace.
+	// Live workspaces have no running paper_tracks row; the LEFT JOIN records
+	// them while running paper tracks cover active draft/paper forward tests.
 	rows, err := r.pool.Query(ctx, `
 		SELECT c.instrument, c.broker_symbol, c.timeframe
 		FROM workspace_configs c
 		JOIN workspaces w ON w.id = c.workspace_id
-		JOIN paper_tracks pt ON pt.workspace_id = w.id
-		WHERE pt.status = 'running' AND w.status IN ('draft', 'paper', 'live')`)
+		LEFT JOIN paper_tracks pt ON pt.workspace_id = w.id
+		WHERE w.status = 'live' OR (pt.status = 'running' AND w.status IN ('draft', 'paper'))`)
 	if err != nil {
 		return err
 	}

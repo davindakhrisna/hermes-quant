@@ -243,6 +243,32 @@ func (c *Client) Health(ctx context.Context) error {
 	return c.get(ctx, "/healthz", &out)
 }
 
+type DryRunCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+type DryRunResult struct {
+	OK        bool          `json:"ok"`
+	Mode      string        `json:"mode"`
+	Symbol    string        `json:"symbol"`
+	CheckedAt string        `json:"checked_at"`
+	Summary   string        `json:"summary"`
+	Error     string        `json:"error"`
+	Checks    []DryRunCheck `json:"checks"`
+}
+
+func (c *Client) DryRunHealthCheck(ctx context.Context, mode, symbol string) (DryRunResult, error) {
+	var out DryRunResult
+	err := c.post(ctx, "/health/dry-run", map[string]string{
+		"mode":   mode,
+		"symbol": symbol,
+	}, &out)
+	return out, err
+}
+
 func (c *Client) Bars(ctx context.Context, symbol, timeframe string, count int) ([]Bar, error) {
 	return c.BarsOpts(ctx, symbol, timeframe, count, false)
 }

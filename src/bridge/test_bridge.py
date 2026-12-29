@@ -98,10 +98,26 @@ class FakeClient:
             margin_free=10000.0,
             leverage=100,
             margin_mode=0,
+            trade_allowed=True,
+            trade_expert=True,
         )
 
     def terminal_info(self):
-        return SimpleNamespace(connected=True, trade_allowed=True)
+        return SimpleNamespace(
+            connected=True,
+            trade_allowed=True,
+            tradeapi_disabled=False,
+            build=5000,
+        )
+
+    def version(self):
+        return (5, 5000, "2024")
+
+    def order_check(self, request: dict):
+        if not hasattr(self, "order_checks"):
+            self.order_checks = []
+        self.order_checks.append(request)
+        return SimpleNamespace(retcode=0, comment="Done")
 
     def symbol_select(self, name: str, enable: bool) -> bool:
         self.selected.append((name, enable))
@@ -123,6 +139,9 @@ class FakeClient:
     def symbol_info_tick(self, name: str):
         return SimpleNamespace(bid=90000.0, ask=90010.0, time=1700000060)
 
+    def symbols_get(self):
+        return (SimpleNamespace(name="BTCUSDm", visible=True, trade_mode=4),)
+
     def symbol_info(self, name: str):
         return SimpleNamespace(
             name=name,
@@ -137,6 +156,7 @@ class FakeClient:
             filling_mode=self.filling_mode,
             swap_long=-12.5,
             swap_short=-5.0,
+            trade_mode=4,
         )
 
     def positions_get(self):
@@ -1594,6 +1614,318 @@ class MultiHostTargetTests(unittest.TestCase):
                     bridge.urllib.request.urlopen(bad_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 400)
                 ctx.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+class DryRunHealthTests(unittest.TestCase):
+    def test_normal_pass_uses_order_check_and_never_order_send(self) -> None:
+        client = FakeClient()
+        with (
+            unittest.mock.patch.object(bridge, "TRADING_MODE", "NORMAL"),
+            unittest.mock.patch.object(bridge, "connect", return_value=client),
+        ):
+            out = bridge.dry_run_health({"symbol": "BTCUSDm"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["mode"], "NORMAL")
+        self.assertEqual(out["symbol"], "BTCUSDm")
+        self.assertTrue(out["checked_at"].endswith("Z"))
+        self.assertEqual(out["error"], "")
+        self.assertEqual(
+            [check["name"] for check in out["checks"]],
+            [
+                "rpyc_connection",
+                "account_session",
+                "algo_trading",
+                "symbol_lookup",
+                "order_check_dry_run",
+            ],
+        )
+        checks = {check["name"]: check for check in out["checks"]}
+        for check in checks.values():
+            self.assertTrue(check["ok"], check)
+            self.assertEqual(check["status"], "pass")
+        self.assertIn("5000", checks["rpyc_connection"]["detail"])
+        self.assertIn("123456@FundedNext-Demo", checks["account_session"]["detail"])
+        self.assertEqual(client.orders_sent, [])
+        self.assertEqual(len(client.order_checks), 1)
+        req = client.order_checks[0]
+        self.assertEqual(req["action"], bridge.TRADE_ACTION_DEAL)
+        self.assertEqual(req["type"], 0)
+        self.assertEqual(req["symbol"], "BTCUSDm")
+        self.assertEqual(req["volume"], 0.01)
+        self.assertEqual(req["price"], 90010.0)
+        self.assertEqual(req["type_filling"], bridge.ORDER_FILLING_IOC)
+
+    def test_normal_empty_symbol_resolves_first_visible_symbol(self) -> None:
+        client = FakeClient()
+        with unittest.mock.patch.object(bridge, "connect", return_value=client):
+            out = bridge.dry_run_health({"mode": "NORMAL"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["symbol"], "BTCUSDm")
+        check = next(c for c in out["checks"] if c["name"] == "symbol_lookup")
+        self.assertTrue(check["ok"])
+        self.assertIn("BTCUSDm", check["detail"])
+
+    def test_normal_algo_trading_off_fails(self) -> None:
+        for terminal, needle in (
+            (
+                SimpleNamespace(
+                    connected=True, trade_allowed=False, tradeapi_disabled=False
+                ),
+                "trade_allowed=false",
+            ),
+            (
+                SimpleNamespace(
+                    connected=True, trade_allowed=True, tradeapi_disabled=True
+                ),
+                "tradeapi_disabled=true",
+            ),
+        ):
+            client = FakeClient()
+            client.terminal_info = lambda terminal=terminal: terminal
+            with unittest.mock.patch.object(bridge, "connect", return_value=client):
+                out = bridge.dry_run_health({"mode": "NORMAL", "symbol": "BTCUSDm"})
+            self.assertFalse(out["ok"])
+            checks = {check["name"]: check for check in out["checks"]}
+            self.assertFalse(checks["algo_trading"]["ok"])
+            self.assertEqual(checks["algo_trading"]["status"], "fail")
+            self.assertIn(needle, checks["algo_trading"]["detail"])
+            self.assertIn("Algo Trading", checks["algo_trading"]["detail"])
+            self.assertIn("algo_trading", out["summary"])
+            self.assertIn("algo_trading", out["error"])
+            self.assertTrue(checks["order_check_dry_run"]["ok"])
+            self.assertEqual(client.orders_sent, [])
+
+    def test_normal_market_closed_is_warning(self) -> None:
+        client = FakeClient()
+        client.order_check = lambda _request: SimpleNamespace(
+            retcode=10018, comment="Market closed"
+        )
+        with unittest.mock.patch.object(bridge, "connect", return_value=client):
+            out = bridge.dry_run_health({"mode": "NORMAL", "symbol": "BTCUSDm"})
+        self.assertTrue(out["ok"], out)
+        check = next(c for c in out["checks"] if c["name"] == "order_check_dry_run")
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("10018", check["detail"])
+        self.assertIn("Market closed", check["detail"])
+        self.assertIn("warn", out["summary"])
+        self.assertEqual(client.orders_sent, [])
+
+    def test_normal_disabled_retcodes_fail(self) -> None:
+        for retcode in (10017, 10027):
+            client = FakeClient()
+            client.order_check = lambda _request, retcode=retcode: SimpleNamespace(
+                retcode=retcode, comment="disabled"
+            )
+            with unittest.mock.patch.object(bridge, "connect", return_value=client):
+                out = bridge.dry_run_health({"mode": "NORMAL", "symbol": "BTCUSDm"})
+            self.assertFalse(out["ok"])
+            check = next(c for c in out["checks"] if c["name"] == "order_check_dry_run")
+            self.assertFalse(check["ok"])
+            self.assertEqual(check["status"], "fail")
+            self.assertIn(str(retcode), check["detail"])
+            self.assertIn("disabled", check["detail"])
+
+    def test_heretic_pass_with_algo_trading_off(self) -> None:
+        client = FakeClient()
+        client.terminal_info = lambda: SimpleNamespace(
+            connected=True, trade_allowed=False, tradeapi_disabled=True, build=5000
+        )
+        account = client.account_info()
+        account.trade_expert = False
+        client.account_info = lambda: account
+        gui_payload = {
+            "ok": True,
+            "mode": "HERETIC",
+            "checks": [
+                {
+                    "name": "x11_automation",
+                    "ok": True,
+                    "status": "pass",
+                    "detail": "DISPLAY=:0",
+                },
+                {
+                    "name": "win_gui_ready",
+                    "ok": True,
+                    "status": "pass",
+                    "detail": "win-gui ready",
+                },
+            ],
+            "error": "",
+        }
+        with (
+            unittest.mock.patch.object(bridge, "connect", return_value=client),
+            unittest.mock.patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                return_value=_FakeResponse(gui_payload),
+            ),
+        ):
+            out = bridge.dry_run_health({"mode": "HERETIC", "symbol": "BTCUSDm"})
+        self.assertTrue(out["ok"], out)
+        checks = {check["name"]: check for check in out["checks"]}
+        self.assertEqual(
+            [check["name"] for check in out["checks"]],
+            [
+                "rpyc_connection",
+                "account_session",
+                "algo_trading",
+                "gui_agent_dry_run",
+                "x11_automation",
+                "win_gui_ready",
+                "symbol_lookup",
+            ],
+        )
+        self.assertTrue(checks["account_session"]["ok"])
+        self.assertEqual(checks["algo_trading"]["status"], "skip")
+        self.assertTrue(checks["algo_trading"]["ok"])
+        self.assertEqual(
+            checks["algo_trading"]["detail"], "Not required in HERETIC GUI mode"
+        )
+        self.assertTrue(checks["gui_agent_dry_run"]["ok"])
+        self.assertTrue(checks["x11_automation"]["ok"])
+        self.assertTrue(checks["win_gui_ready"]["ok"])
+        self.assertTrue(checks["symbol_lookup"]["ok"])
+        self.assertEqual(client.orders_sent, [])
+        self.assertEqual(getattr(client, "order_checks", []), [])
+
+    def test_heretic_blocking_dialog_fails(self) -> None:
+        client = FakeClient()
+        gui_payload = {
+            "ok": False,
+            "mode": "HERETIC",
+            "checks": [
+                {
+                    "name": "win_gui_ready",
+                    "ok": False,
+                    "status": "fail",
+                    "detail": "win-gui /healthz: HTTP 503: blocking dialog(s): Alert",
+                }
+            ],
+            "error": "win_gui_ready: blocking dialog(s): Alert",
+        }
+        with (
+            unittest.mock.patch.object(bridge, "connect", return_value=client),
+            unittest.mock.patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                return_value=_FakeResponse(gui_payload),
+            ),
+        ):
+            out = bridge.dry_run_health({"mode": "HERETIC", "symbol": "BTCUSDm"})
+        self.assertFalse(out["ok"])
+        checks = {check["name"]: check for check in out["checks"]}
+        self.assertFalse(checks["gui_agent_dry_run"]["ok"])
+        self.assertFalse(checks["win_gui_ready"]["ok"])
+        self.assertIn("blocking dialog", checks["win_gui_ready"]["detail"])
+        self.assertIn("blocking dialog", out["error"])
+        self.assertIn("win_gui_ready", out["error"])
+
+    def test_heretic_gui_agent_unreachable_fails(self) -> None:
+        client = FakeClient()
+        with (
+            unittest.mock.patch.object(bridge, "connect", return_value=client),
+            unittest.mock.patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                side_effect=urllib.error.URLError("connection refused"),
+            ),
+        ):
+            out = bridge.dry_run_health({"mode": "HERETIC", "symbol": "BTCUSDm"})
+        self.assertFalse(out["ok"])
+        check = next(c for c in out["checks"] if c["name"] == "gui_agent_dry_run")
+        self.assertFalse(check["ok"])
+        self.assertIn("unreachable", check["detail"])
+        self.assertIn("gui_agent_dry_run", out["error"])
+
+    def test_dry_run_health_rejects_invalid_mode(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid trading mode"):
+            bridge.dry_run_health({"mode": "YOLO"})
+
+    def test_normal_order_check_uses_rpyc_conn_eval_for_mt5linux(self) -> None:
+        eval_calls: list[str] = []
+
+        class _FakeConn:
+            def eval(self, code: str):
+                eval_calls.append(code)
+                return types.SimpleNamespace(retcode=0, comment="Done")
+
+        class _Mt5LinuxClient(FakeClient):
+            __module__ = "mt5linux"
+
+        client = _Mt5LinuxClient()
+        client._MetaTrader5__conn = _FakeConn()
+        with unittest.mock.patch.object(bridge, "connect", return_value=client):
+            out = bridge.dry_run_health({"mode": "NORMAL", "symbol": "BTCUSDm"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(eval_calls), 1)
+        self.assertTrue(eval_calls[0].startswith("mt5.order_check({"))
+        self.assertIn("'type_time': 0", eval_calls[0])
+        self.assertEqual(client.orders_sent, [])
+
+    def test_dry_run_http_route_forwards_body_and_target(self) -> None:
+        captured: dict = {}
+
+        def fake_dry_run(body: dict) -> dict:
+            captured["body"] = body
+            captured["target"] = bridge._current_mt5_target()
+            return {
+                "ok": False,
+                "mode": "NORMAL",
+                "symbol": "XAUUSD",
+                "checked_at": "2026-01-01T00:00:00Z",
+                "summary": "1 of 1 checks failed: algo_trading",
+                "error": "algo_trading: Algo Trading is disabled",
+                "checks": [
+                    {
+                        "name": "algo_trading",
+                        "ok": False,
+                        "status": "fail",
+                        "detail": "Algo Trading is disabled",
+                    }
+                ],
+            }
+
+        server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
+        port = server.server_address[1]
+        thread = bridge.threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with unittest.mock.patch.object(
+                bridge, "dry_run_health", side_effect=fake_dry_run
+            ):
+                req = bridge.urllib.request.Request(
+                    f"http://127.0.0.1:{port}/health/dry-run",
+                    data=bridge.json.dumps(
+                        {"mode": "NORMAL", "symbol": "XAUUSD"}
+                    ).encode(),
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-MT5-Host": "hermes-quant-mt5-ftmo",
+                        "X-MT5-Port": "8001",
+                        "X-MT5-GUI-Port": "8091",
+                    },
+                )
+                with bridge.urllib.request.urlopen(req, timeout=5) as resp:
+                    status = resp.status
+                    body = bridge.json.loads(resp.read())
+            self.assertEqual(status, 200)
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["error"], "algo_trading: Algo Trading is disabled")
+            self.assertEqual(captured["body"], {"mode": "NORMAL", "symbol": "XAUUSD"})
+            self.assertEqual(
+                captured["target"],
+                (
+                    "hermes-quant-mt5-ftmo",
+                    8001,
+                    "http://hermes-quant-mt5-ftmo:8091",
+                ),
+            )
         finally:
             server.shutdown()
             server.server_close()

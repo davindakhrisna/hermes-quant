@@ -17,8 +17,9 @@ from strategies.families import (
     SessionVWAP,
     TechnicalBasic,
     WeeklySniper,
+    apply_regime_filter,
 )
-from strategies.spec import ExitSpec, parse_strategy_spec
+from strategies.spec import ExitSpec, RegimeFilterSpec, parse_strategy_spec
 
 
 class DonchianBreakout:
@@ -30,6 +31,7 @@ class DonchianBreakout:
         stop_atr: float = 1.5,
         reward_ratio: float = 2.0,
         ema_period: int = 0,
+        regime_filter: RegimeFilterSpec | None = None,
     ) -> None:
         if lookback < 2 or exit_lookback < 2:
             raise ValueError("strategy: lookbacks must be >= 2")
@@ -41,6 +43,7 @@ class DonchianBreakout:
         self.stop_atr = stop_atr
         self.reward_ratio = reward_ratio
         self.ema_period = ema_period
+        self.regime_filter = regime_filter or RegimeFilterSpec()
 
     def _atr(self, bars: Sequence[Bar]) -> float:
         window = bars[-self.atr_period - 1 :]
@@ -110,7 +113,7 @@ class DonchianBreakout:
                 ):
                     side = 0
             out[i] = side
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
 
 class MeanReversion:
@@ -128,6 +131,7 @@ class MeanReversion:
         rsi_buy_max: float = 100.0,
         rsi_sell_min: float = 0.0,
         atr_ratio_cap: float = 0.0,
+        regime_filter: RegimeFilterSpec | None = None,
     ) -> None:
         if period < 5:
             raise ValueError("strategy: mean-reversion period must be >= 5")
@@ -153,6 +157,7 @@ class MeanReversion:
         self.rsi_buy_max = rsi_buy_max
         self.rsi_sell_min = rsi_sell_min
         self.atr_ratio_cap = atr_ratio_cap
+        self.regime_filter = regime_filter or RegimeFilterSpec()
 
     def _atr(self, bars: Sequence[Bar]) -> float:
         window = bars[-self.atr_period - 1 :]
@@ -231,7 +236,7 @@ class MeanReversion:
             ):
                 continue
             out[i] = side
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
 
 class ScalpMomentum:
@@ -245,6 +250,7 @@ class ScalpMomentum:
         stop_atr: float = 1.0,
         reward_ratio: float = 1.0,
         min_atr_ratio: float = 0.0,
+        regime_filter: RegimeFilterSpec | None = None,
     ) -> None:
         if fast < 2 or slow <= fast:
             raise ValueError("strategy: scalp needs 2 <= fast < slow")
@@ -256,6 +262,7 @@ class ScalpMomentum:
         self.stop_atr = stop_atr
         self.reward_ratio = reward_ratio
         self.min_atr_ratio = min_atr_ratio
+        self.regime_filter = regime_filter or RegimeFilterSpec()
 
     def _atr(self, bars: Sequence[Bar]) -> float:
         window = bars[-self.atr_period - 1 :]
@@ -312,7 +319,7 @@ class ScalpMomentum:
                 out[i] = 1
             elif fast_prev >= slow_prev and fast_now < slow_now:
                 out[i] = -1
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
 
 def _attach_exit_spec(strategy, exit_spec: ExitSpec):
@@ -382,6 +389,7 @@ def make_strategy(params: dict | None, family: str = "donchian-breakout"):
                 rsi_buy_max=float(entry.get("rsi_buy_max", 100.0)),
                 rsi_sell_min=float(entry.get("rsi_sell_min", 0.0)),
                 atr_ratio_cap=float(entry.get("atr_ratio_cap", 0.0)),
+                regime_filter=spec.regime_filter,
             ),
             ex,
         )
@@ -394,6 +402,7 @@ def make_strategy(params: dict | None, family: str = "donchian-breakout"):
                 stop_atr=ex.stop_atr,
                 reward_ratio=ex.reward_ratio,
                 min_atr_ratio=float(entry.get("min_atr_ratio", 0.0)),
+                regime_filter=spec.regime_filter,
             ),
             ex,
         )
@@ -426,6 +435,7 @@ def make_strategy(params: dict | None, family: str = "donchian-breakout"):
             stop_atr=ex.stop_atr,
             reward_ratio=ex.reward_ratio,
             ema_period=int(entry.get("ema_period", 0)),
+            regime_filter=spec.regime_filter,
         ),
         ex,
     )

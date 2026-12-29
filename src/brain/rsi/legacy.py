@@ -122,7 +122,10 @@ def best_candidate(results: list[dict]) -> dict | None:
 
 def run(client, rag_module=rag) -> int:
     workspace = client.workspace()
-    trades = client.trades(200)
+    try:
+        trades = client.trades(200, scope="live")
+    except TypeError:
+        trades = client.trades(200)
     rate = win_rate(trades)
     if not should_improve(rate, float(workspace.get("target_wr") or 0), len(trades)):
         return 0
@@ -190,6 +193,9 @@ def run(client, rag_module=rag) -> int:
                     "strategy_family": chosen["family"],
                     "params": chosen["params"],
                 },
+                "instrument": str(workspace.get("instrument") or "").upper(),
+                "timeframe": str(workspace.get("timeframe") or ""),
+                "outcome": "rejected",
             }
         )
         return 0
@@ -216,6 +222,9 @@ def run(client, rag_module=rag) -> int:
             "evidence": evidence,
             "candidate_config": config,
             "created_workspace_id": created.get("id"),
+            "instrument": str(workspace.get("instrument") or "").upper(),
+            "timeframe": str(workspace.get("timeframe") or ""),
+            "outcome": "promoted",
         }
     )
     print(

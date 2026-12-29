@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -95,6 +96,29 @@ func (s *Server) listMT5Executions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"executions": rows})
+}
+
+type mt5HealthCheckRequest struct {
+	Mode   string `json:"mode"`
+	Symbol string `json:"symbol"`
+}
+
+func (s *Server) healthCheckMT5Instance(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	var req mt5HealthCheckRequest
+	if r.Body != nil {
+		err := json.NewDecoder(r.Body).Decode(&req)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	result, err := s.mt5Service().HealthCheck(r.Context(), slug, req.Mode, req.Symbol)
+	if err != nil {
+		writeErr(w, mt5ErrorStatus(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) mt5Service() *mt5instances.Service {

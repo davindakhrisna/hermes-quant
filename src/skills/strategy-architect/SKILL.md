@@ -40,17 +40,18 @@ Run these read-only tools before forming ANY opinion:
 ## Phase B — Hypothesis & `StrategySpec v2` Design
 
 Select 1–3 deliberate candidate hypotheses grounded in diagnosis and [references/strategy-paradigms.md](references/strategy-paradigms.md):
-- Allowed families: `donchian-breakout`, `mean-reversion`, `scalp-momentum`, `dv-zscore-regime`, `htf-trend-pullback`, `technical-basic`.
+- Allowed families: `donchian-breakout`, `mean-reversion`, `scalp-momentum`, `dv-zscore-regime`, `htf-trend-pullback`, `technical-basic`, `weekly-sniper`, `session-vwap`.
 - Use structured `StrategySpec v2` params (`schema_version: 2`, `entry`, `regime_filter`, `exit` including `be_trigger_r`, `trail_atr`, `exit_on_reverse`, `max_hold_bars`).
 - Change one mechanism at a time (e.g., adding VSI `extreme_panic` block or `be_trigger_r: 1.0`, or switching family when regime shifted from trend to mean-reversion).
 
 ## Phase C — Deterministic Validation & Walk-Forward Verification
 
 For every candidate:
-1. Call `quant_backtest_wfo(symbol, timeframe, family, params, folds=4, n_trials=trials_so_far + idx)`.
+1. Call `quant_backtest_wfo(symbol, timeframe, family, params, workspace_id, folds=4, n_trials=trials_so_far + idx)`. Passing the pending packet's `workspace_id` enables the exact live-parity hurdle used by the promotion gate.
 2. Inspect:
    - `validation.passed` (5-fixture synthetic sandbox: `uptrend`, `downtrend`, `flat`, `gap`, `short`, zero lookahead)
    - `wfo.total_oos_n`, `wfo.oos_expectancy_r`, `wfo.oos_profit_factor`, `wfo.oos_max_dd_r`, `wfo.positive_fold_ratio`
+   - `live_wfo` vs `wfo` and `live_parity_checked`
    - `gate_passed` & `gate_reasons`
 3. **Parameter-Cliff Sensitivity Check:** Perturb the primary entry/stop parameter ±15% via `quant_backtest_wfo`. If expectancy collapses to negative on a tiny perturbation, **reject the candidate as overfit**.
 

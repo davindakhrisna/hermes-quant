@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
 
-from engine import Bar
+from engine import Bar, normalize_timeframe
 from indicators import (
     anchored_vwap,
     atr_last,
@@ -21,11 +22,16 @@ def build_market_snapshot(
     limit: int = 200,
 ) -> dict:
     """Return live tick, symbol facts, recent 5 bars, EMAs, ATR, VSI/DV-ZScore, and KDAS."""
+    symbol = str(symbol or "").strip()
+    if not symbol:
+        raise ValueError("symbol is required")
+    timeframe = normalize_timeframe(timeframe, "M15")
     research_getter = getattr(client, "research_bars", None)
+    bound_limit = min(max(int(limit), 50), 500)
     if callable(research_getter):
-        rows = research_getter(symbol, timeframe, min(max(limit, 50), 500))
+        rows = research_getter(symbol, timeframe, bound_limit)
     else:
-        rows = client.bars(symbol, timeframe, min(max(limit, 50), 500))
+        rows = client.bars(symbol, timeframe, bound_limit)
     bars = [
         Bar(
             ts=int(r["ts"]),
@@ -38,15 +44,33 @@ def build_market_snapshot(
         for r in rows
     ]
     tick: dict = {}
+    tick_error = ""
     try:
         tick = client.price(symbol)
-    except (OSError, ValueError, KeyError, RuntimeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         tick = {}
+        tick_error = str(exc)
     sym_info: dict = {}
+    symbol_error = ""
     try:
         sym_info = client.symbol(symbol)
-    except (OSError, ValueError, KeyError, RuntimeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         sym_info = {}
+        symbol_error = str(exc)
 
     if not bars:
         return {
@@ -75,19 +99,38 @@ def build_market_snapshot(
         anchored_vwap(bars, swing_high_ts) if swing_high_ts is not None else None
     )
 
-    spread = 0.0
-    if tick.get("ask") and tick.get("bid"):
-        spread = max(0.0, float(tick["ask"]) - float(tick["bid"]))
+    spread: float | None = None
+    spread_to_atr: float | None = None
+    if tick:
+        try:
+            bid = float(tick["bid"])
+            ask = float(tick["ask"])
+            if (
+                not math.isfinite(bid)
+                or not math.isfinite(ask)
+                or bid <= 0
+                or ask <= 0
+                or ask < bid
+            ):
+                raise ValueError(f"invalid quote bid={bid} ask={ask}")
+            spread = max(0.0, ask - bid)
+            spread_to_atr = round(spread / atr14, 4) if atr14 > 0 else 0.0
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            tick_error = tick_error or str(exc)
+            spread = None
+            spread_to_atr = None
 
-    return {
+    bars_scope = "research" if callable(research_getter) else "live"
+    payload = {
         "symbol": symbol,
         "timeframe": timeframe,
+        "bars_scope": bars_scope,
         "bar_count": len(bars),
         "latest_bar_ts": bars[-1].ts,
         "last_close": round(last_close, 5),
         "tick": tick,
-        "spread": round(spread, 6),
-        "spread_to_atr": round(spread / atr14, 4) if atr14 > 0 else 0.0,
+        "spread": round(spread, 6) if spread is not None else None,
+        "spread_to_atr": spread_to_atr,
         "symbol_info": sym_info,
         "recent_bars": [
             {
@@ -115,3 +158,8 @@ def build_market_snapshot(
         },
         "dv_zscore": asdict(dvz) if dvz is not None else None,
     }
+    if tick_error:
+        payload["tick_error"] = tick_error
+    if symbol_error:
+        payload["symbol_error"] = symbol_error
+    return payload

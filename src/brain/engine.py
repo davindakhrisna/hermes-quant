@@ -18,6 +18,16 @@ from datetime import UTC, datetime
 from indicators.common import atr_last
 from macro.bias import MACRO_MIN_CONFIDENCE, macro_opposes
 
+VALID_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
+
+
+def normalize_timeframe(value, default: str = "M15") -> str:
+    text = str(value).strip().upper() if value is not None else ""
+    timeframe = text or default
+    if timeframe not in VALID_TIMEFRAMES:
+        raise ValueError(f"unsupported timeframe {value!r}")
+    return timeframe
+
 
 def _finite_number(
     value,

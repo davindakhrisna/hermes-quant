@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import pathlib
 import re
 import unittest
+import urllib.error
+from unittest import mock
 
 PLUGIN_DIR = pathlib.Path(__file__).parent
 SPEC = importlib.util.spec_from_file_location(
@@ -153,6 +156,97 @@ class ToolPluginTests(unittest.TestCase):
                 ("POST", "/rsi/propose-draft"),
             ],
         )
+
+
+class ToolPluginAuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.core_fake = FakeCaller()
+        self.brain_fake = FakeCaller()
+        self.orig_core = tools._core
+        self.orig_brain = tools._brain
+        tools._core = self.core_fake
+        tools._brain = self.brain_fake
+
+    def tearDown(self) -> None:
+        tools._core = self.orig_core
+        tools._brain = self.orig_brain
+
+    def test_http_error_body_is_parsed_not_double_encoded(self) -> None:
+        error = urllib.error.HTTPError(
+            "http://brain/rsi/propose-draft",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"error":"rsi: unknown strategy family"}'),
+        )
+        with mock.patch.object(tools.urllib.request, "urlopen", side_effect=error):
+            out = tools._http_json("http://brain", "POST", "/rsi/propose-draft", {})
+        self.assertEqual(out["error"], "rsi: unknown strategy family")
+        self.assertEqual(out["status"], 400)
+
+    def test_schema_contract_matches_brain_limits_and_fields(self) -> None:
+        specs = {name: schema for name, _, schema in tools.TOOL_SPECS}
+        wfo = specs["quant_backtest_wfo"]["parameters"]["properties"]
+        self.assertIn("workspace_id", wfo)
+        self.assertIn("instrument", wfo)
+        self.assertIn("session_start_utc", wfo)
+        self.assertEqual(wfo["folds"]["minimum"], 4)
+        self.assertEqual(wfo["folds"]["maximum"], 20)
+        self.assertEqual(wfo["n_trials"]["maximum"], 100000)
+        self.assertEqual(wfo["limit"]["minimum"], 160)
+        self.assertEqual(wfo["limit"]["maximum"], 60000)
+        pending = specs["quant_rsi_pending"]["parameters"]["properties"]
+        self.assertEqual(pending["min_sample"]["minimum"], 15)
+        proposal = specs["quant_propose_draft"]["parameters"]["properties"]
+        self.assertIn("instrument", proposal)
+        self.assertEqual(proposal["evidence_anchors"]["minItems"], 1)
+
+    def test_tool_handlers_normalize_and_forward_new_params(self) -> None:
+        tools.quant_backtest_wfo(
+            {
+                "symbol": " BTCUSDm ",
+                "timeframe": "m15",
+                "family": "Mean-Reversion",
+                "params": {},
+                "workspace_id": 7,
+                "instrument": "btcusd",
+                "session_start_utc": "01:00",
+                "session_end_utc": "22:00",
+            }
+        )
+        body = self.brain_fake.calls[-1][2]
+        self.assertEqual(body["symbol"], "BTCUSDm")
+        self.assertEqual(body["timeframe"], "M15")
+        self.assertEqual(body["family"], "mean-reversion")
+        self.assertEqual(body["workspace_id"], 7)
+        self.assertEqual(body["instrument"], "BTCUSD")
+        self.assertEqual(body["session_start_utc"], "01:00")
+        self.assertEqual(body["session_end_utc"], "22:00")
+        self.assertEqual(body["limit"], 30000)
+        self.assertEqual(body["folds"], 4)
+
+        tools.quant_market_snapshot(
+            {"symbol": " BTCUSDm ", "timeframe": "m15", "limit": 160}
+        )
+        self.assertEqual(
+            self.brain_fake.calls[-1][1],
+            "/market/snapshot?symbol=BTCUSDm&timeframe=M15&limit=160",
+        )
+
+        tools.quant_propose_draft(
+            {
+                "family": "Mean-Reversion",
+                "timeframe": "h1",
+                "symbol": " BTCUSDm ",
+                "instrument": "btcusd",
+                "params": {},
+            }
+        )
+        proposal_body = self.brain_fake.calls[-1][2]
+        self.assertEqual(proposal_body["family"], "mean-reversion")
+        self.assertEqual(proposal_body["timeframe"], "H1")
+        self.assertEqual(proposal_body["symbol"], "BTCUSDm")
+        self.assertEqual(proposal_body["instrument"], "BTCUSD")
 
 
 if __name__ == "__main__":

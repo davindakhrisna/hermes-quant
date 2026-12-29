@@ -6,5 +6,5 @@ duplicate the mt5-tools plugin.
 """
 
 
-def register(ctx) -> None:  # noqa: ARG001 - plugin contract
-    return None
+def register(ctx) -> None:
+    _ = ctx

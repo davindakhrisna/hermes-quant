@@ -60,12 +60,12 @@ func TestCheckInstanceDrawdown(t *testing.T) {
 
 func TestResolveInstanceSymbolStandardAndCentFixtures(t *testing.T) {
 	cases := []struct {
-		name     string
-		catalog  string
-		wantSym  string
-		symJSON  string
-		tickVal  float64
-		volMin   float64
+		name    string
+		catalog string
+		wantSym string
+		symJSON string
+		tickVal float64
+		volMin  float64
 	}{
 		{
 			name:    "standard account NDX100",
@@ -451,6 +451,71 @@ func TestSyncOnceBrokerSwitchIsolationPositionReconcileAndCloseAll(t *testing.T)
 	}
 	if _, hasOffErr := errs["acc-offline"]; !hasOffErr {
 		t.Fatalf("expected error reported for acc-offline, got %+v", errs)
+	}
+}
+
+func TestSyncPrimaryMetadataPreservesMarginFreeLeverageAndHaltReason(t *testing.T) {
+	st := testpg.Open(t)
+	testpg.Reset(t, st)
+	ctx := context.Background()
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/account":
+			_, _ = w.Write([]byte(`{"login":414693805,"server":"Exness-MT5Trial6","currency":"USD","balance":5000,"equity":5000,"margin":0,"margin_free":5000,"leverage":2000}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer bridgeSrv.Close()
+
+	if _, err := st.Pool.Exec(ctx, `
+		INSERT INTO accounts (id, broker, mode, currency, equity, balance, initial_equity,
+			day_start_equity, day_start_at, week_start_equity, week_start_at, peak_equity,
+			day_pnl, halted, broker_login, broker_server)
+		VALUES (1, 'exness', 'hedging', 'USD', 5000, 5000, 5000, 5000, now(),
+			5000, now(), 5000, 0, true, 414693805, 'Exness-MT5Trial6')`); err != nil {
+		t.Fatal(err)
+	}
+	const reason = "broker account changed unbound -> 414693805@Exness-MT5Trial6; baselines reset and live trading locked"
+	if _, err := st.Pool.Exec(ctx, `INSERT INTO halts (reason, source) VALUES ($1, 'broker-account')`, reason); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(st.Pool, market.New(bridgeSrv.URL), nil, 4)
+	if err := svc.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	primary, err := svc.GetBySlug(ctx, PrimarySlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primary.MarginFree != 5000 || primary.Leverage != 2000 {
+		t.Fatalf("primary margin_free=%v leverage=%v, want 5000/2000", primary.MarginFree, primary.Leverage)
+	}
+	if !primary.Halted || primary.HaltReason != reason {
+		t.Fatalf("primary halted=%v halt_reason=%q, want true/%q", primary.Halted, primary.HaltReason, reason)
+	}
+
+	if _, err := st.Pool.Exec(ctx, `UPDATE accounts SET halted = false WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool.Exec(ctx, `UPDATE halts SET cleared_at = now() WHERE cleared_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce after resume: %v", err)
+	}
+	primary, err = svc.GetBySlug(ctx, PrimarySlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primary.Halted || primary.HaltReason != "" {
+		t.Fatalf("primary halted=%v halt_reason=%q, want false/empty after resume", primary.Halted, primary.HaltReason)
+	}
+	if primary.MarginFree != 5000 || primary.Leverage != 2000 {
+		t.Fatalf("primary margin_free=%v leverage=%v after resume, want 5000/2000", primary.MarginFree, primary.Leverage)
 	}
 }
 

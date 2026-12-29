@@ -112,28 +112,23 @@ export default {
 			if (error) {
 				return React.createElement(
 					"div",
-					{ style: { padding: "16px", color: "var(--ui-danger)" } },
+					{
+						className: "q-route-message q-route-message-error",
+						role: "alert",
+					},
 					`Quant plugin error: ${error}`,
 				);
 			}
 			if (!components) {
 				return React.createElement(
 					"div",
-					{ style: { padding: "16px", color: "var(--ui-text-secondary)" } },
+					{ className: "q-route-message", role: "status" },
 					"Loading Quant control center...",
 				);
 			}
 			return React.createElement(
 				"div",
-				{
-					style: {
-						height: "100%",
-						width: "100%",
-						overflowY: "auto",
-						padding: "16px",
-						boxSizing: "border-box",
-					},
-				},
+				{ className: "q-route-host" },
 				React.createElement(components.QuantPage),
 			);
 		}

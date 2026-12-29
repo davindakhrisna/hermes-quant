@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 import simulation
 from backtest.wfo import evaluate_wfo_gate, first_oos_index, walk_forward
-from engine import Bar
+from engine import Bar, normalize_timeframe
 from evaluator import (
     MIN_PROFIT_FACTOR,
     REVIEW_DRAWDOWN_PCT,
@@ -45,7 +45,67 @@ MIN_WFO_FOLDS = 4
 MAX_WFO_FOLDS = 20
 MIN_OOS_TRADES_FLOOR = 10
 MAX_OOS_TRADES = 100_000
+MIN_GATE_LIMIT = 1500
 MAX_N_TRIALS = 100_000
+CANONICAL_INSTRUMENTS = ("BTCUSD", "USTEC", "XAUUSD")
+
+
+def _resolve_instrument_from_symbol(client, symbol: str) -> str:
+    upper = str(symbol or "").strip().upper()
+    if not upper:
+        return ""
+    getter = getattr(client, "canonical_symbols", None)
+    if callable(getter):
+        try:
+            rows = getter() or []
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ):
+            rows = []
+        for row in rows:
+            canonical = str(row.get("canonical") or "").strip().upper()
+            broker = str(row.get("broker_symbol") or "").strip().upper()
+            if canonical and upper in (canonical, broker):
+                return canonical
+    if "BTC" in upper or "XBT" in upper:
+        return "BTCUSD"
+    if "XAU" in upper or "GOLD" in upper:
+        return "XAUUSD"
+    if any(tag in upper for tag in ("USTEC", "NDX", "NAS", "US100", "TECH100")):
+        return "USTEC"
+    return ""
+
+
+def _symbol_matches_instrument(client, instrument: str, symbol: str) -> bool:
+    upper = str(symbol or "").strip().upper()
+    if not upper or not instrument:
+        return False
+    if upper == instrument.upper():
+        return True
+    return _resolve_instrument_from_symbol(client, symbol) == instrument.upper()
+
+
+def _find_workspace_by_id(client, target_id: int, slots: list[dict]):
+    for slot in slots:
+        if int(slot.get("id") or 0) == target_id:
+            return slot.get("workspace") or slot, list(slot.get("trades") or []), True
+    getter = getattr(client, "workspaces", None)
+    if callable(getter):
+        for row in getter() or []:
+            if int(row.get("id") or 0) == target_id:
+                return dict(row), None, True
+    tests_getter = getattr(client, "replay_tests_all", None)
+    if callable(tests_getter):
+        for test in tests_getter() or []:
+            ws = test.get("workspace") or {}
+            if int(ws.get("id") or 0) == target_id:
+                return dict(ws), None, True
+    return None, None, False
 
 
 def _bounded_int(
@@ -205,12 +265,9 @@ def _historical_rsi_packet(client) -> dict | None:
         getattr(client, "replay_tests_all", None)
     ):
         return None
-    try:
-        workspaces = list(client.workspaces() or [])
-        tests = list(client.replay_tests_all() or [])
-        cycles = list(client.rsi_cycles() or [])
-    except (OSError, ValueError, KeyError, RuntimeError):
-        return None
+    workspaces = list(client.workspaces() or [])
+    tests = list(client.replay_tests_all() or [])
+    cycles = list(client.rsi_cycles() or [])
     if any(w.get("status") == "draft" for w in workspaces):
         return None
     live_instruments = {
@@ -244,12 +301,9 @@ def _historical_rsi_packet(client) -> dict | None:
         if instrument in live_instruments:
             continue
         slot = slots_by_instrument.get(instrument)
-        if slot:
-            try:
-                if client.gate(int(slot["id"])).get("pass"):
-                    continue
-            except (OSError, ValueError, KeyError, RuntimeError):
-                pass
+        gate_getter = getattr(client, "gate", None)
+        if slot and callable(gate_getter) and gate_getter(int(slot["id"])).get("pass"):
+            continue
         finished = _parse_iso(test.get("finished_at") or test.get("created_at"))
         handled = False
         for cycle in cycles:
@@ -269,20 +323,20 @@ def _historical_rsi_packet(client) -> dict | None:
             workspace_id = int(slot.get("id") or 0)
             slot_status = str(slot.get("status") or "paper")
         else:
-            workspace_id = 0
+            workspace_id = int(ws.get("id") or 0)
             slot_status = "none"
             workspace = {
-                "id": 0,
+                "id": workspace_id,
                 "instrument": instrument,
-                "symbol": str(ws.get("symbol") or instrument),
+                "symbol": str(ws.get("symbol") or instrument).strip(),
                 "timeframe": timeframe,
-                "session_start_utc": "00:00",
-                "session_end_utc": "23:59",
-                "target_wr": 60.0,
-                "target_rr": 2.0,
-                "daily_dd_pct": 3.0,
+                "session_start_utc": str(ws.get("session_start_utc") or "00:00"),
+                "session_end_utc": str(ws.get("session_end_utc") or "23:59"),
+                "target_wr": float(ws.get("target_wr") or 60.0),
+                "target_rr": float(ws.get("target_rr") or 2.0),
+                "daily_dd_pct": float(ws.get("daily_dd_pct") or 3.0),
                 "strategy_family": str(ws.get("strategy_family") or "mean-reversion"),
-                "params": {},
+                "params": dict(ws.get("params") or {}),
             }
         try:
             snapshot = build_market_snapshot(
@@ -352,10 +406,7 @@ def evaluate_rsi_trigger(
         slots = []
         getter = getattr(client, "slots", None)
         if callable(getter):
-            try:
-                slots = list(getter() or [])
-            except (OSError, ValueError, KeyError, RuntimeError):
-                slots = []
+            slots = list(getter() or [])
         warning_packet = None
         for slot in slots:
             packet = evaluate_rsi_trigger(client, min_sample=min_sample, _slot=slot)
@@ -391,10 +442,7 @@ def evaluate_rsi_trigger(
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     metrics = from_rs(rs)
 
-    try:
-        cycles = client.rsi_cycles()
-    except (OSError, ValueError, KeyError, RuntimeError):
-        cycles = []
+    cycles = client.rsi_cycles()
 
     ladder = build_sampling_ladder(rs, workspace, metrics)
 
@@ -545,13 +593,24 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
 
     Creates a draft workspace (never live!) ONLY when every code check passes.
     """
-    family = str(payload.get("family") or "")
-    params = payload.get("params") or {}
+    if not isinstance(payload, dict):
+        return {"promoted": False, "reasons": ["payload must be an object"]}
+    family = str(payload.get("family") or "").strip().lower()
+    raw_params = payload.get("params")
+    params = {} if raw_params is None else raw_params
     hypothesis = str(payload.get("hypothesis") or "").strip()
     invalidation = str(payload.get("invalidation") or "").strip()
     counter_scenario = str(payload.get("counter_scenario") or "").strip()
-    anchors = list(payload.get("evidence_anchors") or [])
-    audit_verdict = str(payload.get("risk_audit_verdict") or "").upper()
+    raw_anchors = payload.get("evidence_anchors")
+    if (
+        isinstance(raw_anchors, (list, tuple))
+        and raw_anchors
+        and all(isinstance(anchor, str) and anchor.strip() for anchor in raw_anchors)
+    ):
+        anchors = [anchor.strip() for anchor in raw_anchors]
+    else:
+        anchors = []
+    audit_verdict = str(payload.get("risk_audit_verdict") or "").strip().upper()
     audit_notes = str(payload.get("risk_audit_notes") or "").strip()
     folds = _bounded_int(
         payload.get("folds"), "folds", MIN_WFO_FOLDS, MIN_WFO_FOLDS, MAX_WFO_FOLDS
@@ -563,12 +622,23 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         MIN_OOS_TRADES_FLOOR,
         MAX_OOS_TRADES,
     )
-    limit = min(_bounded_int(payload.get("limit"), "limit", 30000, 1, 60_000), 60_000)
+    limit = _bounded_int(
+        payload.get("limit"), "limit", 30000, MIN_GATE_LIMIT, 60_000
+    )
+    try:
+        target_workspace_id = _bounded_int(
+            payload.get("workspace_id"), "workspace_id", 0, 0, 2**62
+        )
+    except (TypeError, ValueError) as exc:
+        return {"promoted": False, "reasons": [str(exc)]}
 
     if family not in ALL_FAMILIES:
-        raise ValueError(f"rsi: unknown strategy family {family!r}")
+        return {
+            "promoted": False,
+            "reasons": [f"rsi: unknown strategy family {family!r}"],
+        }
     if not isinstance(params, dict):
-        raise TypeError("rsi: params must be an object")
+        return {"promoted": False, "reasons": ["rsi: params must be an object"]}
     if not hypothesis or not invalidation:
         return {
             "promoted": False,
@@ -587,8 +657,19 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             ],
         }
 
-    # Stage 4a: 5-fixture synthetic sandbox validator
-    candidate_strat = make_strategy(params, family)
+    try:
+        candidate_strat = make_strategy(params, family)
+    except (
+        TypeError,
+        ValueError,
+        KeyError,
+        OverflowError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"strategy_spec_invalid: {exc}"],
+        }
     report = validate_strategy(candidate_strat)
     if not report.passed:
         return {
@@ -601,34 +682,63 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     slot_getter = getattr(client, "slots", None)
     if callable(slot_getter):
         try:
-            slots = slot_getter()
-        except (OSError, ValueError, KeyError, RuntimeError):
-            slots = []
-    target_workspace_id = int(payload.get("workspace_id") or 0)
+            slots = list(slot_getter() or [])
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return {
+                "promoted": False,
+                "reasons": [f"slots_unavailable: {exc}"],
+            }
     workspace = None
     slot_trades = None
+    workspace_trusted = False
     workspace_payload = payload.get("workspace")
     if target_workspace_id:
-        for slot in slots:
-            if int(slot.get("id") or 0) == target_workspace_id:
-                workspace = slot.get("workspace") or slot
-                slot_trades = list(slot.get("trades") or [])
-                break
+        try:
+            workspace, slot_trades, workspace_trusted = _find_workspace_by_id(
+                client, target_workspace_id, slots
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return {
+                "promoted": False,
+                "reasons": [f"workspace_lookup_failed: {exc}"],
+            }
         if workspace is None:
-            if isinstance(workspace_payload, dict) and payload.get("instrument"):
+            if isinstance(workspace_payload, dict) and (
+                payload.get("instrument") or workspace_payload.get("instrument")
+            ):
                 workspace = dict(workspace_payload)
             else:
-                raise ValueError(
-                    f"rsi: workspace_id {target_workspace_id} is not an active slot"
-                )
+                return {
+                    "promoted": False,
+                    "reasons": [
+                        (
+                            f"workspace_id {target_workspace_id} is not an active slot "
+                            "or known workspace"
+                        )
+                    ],
+                }
     elif isinstance(workspace_payload, dict) and (
         payload.get("instrument") or workspace_payload.get("instrument")
     ):
         workspace = dict(workspace_payload)
-    elif payload.get("instrument"):
+    elif payload.get("instrument") or payload.get("symbol"):
         workspace = {
-            "instrument": payload.get("instrument"),
-            "symbol": payload.get("symbol") or payload.get("instrument"),
+            "instrument": payload.get("instrument") or "",
+            "symbol": payload.get("symbol") or "",
             "timeframe": payload.get("timeframe") or "M15",
             "session_start_utc": payload.get("session_start_utc") or "00:00",
             "session_end_utc": payload.get("session_end_utc") or "23:59",
@@ -636,28 +746,53 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             "target_rr": payload.get("target_rr") or 2.0,
             "daily_dd_pct": payload.get("daily_dd_pct") or 3.0,
             "strategy_family": payload.get("strategy_family") or "mean-reversion",
-            "params": payload.get("params") or {},
+            "params": params,
         }
     else:
-        workspace = client.workspace()
-        live_slot_id = int(client.state().get("live_workspace_id") or 0)
-        for slot in slots:
-            if int(slot.get("id") or 0) == live_slot_id:
-                slot_trades = list(slot.get("trades") or [])
-                break
-    symbol = str(
-        payload.get("symbol")
-        or workspace.get("symbol")
-        or workspace.get("instrument")
-        or ""
-    )
-    timeframe = str(payload.get("timeframe") or workspace.get("timeframe") or "M15")
-    instrument = str(
-        payload.get("instrument") or workspace.get("instrument") or "BTCUSD"
-    ).upper()
-    workspace.setdefault("instrument", instrument)
-    workspace.setdefault("symbol", symbol)
-    workspace.setdefault("timeframe", timeframe)
+        workspace_getter = getattr(client, "workspace", None)
+        if not callable(workspace_getter):
+            return {
+                "promoted": False,
+                "reasons": ["workspace_id or instrument is required"],
+            }
+        try:
+            workspace = workspace_getter()
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            return {
+                "promoted": False,
+                "reasons": [
+                    f"workspace_unavailable: {exc}; pass workspace_id or instrument"
+                ],
+            }
+        workspace_trusted = True
+        state_getter = getattr(client, "state", None)
+        if callable(state_getter):
+            try:
+                live_slot_id = int(state_getter().get("live_workspace_id") or 0)
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                TypeError,
+                ArithmeticError,
+            ):
+                live_slot_id = 0
+            for slot in slots:
+                if int(slot.get("id") or 0) == live_slot_id:
+                    slot_trades = list(slot.get("trades") or [])
+                    break
+    workspace = dict(workspace)
+    workspace.setdefault("instrument", "")
+    workspace.setdefault("symbol", "")
+    workspace.setdefault("timeframe", "M15")
     workspace.setdefault("session_start_utc", "00:00")
     workspace.setdefault("session_end_utc", "23:59")
     workspace.setdefault("target_wr", 60.0)
@@ -665,7 +800,150 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     workspace.setdefault("daily_dd_pct", 3.0)
     workspace.setdefault("strategy_family", "mean-reversion")
     workspace.setdefault("params", {})
-    live_id = int(workspace.get("id") or payload.get("workspace_id") or 0)
+
+    ws_instrument = str(workspace.get("instrument") or "").strip().upper()
+    ws_symbol = str(workspace.get("symbol") or ws_instrument).strip()
+    raw_ws_tf = workspace.get("timeframe") or "M15"
+    try:
+        ws_timeframe = normalize_timeframe(raw_ws_tf)
+    except ValueError as exc:
+        return {"promoted": False, "reasons": [str(exc)]}
+    payload_instrument = str(payload.get("instrument") or "").strip().upper()
+    payload_symbol = str(payload.get("symbol") or "").strip()
+    payload_tf = payload.get("timeframe")
+    if workspace_trusted:
+        if payload_instrument and payload_instrument != ws_instrument:
+            return {
+                "promoted": False,
+                "reasons": [
+                    (
+                        f"payload instrument {payload_instrument} does not match "
+                        f"target workspace instrument {ws_instrument}"
+                    )
+                ],
+            }
+        if payload_symbol and not (
+            payload_symbol.lower() == ws_symbol.lower()
+            or _symbol_matches_instrument(client, ws_instrument, payload_symbol)
+        ):
+            return {
+                "promoted": False,
+                "reasons": [
+                    (
+                        f"payload symbol {payload_symbol!r} does not match target "
+                        f"workspace instrument {ws_instrument} ({ws_symbol})"
+                    )
+                ],
+            }
+        instrument = ws_instrument
+        symbol = ws_symbol
+        if payload_tf not in (None, ""):
+            try:
+                timeframe = normalize_timeframe(payload_tf)
+            except ValueError as exc:
+                return {"promoted": False, "reasons": [str(exc)]}
+        else:
+            timeframe = ws_timeframe
+    else:
+        if payload_instrument:
+            instrument = payload_instrument
+        elif ws_instrument:
+            instrument = ws_instrument
+        else:
+            instrument = _resolve_instrument_from_symbol(
+                client, payload_symbol or ws_symbol
+            )
+        if instrument not in CANONICAL_INSTRUMENTS:
+            return {
+                "promoted": False,
+                "reasons": [
+                    (
+                        f"unknown instrument {instrument!r}; expected one of "
+                        f"{list(CANONICAL_INSTRUMENTS)}"
+                    )
+                ],
+            }
+        symbol = payload_symbol or ws_symbol or instrument
+        resolved_symbol_instrument = _resolve_instrument_from_symbol(client, symbol)
+        if resolved_symbol_instrument and resolved_symbol_instrument != instrument:
+            return {
+                "promoted": False,
+                "reasons": [
+                    (
+                        f"payload symbol {symbol!r} resolves to {resolved_symbol_instrument}, "
+                        f"not {instrument}"
+                    )
+                ],
+            }
+        try:
+            timeframe = normalize_timeframe(
+                payload_tf if payload_tf not in (None, "") else raw_ws_tf
+            )
+        except ValueError as exc:
+            return {"promoted": False, "reasons": [str(exc)]}
+    if not instrument or not symbol:
+        return {
+            "promoted": False,
+            "reasons": ["instrument and symbol are required"],
+        }
+    workspace["instrument"] = instrument
+    workspace["symbol"] = symbol
+    workspace["timeframe"] = timeframe
+    live_id = int(workspace.get("id") or target_workspace_id or 0)
+
+    def _target_number(raw, label: str, default: float) -> float:
+        value = raw if raw not in (None, "", 0) else default
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"rsi: {label} must be numeric")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"rsi: {label} must be finite")
+        return number
+
+    try:
+        target_wr = _target_number(
+            payload.get("target_wr"), "target_wr", workspace.get("target_wr", 60.0)
+        )
+        target_rr = _target_number(
+            payload.get("target_rr"), "target_rr", workspace.get("target_rr", 2.0)
+        )
+        want_daily = _target_number(
+            workspace.get("daily_dd_pct"),
+            "daily_dd_pct",
+            workspace.get("daily_dd_pct", 3.0),
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"invalid_target_config: {exc}"],
+        }
+    if not 0.0 < target_wr <= 100.0:
+        return {
+            "promoted": False,
+            "reasons": ["invalid_target_config: target_wr must be in (0, 100]"],
+        }
+    if target_rr < 0.7:
+        return {
+            "promoted": False,
+            "reasons": ["invalid_target_config: target_rr must be >= 0.7"],
+        }
+    breakeven_wr = 100.0 / (1.0 + target_rr)
+    if target_wr < breakeven_wr:
+        return {
+            "promoted": False,
+            "reasons": [
+                (
+                    f"invalid_target_config: target_wr {target_wr:.1f}% is below "
+                    f"breakeven {breakeven_wr:.1f}% at RR {target_rr:.2f}"
+                )
+            ],
+        }
+    if not 0.0 < want_daily <= 100.0:
+        return {
+            "promoted": False,
+            "reasons": ["invalid_target_config: daily_dd_pct must be in (0, 100]"],
+        }
+
     try:
         cycles = client.rsi_cycles()
     except (
@@ -675,8 +953,11 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         RuntimeError,
         TypeError,
         ArithmeticError,
-    ):
-        cycles = []
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"rsi_cycles_unavailable: {exc}"],
+        }
     dataset_trials = sum(
         1
         for c in cycles
@@ -709,26 +990,45 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         )
 
     research_getter = getattr(client, "research_bars", None)
-    if callable(research_getter):
-        rows = research_getter(symbol, timeframe, limit)
-    else:
-        rows = client.bars(symbol, timeframe, limit)
+    try:
+        if callable(research_getter):
+            rows = research_getter(symbol, timeframe, limit)
+        else:
+            rows = client.bars(symbol, timeframe, limit)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"research_bars_unavailable: {exc}"],
+        }
     if len(rows) < folds * 40:
         return {
             "promoted": False,
             "reasons": [f"insufficient bars ({len(rows)} < {folds * 40})"],
         }
-    bars = [
-        Bar(
-            ts=int(r["ts"]),
-            open=float(r["open"]),
-            high=float(r["high"]),
-            low=float(r["low"]),
-            close=float(r["close"]),
-            volume=int(r.get("volume", 0)),
-        )
-        for r in rows
-    ]
+    try:
+        bars = [
+            Bar(
+                ts=int(r["ts"]),
+                open=float(r["open"]),
+                high=float(r["high"]),
+                low=float(r["low"]),
+                close=float(r["close"]),
+                volume=int(r.get("volume", 0)),
+            )
+            for r in rows
+        ]
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"bars_invalid: {exc}"],
+        }
 
     try:
         costs = simulation.live_costs(client, symbol)
@@ -745,10 +1045,22 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             "reasons": [f"costs_unavailable_for_gate: {exc}"],
         }
 
-    cand_spec = parse_strategy_spec(params, family)
-    live_family = workspace.get("strategy_family") or "donchian-breakout"
+    try:
+        cand_spec = parse_strategy_spec(params, family)
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"strategy_spec_invalid: {exc}"],
+        }
+    live_family = str(workspace.get("strategy_family") or "donchian-breakout")
     live_params = workspace.get("params") or {}
-    live_spec = parse_strategy_spec(live_params, live_family)
+    try:
+        live_spec = parse_strategy_spec(live_params, live_family)
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        return {
+            "promoted": False,
+            "reasons": [f"live_strategy_spec_invalid: {exc}"],
+        }
 
     settings_getter = getattr(client, "settings", None)
     if not callable(settings_getter):
@@ -788,6 +1100,18 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         return {
             "promoted": False,
             "reasons": ["risk_budget_unavailable_for_gate"],
+        }
+    try:
+        daily_ceiling = float(live_settings.get("daily_dd_pct") or 3.0)
+    except (TypeError, ValueError, OverflowError):
+        return {
+            "promoted": False,
+            "reasons": ["daily_dd_invalid_for_gate"],
+        }
+    if not math.isfinite(daily_ceiling) or daily_ceiling <= 0:
+        return {
+            "promoted": False,
+            "reasons": ["daily_dd_invalid_for_gate"],
         }
 
     first_ts = int(bars[0].ts)
@@ -942,38 +1266,14 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         trades = list(reversed(_live_trades(client, 500)))
     rs = [float(t.get("r_multiple") or 0.0) for t in trades]
     live_wr = 100.0 * sum(1 for r in rs if r > 0) / len(rs) if rs else 0.0
-    try:
-        daily_ceiling = float(live_settings.get("daily_dd_pct") or 3.0)
-    except (TypeError, ValueError, OverflowError):
-        return {
-            "promoted": False,
-            "reasons": ["daily_dd_invalid_for_gate"],
-        }
-    if not math.isfinite(daily_ceiling) or daily_ceiling <= 0:
-        return {
-            "promoted": False,
-            "reasons": ["daily_dd_invalid_for_gate"],
-        }
-    try:
-        want_daily = float(workspace.get("daily_dd_pct") or daily_ceiling)
-    except (TypeError, ValueError, OverflowError):
-        return {
-            "promoted": False,
-            "reasons": ["daily_dd_invalid_for_gate"],
-        }
-    if not math.isfinite(want_daily) or want_daily <= 0:
-        return {
-            "promoted": False,
-            "reasons": ["daily_dd_invalid_for_gate"],
-        }
     draft_cfg = {
         "instrument": workspace["instrument"],
         "broker_symbol": symbol,
         "timeframe": timeframe,
         "session_start_utc": workspace["session_start_utc"],
         "session_end_utc": workspace["session_end_utc"],
-        "target_wr": float(payload.get("target_wr") or workspace["target_wr"]),
-        "target_rr": float(payload.get("target_rr") or workspace["target_rr"]),
+        "target_wr": target_wr,
+        "target_rr": target_rr,
         "daily_dd_pct": min(want_daily, daily_ceiling),
         "strategy_family": family,
         "params": params,
@@ -982,12 +1282,13 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
     if not passed:
         # Record rejected/falsified RSI cycles so dashboard observability and
         # multiple-testing n_trials remain accurate even when WFO rejects.
+        cycle_error = ""
         try:
             client.record_rsi_cycle(
                 {
                     "live_workspace_id": live_id,
                     "win_rate": round(live_wr, 2),
-                    "target_wr": float(workspace["target_wr"]),
+                    "target_wr": float(workspace.get("target_wr") or target_wr),
                     "sample_size": len(rs),
                     "candidate_config": draft_cfg,
                     "instrument": instrument,
@@ -1008,9 +1309,17 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                     "created_workspace_id": None,
                 }
             )
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            TypeError,
+            ArithmeticError,
+        ) as exc:
+            cycle_error = str(exc)
             print(f"rsi: failed to record rejected cycle ({exc})", flush=True)
-        return {
+        response = {
             "promoted": False,
             "validation": asdict(report),
             "candidate_wfo": asdict(cand_wfo),
@@ -1018,11 +1327,36 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             "n_trials": n_trials,
             "reasons": reasons,
         }
+        if cycle_error:
+            response["cycle_error"] = cycle_error
+        return response
 
     # Stage 6: Create immutable draft workspace (human activates when flat!)
     name = str(payload.get("name") or f"RSI {family} {symbol} {timeframe}")
-    created = client.create_workspace(name, draft_cfg, created_by="rsi-agent")
-    new_ws_id = int(created.get("id") or 0)
+    try:
+        created = client.create_workspace(name, draft_cfg, created_by="rsi-agent")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        return {
+            "promoted": False,
+            "validation": asdict(report),
+            "candidate_wfo": asdict(cand_wfo),
+            "live_wfo": asdict(live_wfo),
+            "n_trials": n_trials,
+            "reasons": [f"draft_create_failed: {exc}"],
+        }
+    if not isinstance(created, dict) or int(created.get("id") or 0) <= 0:
+        return {
+            "promoted": False,
+            "reasons": ["draft_create_failed: missing workspace id"],
+        }
+    new_ws_id = int(created["id"])
 
     # Record promoted RSI cycle & notify human via optional webhook
     cycle_error = ""
@@ -1031,7 +1365,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
             {
                 "live_workspace_id": live_id,
                 "win_rate": round(live_wr, 2),
-                "target_wr": float(workspace["target_wr"]),
+                "target_wr": float(workspace.get("target_wr") or target_wr),
                 "sample_size": len(rs),
                 "candidate_config": draft_cfg,
                 "instrument": instrument,
@@ -1051,7 +1385,14 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                 "created_workspace_id": new_ws_id,
             }
         )
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
         cycle_error = str(exc)
         print(f"rsi: failed to record rsi cycle ({exc})", flush=True)
 
@@ -1069,6 +1410,7 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
 
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     card_id = make_card_id("hyp", f"{new_ws_id}:{cand_wfo.config_hash}")
+    card_error = ""
     try:
         HybridKnowledgeStore(client).ingest(
             KnowledgeCard(
@@ -1102,10 +1444,18 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
                 published_at=now_iso,
             )
         )
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ArithmeticError,
+    ) as exc:
+        card_error = str(exc)
+        print(f"rsi: failed to store hypothesis card ({exc})", flush=True)
 
-    return {
+    response = {
         "promoted": True,
         "draft_workspace_id": new_ws_id,
         "hypothesis_card_id": card_id,
@@ -1114,3 +1464,6 @@ def propose_draft_via_gate(client, payload: dict) -> dict:
         "n_trials": n_trials,
         "cycle_error": cycle_error,
     }
+    if card_error:
+        response["card_error"] = card_error
+    return response

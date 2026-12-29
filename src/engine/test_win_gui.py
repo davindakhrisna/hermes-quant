@@ -281,6 +281,38 @@ class DialogVisibilityTests(unittest.TestCase):
         self.assertNotIn(restart, gui.user32.clicks)
         self.assertIn(cancel, gui.user32.clicks)
 
+    def test_liveupdate_alone_clicks_later_and_check_ready_succeeds(self) -> None:
+        gui = FakeGui()
+        popup = gui.add_dialog("Welcome to LiveUpdate")
+        gui.add_static(popup, 'Updates have been downloaded. Press "Restart".')
+        restart = gui.add_button(popup, "Restart")
+        later = gui.add_button(popup, "Later", on_click=lambda: gui.close_window(popup))
+        with gui.patch():
+            ready = win_gui.check_ready()
+            remaining = win_gui.visible_dialogs()
+        self.assertEqual(ready["main"], gui.main)
+        self.assertIn(later, gui.user32.clicks)
+        self.assertNotIn(restart, gui.user32.clicks)
+        self.assertEqual(remaining, [])
+
+    def test_liveupdate_dismissed_alongside_blocking_dialog(self) -> None:
+        gui = FakeGui()
+        popup = gui.add_dialog("Welcome to LiveUpdate")
+        gui.add_static(popup, 'Updates have been downloaded. Press "Restart".')
+        restart = gui.add_button(popup, "Restart")
+        later = gui.add_button(popup, "Later", on_click=lambda: gui.close_window(popup))
+        wizard = gui.add_dialog("")
+        wizard_cancel = gui.add_button(wizard, "Cancel")
+        with gui.patch(), self.assertRaises(WinGuiError) as ctx:
+            win_gui.check_ready()
+        self.assertEqual(ctx.exception.code, "blocking_dialog")
+        self.assertEqual([d["hwnd"] for d in ctx.exception.dialogs], [wizard])
+        self.assertEqual(ctx.exception.dialogs[0]["category"], "ambiguous")
+        self.assertIn(later, gui.user32.clicks)
+        self.assertNotIn(restart, gui.user32.clicks)
+        self.assertNotIn(wizard_cancel, gui.user32.clicks)
+        self.assertIn(wizard, gui.windows)
+
     def test_dismiss_dialogs_fails_loudly_when_dialog_cannot_close(self) -> None:
         gui = FakeGui()
         alert = gui.add_dialog("Alert")

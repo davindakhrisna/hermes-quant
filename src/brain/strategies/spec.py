@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+VALID_VSI_REGIMES = ("low_vol_freeze", "normal", "overheated", "extreme_panic")
+
 
 @dataclass(frozen=True)
 class ExitSpec:
@@ -165,10 +167,20 @@ def parse_strategy_spec(
     default_max_hold = 20 if family == "session-vwap" else 0
 
     block_raw = rf_raw.get("block_regimes", raw.get("block_regimes"))
-    if isinstance(block_raw, (list, tuple)):
-        block_regimes = tuple(str(x) for x in block_raw)
-    else:
+    if block_raw is None:
         block_regimes = ("extreme_panic",)
+    elif isinstance(block_raw, (list, tuple)):
+        block_regimes = tuple(str(x).strip() for x in block_raw)
+        unknown_regimes = [
+            regime for regime in block_regimes if regime not in VALID_VSI_REGIMES
+        ]
+        if unknown_regimes:
+            raise ValueError(
+                f"strategy: unknown block_regimes {unknown_regimes!r}; "
+                f"expected values from {VALID_VSI_REGIMES}"
+            )
+    else:
+        raise TypeError("strategy: block_regimes must be a list")
 
     gap_breaker_atr = _float(rf_raw, raw, "gap_breaker_atr", 3.0)
     if gap_breaker_atr < 0:

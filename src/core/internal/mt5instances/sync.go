@@ -81,6 +81,29 @@ func (s *Service) syncPrimaryMetadata(ctx context.Context) error {
 		Scan(&login, &server, &currency, &balance, &equity, &dayStart, &dayPnL, &peak, &halted); err != nil {
 		return err
 	}
+	var marginFree *float64
+	var leverage *int64
+	if s.baseMarket != nil {
+		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		acc, err := s.baseMarket.Account(sctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("mt5instances: primary broker account: %w", err)
+		}
+		lev := acc.Leverage
+		marginFree = &acc.MarginFree
+		leverage = &lev
+	}
+	haltReason := ""
+	if halted {
+		if err := s.pool.QueryRow(ctx, `
+			SELECT COALESCE((
+				SELECT reason FROM halts
+				WHERE cleared_at IS NULL ORDER BY id DESC LIMIT 1
+			), '')`).Scan(&haltReason); err != nil {
+			return err
+		}
+	}
 	settings, _ := brokerconfig.Load(ctx, s.pool)
 	mode := settings.TradingMode
 	if mode == "" {
@@ -89,13 +112,16 @@ func (s *Service) syncPrimaryMetadata(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE mt5_instances
 		SET broker_login = $1, broker_server = $2, currency = $3,
-		    balance = $4, equity = $5, day_start_equity = $6, day_pnl = $7,
-		    peak_equity = $8, halted = $9, trading_mode = $10,
+		    balance = $4, equity = $5, margin_free = COALESCE($13::numeric, margin_free),
+		    leverage = COALESCE($14::integer, leverage),
+		    day_start_equity = $6, day_pnl = $7,
+		    peak_equity = $8, halted = $9, halt_reason = $15, trading_mode = $10,
 		    tz_offset_seconds = $11, tz_dst_zone = $12,
 		    last_sync_at = now(), updated_at = now()
 		WHERE is_primary = TRUE`,
 		login, server, currency, balance, equity, dayStart, dayPnL, peak, halted,
 		mode, settings.TZOffsetSeconds, settings.TZDSTZone,
+		marginFree, leverage, haltReason,
 	)
 	return err
 }

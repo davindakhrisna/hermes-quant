@@ -12,6 +12,7 @@ import contextvars
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -800,6 +801,83 @@ def health_check() -> dict:
     return {"ok": True, "status": "ok", "service": "mt5-gui-agent"}
 
 
+def dry_run() -> dict:
+    checks: list[dict] = []
+    display = os.environ.get("DISPLAY", "").strip()
+    xdotool_path = shutil.which("xdotool")
+    if not display:
+        checks.append(
+            {
+                "name": "x11_automation",
+                "ok": False,
+                "status": "fail",
+                "detail": "DISPLAY is not set",
+            }
+        )
+    elif not xdotool_path:
+        checks.append(
+            {
+                "name": "x11_automation",
+                "ok": False,
+                "status": "fail",
+                "detail": f"xdotool not found in PATH (DISPLAY={display})",
+            }
+        )
+    else:
+        try:
+            geometry = DRIVER._xdo("getdisplaygeometry")
+            checks.append(
+                {
+                    "name": "x11_automation",
+                    "ok": True,
+                    "status": "pass",
+                    "detail": f"DISPLAY={display}; xdotool={xdotool_path}; geometry={geometry}",
+                }
+            )
+        except GuiError as exc:
+            checks.append(
+                {
+                    "name": "x11_automation",
+                    "ok": False,
+                    "status": "fail",
+                    "detail": f"DISPLAY={display}; {exc}",
+                }
+            )
+
+    try:
+        ready = win_gui_call("/healthz", timeout=min(3.0, WIN_GUI_TIMEOUT))
+        checks.append(
+            {
+                "name": "win_gui_ready",
+                "ok": True,
+                "status": "pass",
+                "detail": (
+                    f"win-gui ready; main={ready.get('main')} "
+                    f"foreground={ready.get('foreground')}"
+                ),
+            }
+        )
+    except GuiError as exc:
+        checks.append(
+            {
+                "name": "win_gui_ready",
+                "ok": False,
+                "status": "fail",
+                "detail": str(exc),
+            }
+        )
+
+    ok = all(check["ok"] for check in checks)
+    error = (
+        ""
+        if ok
+        else "; ".join(
+            f"{check['name']}: {check['detail']}" for check in checks if not check["ok"]
+        )
+    )
+    return {"ok": ok, "mode": "HERETIC", "checks": checks, "error": error}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hermes-quant-gui-agent/0.3.0"
 
@@ -856,6 +934,12 @@ class Handler(BaseHTTPRequestHandler):
             except GuiError as exc:
                 log_event("status_failed", error=str(exc), code=exc.code)
                 self._json(503, exc.as_dict())
+            return
+        if path == "/dry-run":
+            out = dry_run()
+            if not out["ok"]:
+                log_event("dry_run_failed", error=out["error"])
+            self._json(200, out)
             return
         self._json(404, {"ok": False, "error": "not found"})
 

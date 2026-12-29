@@ -90,6 +90,7 @@ func NewWithMT5(gw *gateway.Gateway, pool *pgxpool.Pool, marketClient *market.Cl
 	mux.HandleFunc("PATCH /api/mt5/instances/{slug}", s.adminOnly(s.updateMT5Instance))
 	mux.HandleFunc("DELETE /api/mt5/instances/{slug}", s.adminOnly(s.deleteMT5Instance))
 	mux.HandleFunc("POST /api/mt5/instances/{slug}/restart", s.adminOnly(s.restartMT5Instance))
+	mux.HandleFunc("POST /api/mt5/instances/{slug}/health-check", s.adminOnly(s.healthCheckMT5Instance))
 	mux.HandleFunc("GET /api/mt5/executions", s.listMT5Executions)
 	mux.HandleFunc("GET /api/positions", s.positions)
 	mux.HandleFunc("GET /api/deals", s.deals)

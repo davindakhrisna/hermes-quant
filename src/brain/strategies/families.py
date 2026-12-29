@@ -26,6 +26,31 @@ ALL_FAMILIES = (
 )
 
 
+def apply_regime_filter(signals, bars, regime_filter, atr_period=14):
+    if regime_filter is None or not regime_filter.vsi_enabled:
+        return signals
+    state = dvz_series(
+        bars,
+        atr_period=atr_period,
+        gap_breaker_atr=regime_filter.gap_breaker_atr,
+        gap_freeze_bars=regime_filter.gap_freeze_bars,
+    )
+    blocked = set(regime_filter.block_regimes)
+    panic_regimes = {VSI_REGIME_OVERHEATED, VSI_REGIME_EXTREME_PANIC}
+    for i, side in enumerate(signals):
+        if side == 0 or not state["valid"][i]:
+            continue
+        regime = state["regime"][i]
+        if state["gap_breaker"][i] or regime in blocked:
+            signals[i] = 0
+            continue
+        if regime_filter.panic_decel_required and regime in panic_regimes:
+            decel_ok = state["decel_long"][i] if side == 1 else state["decel_short"][i]
+            if not decel_ok:
+                signals[i] = 0
+    return signals
+
+
 class DVZScoreRegime:
     """Bi-directional causal DV-ZScore reversion with VSI regime & hard safety filters."""
 
@@ -180,16 +205,6 @@ class HTFTrendPullback:
         closes = [float(b.close) for b in bars]
         volumes = [int(getattr(b, "volume", 0) or 0) for b in bars]
         trend = ema_series(closes, self.trend_ema)
-        state = (
-            dvz_series(
-                bars,
-                atr_period=self.atr_period,
-                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
-                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
-            )
-            if self.regime_filter.vsi_enabled
-            else None
-        )
         typical = [(float(b.high) + float(b.low) + float(b.close)) / 3.0 for b in bars]
         pref_tpv = [0.0] * (n + 1)
         pref_vol = [0.0] * (n + 1)
@@ -199,11 +214,6 @@ class HTFTrendPullback:
             pref_vol[k + 1] = pref_vol[k] + max(0, volumes[k])
             pref_typ[k + 1] = pref_typ[k] + typical[k]
         for i in range(max(self.trend_ema, self.swing_lookback) + 2, n):
-            if state is not None and (
-                state["gap_breaker"][i]
-                or state["regime"][i] in self.regime_filter.block_regimes
-            ):
-                continue
             trend_now = trend[i]
             trend_prev = trend[i - 1]
             if trend_now <= 0 or trend_prev <= 0:
@@ -240,7 +250,7 @@ class HTFTrendPullback:
                 if prev_close >= avwap > curr_close:
                     side = -1
             out[i] = side
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
 
 class WeeklySniper:
@@ -333,7 +343,7 @@ class WeeklySniper:
                 and close < prev
             ):
                 out[i] = -1
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
     def signal(self, bars: Sequence) -> int:
         if not bars:
@@ -424,16 +434,6 @@ class TechnicalBasic:
         adx_s = adx_series(bars, self.adx_period)
         rsi_s = rsi_series(closes, self.rsi_period)
         obv_s = obv_series(closes, volumes) if self.volume_filter else None
-        state = (
-            dvz_series(
-                bars,
-                atr_period=self.atr_period,
-                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
-                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
-            )
-            if self.regime_filter.vsi_enabled
-            else None
-        )
         pref = [0.0] * (n + 1)
         pref_sq = [0.0] * (n + 1)
         for k in range(n):
@@ -445,11 +445,6 @@ class TechnicalBasic:
             for k in range(n):
                 obv_pref[k + 1] = obv_pref[k] + obv_s[k]
         for i in range(self._warmup - 1, n):
-            if state is not None and (
-                state["gap_breaker"][i]
-                or state["regime"][i] in self.regime_filter.block_regimes
-            ):
-                continue
             fast = fast_series[i]
             slow = slow_series[i]
             adx = adx_s[i]
@@ -492,7 +487,7 @@ class TechnicalBasic:
                 out[i] = 1
             elif sell and not buy:
                 out[i] = -1
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
 
 class SessionVWAP:
@@ -552,16 +547,6 @@ class SessionVWAP:
             return out
         closes = [float(b.close) for b in bars]
         ema = ema_series(closes, self.trend_ema) if self.trend_ema > 0 else []
-        state = (
-            dvz_series(
-                bars,
-                atr_period=self.atr_period,
-                gap_breaker_atr=self.regime_filter.gap_breaker_atr,
-                gap_freeze_bars=self.regime_filter.gap_freeze_bars,
-            )
-            if self.regime_filter.vsi_enabled
-            else None
-        )
         cur_day: tuple[int, int, int] | None = None
         pv = 0.0
         v = 0.0
@@ -587,11 +572,6 @@ class SessionVWAP:
             pv2 += tp * tp * vol
             bars_in_day += 1
             if i < warmup or bars_in_day < 2 or v <= 0.0:
-                continue
-            if state is not None and (
-                state["gap_breaker"][i]
-                or state["regime"][i] in self.regime_filter.block_regimes
-            ):
                 continue
             minute_et = local.hour * 60 + local.minute
             if not (self.start_min_et <= minute_et < self.end_min_et):
@@ -629,7 +609,7 @@ class SessionVWAP:
             if sig != 0:
                 out[i] = sig
                 daily_sigs += 1
-        return out
+        return apply_regime_filter(out, bars, self.regime_filter, self.atr_period)
 
     def signal(self, bars: Sequence) -> int:
         if not bars:

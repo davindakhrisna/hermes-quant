@@ -315,6 +315,17 @@ def positions() -> dict:
     return _get("/api/positions")
 
 
+@router.get("/deals")
+def deals(days: int = 7) -> dict:
+    capped = max(1, min(int(days), 365))
+    return _get(f"/api/deals?days={capped}")
+
+
+@router.get("/reconciliation")
+def reconciliation() -> dict:
+    return _get("/api/reconciliation")
+
+
 @router.get("/postmortems")
 def postmortems(limit: int = 15) -> dict:
     capped = max(1, min(int(limit), 200))
@@ -389,6 +400,15 @@ def delete_mt5_instance(slug: str, force: bool = False) -> dict:
 @router.post("/mt5/instances/{slug}/restart")
 def restart_mt5_instance(slug: str) -> dict:
     return _post(f"/api/mt5/instances/{slug}/restart", {}, timeout=120.0)
+
+
+@router.post("/mt5/instances/{slug}/health-check")
+def health_check_mt5_instance(slug: str, payload: dict | None = None) -> dict:
+    return _post(
+        f"/api/mt5/instances/{slug}/health-check",
+        dict(payload or {}),
+        timeout=45.0,
+    )
 
 
 @router.get("/mt5/executions")

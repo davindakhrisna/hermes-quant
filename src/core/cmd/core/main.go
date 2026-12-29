@@ -183,9 +183,14 @@ func main() {
 	}
 	go gw.RunForwardLifecycle(runCtx, 30*time.Second)
 
+	handler := api.WithCanonicalBackfill(
+		api.NewWithMT5(gw, st.Pool, marketClient, syncFn, mt5Svc),
+		st.Pool,
+		marketClient,
+	)
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           api.NewWithMT5(gw, st.Pool, marketClient, syncFn, mt5Svc),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,

@@ -67,6 +67,11 @@ _MT5_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 DEADLINE_HEADER = "X-Deadline-Ms"
 OPERATION_ID_HEADER = "X-Operation-Id"
 DONE_RETCODE = 10009
+DRY_RUN_OK_RETCODES = (0, DONE_RETCODE)
+DRY_RUN_MARKET_CLOSED = 10018
+DRY_RUN_TRADE_DISABLED = 10017
+DRY_RUN_SERVER_DISABLES_AT = 10026
+DRY_RUN_CLIENT_DISABLES_AT = 10027
 FILLED_RETCODES = (DONE_RETCODE,)
 PENDING_RETCODES = (10008, 10010)
 DEFINITE_REJECT_RETCODES = frozenset(
@@ -2204,6 +2209,734 @@ def health_probe() -> dict:
             lock.release()
 
 
+def _dry_run_check(name: str, ok: bool, status: str, detail: str) -> dict:
+    return {"name": name, "ok": bool(ok), "status": status, "detail": detail}
+
+
+def _dry_run_timestamp() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _last_error_text(client) -> str:
+    fn = getattr(client, "last_error", None)
+    if not callable(fn):
+        return ""
+    try:
+        return str(fn())
+    except (RuntimeError, OSError, EOFError, TypeError, ValueError):
+        return ""
+
+
+def _finalize_dry_run(
+    mode: str, symbol: str, checks: list[dict], checked_at: str
+) -> dict:
+    failed = [check for check in checks if not check.get("ok")]
+    warnings = [check["name"] for check in checks if check.get("status") == "warn"]
+    skipped = [check["name"] for check in checks if check.get("status") == "skip"]
+    ok = not failed
+    if ok:
+        passed = len(checks) - len(warnings) - len(skipped)
+        summary = f"{passed}/{len(checks)} checks passed"
+        if warnings:
+            summary += f"; warnings: {', '.join(warnings)}"
+        if skipped:
+            summary += f"; skipped: {', '.join(skipped)}"
+        error = ""
+    else:
+        summary = (
+            f"{len(failed)} of {len(checks)} checks failed: "
+            f"{', '.join(str(check.get('name', '')) for check in failed)}"
+        )
+        error = "; ".join(
+            f"{check.get('name', '')}: {check.get('detail', '')}" for check in failed
+        )
+    return {
+        "ok": ok,
+        "mode": mode,
+        "symbol": symbol,
+        "checked_at": checked_at,
+        "summary": summary,
+        "error": error,
+        "checks": checks,
+    }
+
+
+def _dry_run_open_client():
+    wait = max(0.05, float(HEALTHZ_LOCK_TIMEOUT))
+    lock = _rpyc_lock()
+    if not lock.acquire(timeout=wait):
+        return None, None, f"rpyc lock busy for {wait:.2f}s"
+    try:
+        client = connect()
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        lock.release()
+        return None, None, f"connect failed: {exc}"
+    return client, lock, ""
+
+
+def _dry_run_close_client(client, lock) -> None:
+    try:
+        close_rpyc(client)
+    finally:
+        lock.release()
+
+
+def _dry_run_terminal_info(client):
+    fn = getattr(client, "terminal_info", None)
+    if not callable(fn):
+        return None, "terminal_info unavailable"
+    try:
+        terminal = fn()
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return None, f"terminal_info failed: {exc}"
+    if terminal is None:
+        return None, f"terminal_info returned None: {_last_error_text(client)}"
+    return terminal, ""
+
+
+def _dry_run_build(client, terminal) -> str:
+    build = getattr(terminal, "build", None) if terminal is not None else None
+    if build not in (None, ""):
+        return str(build)
+    version_fn = getattr(client, "version", None)
+    if callable(version_fn):
+        try:
+            version = version_fn()
+        except (
+            RuntimeError,
+            OSError,
+            EOFError,
+            TypeError,
+            ValueError,
+            AttributeError,
+        ):
+            version = None
+        if isinstance(version, (tuple, list)) and len(version) >= 2:
+            return str(version[1])
+        build = getattr(version, "build", None)
+        if build not in (None, ""):
+            return str(build)
+    return "unknown"
+
+
+def _dry_run_account_check(
+    client, terminal, terminal_err: str, *, require_expert: bool
+) -> dict:
+    if terminal is None:
+        return _dry_run_check(
+            "account_session",
+            False,
+            "fail",
+            terminal_err or "terminal_info unavailable",
+        )
+    if getattr(terminal, "connected", False) is not True:
+        return _dry_run_check(
+            "account_session", False, "fail", "terminal not connected to broker"
+        )
+    try:
+        account = client.account_info()
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return _dry_run_check(
+            "account_session", False, "fail", f"account_info failed: {exc}"
+        )
+    if account is None:
+        return _dry_run_check(
+            "account_session",
+            False,
+            "fail",
+            f"account_info returned None: {_last_error_text(client)}",
+        )
+    login = getattr(account, "login", None)
+    server = str(getattr(account, "server", "") or "").strip()
+    problems: list[str] = []
+    if not login or not server:
+        problems.append("account not logged in (login/server missing)")
+    if getattr(account, "trade_allowed", False) is not True:
+        problems.append("account trading disabled (account.trade_allowed=false)")
+    if require_expert and getattr(account, "trade_expert", False) is not True:
+        problems.append("expert trading disabled (account.trade_expert=false)")
+    label = f"{login or '?'}@{server or '?'}"
+    if problems:
+        return _dry_run_check(
+            "account_session", False, "fail", f"{label}: " + "; ".join(problems)
+        )
+    return _dry_run_check(
+        "account_session",
+        True,
+        "pass",
+        f"logged in {label}; trade_allowed=true",
+    )
+
+
+def _dry_run_algo_check(terminal, terminal_err: str) -> dict:
+    if terminal is None:
+        return _dry_run_check(
+            "algo_trading",
+            False,
+            "fail",
+            terminal_err or "terminal_info unavailable",
+        )
+    if bool(getattr(terminal, "tradeapi_disabled", False)):
+        return _dry_run_check(
+            "algo_trading",
+            False,
+            "fail",
+            "Algo Trading is disabled (tradeapi_disabled=true); enable the Algo Trading toolbar button",
+        )
+    if getattr(terminal, "trade_allowed", False) is not True:
+        return _dry_run_check(
+            "algo_trading",
+            False,
+            "fail",
+            "Algo Trading is disabled (trade_allowed=false); enable the Algo Trading toolbar button",
+        )
+    return _dry_run_check(
+        "algo_trading", True, "pass", "Algo Trading enabled on terminal"
+    )
+
+
+def _first_available_symbol(client) -> str:
+    symbols_get = getattr(client, "symbols_get", None)
+    if callable(symbols_get):
+        try:
+            items = symbols_get()
+        except (RuntimeError, OSError, EOFError, TypeError, ValueError):
+            items = None
+        if isinstance(items, (tuple, list)):
+            for item in items:
+                name = str(getattr(item, "name", "") or "").strip()
+                if not name:
+                    continue
+                if getattr(item, "visible", True) is False:
+                    continue
+                trade_mode = getattr(item, "trade_mode", None)
+                if trade_mode is not None:
+                    try:
+                        if int(trade_mode) in (0, 3):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                return name
+    total_fn = getattr(client, "symbols_total", None)
+    name_fn = getattr(client, "symbol_name", None)
+    if callable(total_fn) and callable(name_fn):
+        try:
+            total = int(total_fn())
+        except (RuntimeError, OSError, EOFError, TypeError, ValueError):
+            total = 0
+        for index in range(total):
+            try:
+                name = str(name_fn(index) or "").strip()
+            except (RuntimeError, OSError, EOFError, TypeError, ValueError):
+                continue
+            if name:
+                return name
+    return ""
+
+
+def _resolve_dry_run_symbol(client, requested: str):
+    name = requested.strip()
+    if not name:
+        name = _first_available_symbol(client)
+        if not name:
+            return "", None, None, "no visible or available symbol found"
+    select_fn = getattr(client, "symbol_select", None)
+    if callable(select_fn):
+        try:
+            if not select_fn(name, True):
+                return name, None, None, f"symbol {name!r} is not selectable"
+        except (
+            RuntimeError,
+            OSError,
+            EOFError,
+            TypeError,
+            ValueError,
+            AttributeError,
+        ) as exc:
+            return name, None, None, f"symbol_select({name!r}) failed: {exc}"
+    symbol_info_fn = getattr(client, "symbol_info", None)
+    if not callable(symbol_info_fn):
+        return name, None, None, "symbol_info unavailable on the MT5 client"
+    try:
+        info = symbol_info_fn(name)
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return name, None, None, f"symbol_info({name!r}) failed: {exc}"
+    if info is None:
+        return (
+            name,
+            None,
+            None,
+            f"symbol {name!r} not found: {_last_error_text(client)}",
+        )
+    resolved = str(getattr(info, "name", "") or name)
+    tick_fn = getattr(client, "symbol_info_tick", None)
+    if not callable(tick_fn):
+        return resolved, info, None, "symbol_info_tick unavailable on the MT5 client"
+    try:
+        tick = tick_fn(resolved)
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return resolved, info, None, f"symbol_info_tick({resolved!r}) failed: {exc}"
+    if tick is None:
+        return (
+            resolved,
+            info,
+            None,
+            f"no tick for symbol {resolved!r}: {_last_error_text(client)}",
+        )
+    try:
+        bid = float(getattr(tick, "bid", 0.0) or 0.0)
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+    except (TypeError, ValueError) as exc:
+        return resolved, info, None, f"invalid tick for {resolved!r}: {exc}"
+    if bid <= 0 or ask <= 0:
+        return (
+            resolved,
+            info,
+            tick,
+            f"invalid tick for {resolved!r}: bid={bid} ask={ask}",
+        )
+    return resolved, info, tick, ""
+
+
+def _dry_run_trade_mode_problem(info) -> str:
+    raw = getattr(info, "trade_mode", None)
+    if raw is None:
+        return "symbol trade_mode unavailable"
+    try:
+        trade_mode = int(raw)
+    except (TypeError, ValueError):
+        return f"invalid symbol trade_mode {raw!r}"
+    if trade_mode == 0:
+        return "symbol trading disabled (trade_mode=DISABLED)"
+    if trade_mode == 2:
+        return "symbol allows selling only (trade_mode=SHORTONLY)"
+    if trade_mode == 3:
+        return "symbol allows closing only (trade_mode=CLOSEONLY)"
+    if trade_mode not in (1, 4):
+        return f"symbol trade_mode={trade_mode} does not allow BUY orders"
+    return ""
+
+
+def _dry_run_symbol_check(client, requested: str, *, require_trade_mode: bool):
+    name, info, tick, err = _resolve_dry_run_symbol(client, requested)
+    if err:
+        return (
+            _dry_run_check("symbol_lookup", False, "fail", err),
+            name or requested,
+            None,
+            None,
+        )
+    bid = float(getattr(tick, "bid", 0.0) or 0.0)
+    ask = float(getattr(tick, "ask", 0.0) or 0.0)
+    if require_trade_mode:
+        problem = _dry_run_trade_mode_problem(info)
+        if problem:
+            return (
+                _dry_run_check("symbol_lookup", False, "fail", f"{name}: {problem}"),
+                name,
+                info,
+                tick,
+            )
+        trade_mode = getattr(info, "trade_mode", None)
+        detail = f"{name}: bid={bid} ask={ask} trade_mode={trade_mode}"
+    else:
+        detail = f"{name}: bid={bid} ask={ask}"
+    return _dry_run_check("symbol_lookup", True, "pass", detail), name, info, tick
+
+
+def _dry_run_order_check(client, symbol: str, info, tick) -> dict:
+    if info is None or tick is None:
+        return _dry_run_check(
+            "order_check_dry_run", False, "fail", "not run: symbol lookup failed"
+        )
+    try:
+        volume = float(getattr(info, "volume_min", 0.0) or 0.0)
+    except (TypeError, ValueError) as exc:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"symbol {symbol!r} has invalid volume_min: {exc}",
+        )
+    if volume <= 0:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"symbol {symbol!r} has invalid volume_min={volume}",
+        )
+    try:
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+        request = {
+            "action": TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": volume,
+            "type": 0,
+            "price": round_price(client, symbol, ask),
+            "deviation": 20,
+            "type_time": 0,
+            "type_filling": resolve_filling_mode(client, symbol),
+            "magic": 0,
+            "comment": "hermes-quant-dry-run",
+        }
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"could not build order_check request: {exc}",
+        )
+    check_fn = getattr(client, "order_check", None)
+    if not callable(check_fn):
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            "order_check is unavailable on the MT5 client",
+        )
+    try:
+        rpyc_conn = getattr(client, "_MetaTrader5__conn", None)
+        is_mt5linux = getattr(type(client), "__module__", "").startswith("mt5linux")
+        if (
+            is_mt5linux
+            and rpyc_conn is not None
+            and callable(getattr(rpyc_conn, "eval", None))
+        ):
+            result = rpyc_conn.eval(f"mt5.order_check({request!r})")
+        else:
+            result = check_fn(request)
+    except (
+        RuntimeError,
+        OSError,
+        EOFError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return _dry_run_check(
+            "order_check_dry_run", False, "fail", f"order_check failed: {exc}"
+        )
+    if result is None:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"order_check returned None: {_last_error_text(client)}",
+        )
+    try:
+        retcode = int(result.retcode)
+    except (AttributeError, TypeError, ValueError) as exc:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"order_check returned malformed result: {exc}",
+        )
+    comment = str(getattr(result, "comment", "") or "")
+    detail = f"retcode={retcode} comment={comment}"
+    if retcode in DRY_RUN_OK_RETCODES:
+        return _dry_run_check(
+            "order_check_dry_run", True, "pass", f"order_check accepted: {detail}"
+        )
+    if retcode == DRY_RUN_MARKET_CLOSED:
+        return _dry_run_check(
+            "order_check_dry_run",
+            True,
+            "warn",
+            f"market closed ({detail}); terminal otherwise accepted the order check",
+        )
+    if retcode == DRY_RUN_TRADE_DISABLED:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"trade disabled ({detail})",
+        )
+    if retcode == DRY_RUN_CLIENT_DISABLES_AT:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"Algo Trading disabled by client ({detail})",
+        )
+    if retcode == DRY_RUN_SERVER_DISABLES_AT:
+        return _dry_run_check(
+            "order_check_dry_run",
+            False,
+            "fail",
+            f"Algo Trading disabled by server ({detail})",
+        )
+    return _dry_run_check(
+        "order_check_dry_run", False, "fail", f"order_check rejected ({detail})"
+    )
+
+
+def _merge_gui_checks(raw_checks) -> list[dict]:
+    out: list[dict] = []
+    if not isinstance(raw_checks, list):
+        return out
+    for item in raw_checks:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        ok = item.get("ok") is True
+        status = str(item.get("status") or ("pass" if ok else "fail")).lower()
+        if status not in ("pass", "fail", "warn", "skip"):
+            status = "pass" if ok else "fail"
+        out.append(_dry_run_check(name, ok, status, str(item.get("detail") or "")))
+    return out
+
+
+def _gui_dry_run_checks() -> list[dict]:
+    _, _, gui_url = _current_mt5_target()
+    url = f"{gui_url}/dry-run"
+    timeout = max(0.05, float(GUI_TIMEOUT))
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode(errors="replace").strip()
+        finally:
+            try:
+                exc.close()
+            except OSError as close_exc:
+                log_event("http_error_close_failed", error=str(close_exc))
+        message = detail or f"HTTP {exc.code}"
+        merged: list[dict] = []
+        try:
+            parsed_err = json.loads(detail) if detail else {}
+        except json.JSONDecodeError:
+            parsed_err = {}
+        if isinstance(parsed_err, dict):
+            message = str(parsed_err.get("error") or message)
+            merged = _merge_gui_checks(parsed_err.get("checks"))
+        return [
+            _dry_run_check(
+                "gui_agent_dry_run",
+                False,
+                "fail",
+                f"gui-agent {gui_url} returned HTTP {exc.code}: {message}",
+            ),
+            *merged,
+        ]
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return [
+            _dry_run_check(
+                "gui_agent_dry_run",
+                False,
+                "fail",
+                f"gui-agent unreachable at {gui_url}: {exc}",
+            )
+        ]
+    try:
+        parsed = json.loads(body or b"{}")
+    except json.JSONDecodeError as exc:
+        return [
+            _dry_run_check(
+                "gui_agent_dry_run",
+                False,
+                "fail",
+                f"gui-agent {gui_url} returned invalid JSON: {exc}",
+            )
+        ]
+    if not isinstance(parsed, dict):
+        return [
+            _dry_run_check(
+                "gui_agent_dry_run",
+                False,
+                "fail",
+                f"gui-agent {gui_url} returned non-object JSON",
+            )
+        ]
+    merged = _merge_gui_checks(parsed.get("checks"))
+    failed = [check for check in merged if not check["ok"]]
+    if parsed.get("ok") is True and not failed:
+        detail = f"gui-agent {gui_url} ready"
+        if merged:
+            detail += f" ({len(merged)} checks passed)"
+        return [
+            _dry_run_check("gui_agent_dry_run", True, "pass", detail),
+            *merged,
+        ]
+    engine_error = str(parsed.get("error") or "").strip()
+    if not engine_error:
+        engine_error = (
+            "; ".join(f"{check['name']}: {check['detail']}" for check in failed)
+            or "gui-agent reported not ready"
+        )
+    return [
+        _dry_run_check(
+            "gui_agent_dry_run",
+            False,
+            "fail",
+            f"gui-agent {gui_url} failed: {engine_error}",
+        ),
+        *merged,
+    ]
+
+
+def _dry_run_normal(symbol: str, checked_at: str) -> dict:
+    checks: list[dict] = []
+    client, lock, conn_err = _dry_run_open_client()
+    if client is None:
+        checks.append(_dry_run_check("rpyc_connection", False, "fail", conn_err))
+        return _finalize_dry_run("NORMAL", symbol, checks, checked_at)
+    try:
+        terminal, terminal_err = _dry_run_terminal_info(client)
+        build = _dry_run_build(client, terminal)
+        checks.append(
+            _dry_run_check(
+                "rpyc_connection",
+                True,
+                "pass",
+                f"connected to MT5; build={build}",
+            )
+        )
+        checks.append(
+            _dry_run_account_check(client, terminal, terminal_err, require_expert=True)
+        )
+        checks.append(_dry_run_algo_check(terminal, terminal_err))
+        symbol_check, resolved, info, tick = _dry_run_symbol_check(
+            client, symbol, require_trade_mode=True
+        )
+        checks.append(symbol_check)
+        if symbol_check["ok"]:
+            checks.append(_dry_run_order_check(client, resolved, info, tick))
+        else:
+            checks.append(
+                _dry_run_check(
+                    "order_check_dry_run",
+                    False,
+                    "fail",
+                    "not run: symbol lookup failed",
+                )
+            )
+        return _finalize_dry_run("NORMAL", resolved or symbol, checks, checked_at)
+    finally:
+        _dry_run_close_client(client, lock)
+
+
+def _dry_run_heretic(symbol: str, checked_at: str) -> dict:
+    checks: list[dict] = []
+    symbol_check: dict
+    client, lock, conn_err = _dry_run_open_client()
+    if client is None:
+        checks.append(_dry_run_check("rpyc_connection", False, "fail", conn_err))
+        checks.append(
+            _dry_run_check(
+                "account_session",
+                False,
+                "fail",
+                "not run: rpyc connection failed",
+            )
+        )
+        checks.append(
+            _dry_run_check(
+                "algo_trading", True, "skip", "Not required in HERETIC GUI mode"
+            )
+        )
+        symbol_check = _dry_run_check(
+            "symbol_lookup", False, "fail", "not run: rpyc connection failed"
+        )
+        resolved = symbol
+    else:
+        resolved = symbol
+        try:
+            terminal, terminal_err = _dry_run_terminal_info(client)
+            build = _dry_run_build(client, terminal)
+            checks.append(
+                _dry_run_check(
+                    "rpyc_connection",
+                    True,
+                    "pass",
+                    f"connected to MT5; build={build}",
+                )
+            )
+            checks.append(
+                _dry_run_account_check(
+                    client, terminal, terminal_err, require_expert=False
+                )
+            )
+            checks.append(
+                _dry_run_check(
+                    "algo_trading", True, "skip", "Not required in HERETIC GUI mode"
+                )
+            )
+            symbol_check, resolved, _, _ = _dry_run_symbol_check(
+                client, symbol, require_trade_mode=False
+            )
+        finally:
+            _dry_run_close_client(client, lock)
+    checks.extend(_gui_dry_run_checks())
+    checks.append(symbol_check)
+    return _finalize_dry_run("HERETIC", resolved or symbol, checks, checked_at)
+
+
+def dry_run_health(body: dict | None = None) -> dict:
+    payload = body if isinstance(body, dict) else {}
+    raw_mode = payload.get("mode")
+    mode = (
+        str(raw_mode).strip().upper()
+        if raw_mode is not None and str(raw_mode).strip()
+        else TRADING_MODE
+    )
+    if mode not in ("NORMAL", "HERETIC"):
+        raise ValueError(f"invalid trading mode {raw_mode!r}")
+    raw_symbol = payload.get("symbol")
+    symbol = str(raw_symbol).strip() if raw_symbol is not None else ""
+    checked_at = _dry_run_timestamp()
+    if mode == "NORMAL":
+        return _dry_run_normal(symbol, checked_at)
+    return _dry_run_heretic(symbol, checked_at)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hermes-quant-bridge/0.2.0"
 
@@ -2383,6 +3116,9 @@ class Handler(BaseHTTPRequestHandler):
             if target is not None:
                 target_token = _REQUEST_MT5_TARGET.set(target)
             body = self._body()
+            if path == "/health/dry-run":
+                self._json(200, dry_run_health(body))
+                return
             tz_offset_seconds, dst_zone = _request_broker_time(self.headers)
             trading_mode = _request_trading_mode(self.headers)
             deadline_ms = self._header_deadline()

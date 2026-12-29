@@ -602,3 +602,124 @@ class WinGuiCallTests(unittest.TestCase):
             out = gui_agent.health_check()
         self.assertEqual(out["status"], "ok")
         self.assertEqual(out["service"], "mt5-gui-agent")
+
+
+class DryRunTests(unittest.TestCase):
+    def test_dry_run_reports_x11_and_win_gui_ready_without_orders(self) -> None:
+        with (
+            mock.patch.dict(gui_agent.os.environ, {"DISPLAY": ":99"}),
+            mock.patch.object(
+                gui_agent.shutil, "which", return_value="/usr/bin/xdotool"
+            ),
+            mock.patch.object(gui_agent.DRIVER, "_xdo", return_value="1920 1080"),
+            mock.patch.object(
+                gui_agent,
+                "win_gui_call",
+                return_value={"ok": True, "main": 101, "foreground": 101},
+            ) as win_gui,
+            mock.patch.object(
+                gui_agent.DRIVER,
+                "order",
+                side_effect=AssertionError("dry-run must never place orders"),
+            ),
+        ):
+            out = gui_agent.dry_run()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["mode"], "HERETIC")
+        self.assertEqual(out["error"], "")
+        by_name = {check["name"]: check for check in out["checks"]}
+        self.assertTrue(by_name["x11_automation"]["ok"])
+        self.assertEqual(by_name["x11_automation"]["status"], "pass")
+        self.assertTrue(by_name["win_gui_ready"]["ok"])
+        self.assertEqual(by_name["win_gui_ready"]["status"], "pass")
+        win_gui.assert_called_once()
+        self.assertEqual(win_gui.call_args.args[0], "/healthz")
+
+    def test_dry_run_fails_on_missing_display_xdotool_and_blocking_dialog(self) -> None:
+        with (
+            mock.patch.dict(gui_agent.os.environ, {"DISPLAY": ""}),
+            mock.patch.object(gui_agent.shutil, "which", return_value=None),
+            mock.patch.object(
+                gui_agent,
+                "win_gui_call",
+                side_effect=gui_agent.GuiError(
+                    "win-gui /healthz: HTTP 503: blocking dialog(s): Alert",
+                    status=503,
+                    code="blocking_dialog",
+                    details={"dialogs": [{"title": "Alert"}]},
+                ),
+            ),
+        ):
+            out = gui_agent.dry_run()
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["mode"], "HERETIC")
+        by_name = {check["name"]: check for check in out["checks"]}
+        self.assertFalse(by_name["x11_automation"]["ok"])
+        self.assertIn("DISPLAY", by_name["x11_automation"]["detail"])
+        self.assertFalse(by_name["win_gui_ready"]["ok"])
+        self.assertIn("blocking dialog", by_name["win_gui_ready"]["detail"])
+        self.assertIn("DISPLAY is not set", out["error"])
+        self.assertIn("blocking dialog", out["error"])
+
+    def test_dry_run_fails_when_xdotool_missing_or_display_unreachable(self) -> None:
+        with (
+            mock.patch.dict(gui_agent.os.environ, {"DISPLAY": ":99"}),
+            mock.patch.object(gui_agent.shutil, "which", return_value=None),
+            mock.patch.object(gui_agent, "win_gui_call", return_value={"ok": True}),
+        ):
+            out = gui_agent.dry_run()
+        self.assertFalse(out["ok"])
+        x11 = next(c for c in out["checks"] if c["name"] == "x11_automation")
+        self.assertIn("xdotool not found", x11["detail"])
+
+        with (
+            mock.patch.dict(gui_agent.os.environ, {"DISPLAY": ":99"}),
+            mock.patch.object(
+                gui_agent.shutil, "which", return_value="/usr/bin/xdotool"
+            ),
+            mock.patch.object(
+                gui_agent.DRIVER,
+                "_xdo",
+                side_effect=gui_agent.GuiError("xdotool getdisplaygeometry failed"),
+            ),
+            mock.patch.object(gui_agent, "win_gui_call", return_value={"ok": True}),
+        ):
+            out = gui_agent.dry_run()
+        self.assertFalse(out["ok"])
+        x11 = next(c for c in out["checks"] if c["name"] == "x11_automation")
+        self.assertFalse(x11["ok"])
+        self.assertIn("getdisplaygeometry", x11["detail"])
+
+    def test_dry_run_route_serves_structured_json(self) -> None:
+        server = gui_agent.ThreadingHTTPServer(("127.0.0.1", 0), gui_agent.Handler)
+        port = server.server_address[1]
+        thread = gui_agent.threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        payload = {
+            "ok": False,
+            "mode": "HERETIC",
+            "checks": [
+                {
+                    "name": "win_gui_ready",
+                    "ok": False,
+                    "status": "fail",
+                    "detail": "blocking dialog",
+                }
+            ],
+            "error": "win_gui_ready: blocking dialog",
+        }
+        try:
+            with (
+                mock.patch.object(gui_agent, "dry_run", return_value=payload),
+                gui_agent.urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/dry-run", timeout=5
+                ) as resp,
+            ):
+                status = resp.status
+                body = json.loads(resp.read())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, payload)

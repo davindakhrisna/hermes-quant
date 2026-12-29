@@ -51,7 +51,23 @@ def _http_json(
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
-        return {"error": exc.read().decode(errors="replace"), "status": exc.code}
+        raw = exc.read().decode(errors="replace")
+        parsed = None
+        if raw.strip():
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except (TypeError, ValueError):
+                parsed = None
+        result = dict(parsed) if parsed is not None else {}
+        if parsed is not None:
+            detail = parsed.get("error") or parsed.get("reason") or raw or str(exc)
+        else:
+            detail = raw.strip() or str(exc)
+        result["error"] = detail if isinstance(detail, str) else json.dumps(detail)
+        result["status"] = exc.code
+        return result
     except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
         return {"error": str(exc)}
 
@@ -80,17 +96,20 @@ def quant_workspaces(params: dict | None = None) -> str:
 
 def _opt_int(params: dict | None, key: str, default: int) -> int:
     val = (params or {}).get(key)
-    return default if val is None else int(val)
+    if val is None or val == "":
+        return default
+    return int(val)
 
 
 def quant_market_snapshot(params: dict) -> str:
-    symbol = urllib.parse.quote(str(params.get("symbol", "")))
-    timeframe = urllib.parse.quote(str(params.get("timeframe", "M15")))
+    symbol = urllib.parse.quote(str(params.get("symbol", "")).strip(), safe="")
+    timeframe = str(params.get("timeframe", "M15")).strip().upper() or "M15"
     limit = min(max(_opt_int(params, "limit", 200), 50), 500)
     return json.dumps(
         _brain(
             "GET",
-            f"/market/snapshot?symbol={symbol}&timeframe={timeframe}&limit={limit}",
+            f"/market/snapshot?symbol={symbol}"
+            f"&timeframe={urllib.parse.quote(timeframe)}&limit={limit}",
             timeout=20.0,
         )
     )
@@ -149,14 +168,21 @@ def quant_rag_retract(params: dict) -> str:
 
 def quant_backtest_wfo(params: dict) -> str:
     payload = {
-        "symbol": str(params.get("symbol", "")),
-        "timeframe": str(params.get("timeframe", "M15")),
-        "family": str(params.get("family", "donchian-breakout")),
+        "symbol": str(params.get("symbol", "")).strip(),
+        "timeframe": str(params.get("timeframe", "M15")).strip().upper() or "M15",
+        "family": str(params.get("family", "donchian-breakout")).strip().lower(),
         "params": params.get("params") or {},
         "folds": _opt_int(params, "folds", 4),
         "n_trials": _opt_int(params, "n_trials", 1),
-        "limit": min(max(_opt_int(params, "limit", 20000), 160), 60000),
+        "limit": min(max(_opt_int(params, "limit", 30000), 160), 60000),
     }
+    if params.get("workspace_id") not in (None, ""):
+        payload["workspace_id"] = _opt_int(params, "workspace_id", 0)
+    if params.get("instrument"):
+        payload["instrument"] = str(params["instrument"]).strip().upper()
+    for key in ("session_start_utc", "session_end_utc"):
+        if params.get(key) not in (None, ""):
+            payload[key] = str(params[key])
     return json.dumps(_brain("POST", "/backtest/wfo", payload, timeout=120.0))
 
 
@@ -168,9 +194,16 @@ def quant_rsi_pending(params: dict | None = None) -> str:
 
 
 def quant_propose_draft(params: dict) -> str:
-    return json.dumps(
-        _brain("POST", "/rsi/propose-draft", dict(params or {}), timeout=120.0)
-    )
+    payload = dict(params or {})
+    if "family" in payload and payload["family"] is not None:
+        payload["family"] = str(payload["family"]).strip().lower()
+    if "timeframe" in payload and payload["timeframe"] is not None:
+        payload["timeframe"] = str(payload["timeframe"]).strip().upper()
+    if "symbol" in payload and payload["symbol"] is not None:
+        payload["symbol"] = str(payload["symbol"]).strip()
+    if "instrument" in payload and payload["instrument"] is not None:
+        payload["instrument"] = str(payload["instrument"]).strip().upper()
+    return json.dumps(_brain("POST", "/rsi/propose-draft", payload, timeout=120.0))
 
 
 def mt5_positions(params: dict | None = None) -> str:
@@ -403,8 +436,12 @@ TOOL_SPECS = [
                     "timeframe": {"type": "string", "enum": ALL_TIMEFRAMES},
                     "family": {"type": "string", "enum": ALL_FAMILIES},
                     "params": {"type": "object"},
-                    "folds": {"type": "integer", "minimum": 2, "maximum": 8},
-                    "n_trials": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "workspace_id": {"type": "integer", "minimum": 1},
+                    "instrument": {"type": "string", "enum": USD_INSTRUMENTS},
+                    "session_start_utc": {"type": "string"},
+                    "session_end_utc": {"type": "string"},
+                    "folds": {"type": "integer", "minimum": 4, "maximum": 20},
+                    "n_trials": {"type": "integer", "minimum": 1, "maximum": 100000},
                     "limit": {"type": "integer", "minimum": 160, "maximum": 60000},
                 },
                 "required": ["symbol", "family"],
@@ -420,7 +457,7 @@ TOOL_SPECS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "min_sample": {"type": "integer", "minimum": 10, "maximum": 500}
+                    "min_sample": {"type": "integer", "minimum": 15, "maximum": 500}
                 },
             },
         },
@@ -434,8 +471,9 @@ TOOL_SPECS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "workspace_id": {"type": "integer"},
+                    "workspace_id": {"type": "integer", "minimum": 1},
                     "name": {"type": "string"},
+                    "instrument": {"type": "string", "enum": USD_INSTRUMENTS},
                     "symbol": {"type": "string"},
                     "timeframe": {"type": "string", "enum": ALL_TIMEFRAMES},
                     "family": {"type": "string", "enum": ALL_FAMILIES},
@@ -443,7 +481,11 @@ TOOL_SPECS = [
                     "hypothesis": {"type": "string"},
                     "invalidation": {"type": "string"},
                     "counter_scenario": {"type": "string"},
-                    "evidence_anchors": {"type": "array", "items": {"type": "string"}},
+                    "evidence_anchors": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                    },
                     "risk_audit_verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
                     "risk_audit_notes": {"type": "string"},
                     "target_wr": {"type": "number"},

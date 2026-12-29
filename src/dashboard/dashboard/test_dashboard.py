@@ -71,12 +71,28 @@ class DashboardStaticTests(unittest.TestCase):
             '@router.patch("/mt5/instances/{slug}")',
             '@router.delete("/mt5/instances/{slug}")',
             '@router.post("/mt5/instances/{slug}/restart")',
+            '@router.post("/mt5/instances/{slug}/health-check")',
             '@router.get("/mt5/executions")',
         ):
             self.assertIn(needle, api_source)
         js_source = INDEX_JS.read_text(encoding="utf-8")
         self.assertIn("function MT5InstancesPanel(", js_source)
         self.assertIn("if (inst.is_primary) return;", js_source)
+
+    def test_mt5_health_check_proxy_forwards_optional_body(self):
+        source = PLUGIN_API.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        handler = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "health_check_mt5_instance"
+        )
+        body = ast.get_source_segment(source, handler)
+        self.assertIn("/api/mt5/instances/{slug}/health-check", body)
+        self.assertIn("payload: dict | None = None", body)
+        self.assertIn("dict(payload or {})", body)
+        self.assertIn("_post(", body)
 
     def test_ui_never_calls_live_switch_or_injects_html(self):
         source = INDEX_JS.read_text(encoding="utf-8")
